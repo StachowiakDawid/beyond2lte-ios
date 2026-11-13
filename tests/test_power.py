@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory() as tmp:
         src.write_text(code)
         exe = Path(tmp) / name
         subprocess.run(['clang', '-std=gnu11', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                        '-I', str(ROOT / 'xnu-overlay/iokit/Kernel/arm'), str(src), '-o', str(exe)], check=True)
+                        '-I', str(ROOT / 'common/power'), str(src), '-o', str(exe)], check=True)
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
         assert run.returncode == 0 and run.stdout.strip() == 'PASS', run.stdout + run.stderr[-1200:]
 source = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LPower.cpp').read_text()

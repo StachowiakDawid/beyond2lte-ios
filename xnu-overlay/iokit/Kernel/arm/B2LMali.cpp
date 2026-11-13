@@ -76,6 +76,19 @@ extern "C" pmap_t get_task_pmap(task_t task);
 #define B2L_GPU_REGS_BYTES     0x5000
 #define B2L_GPU_START_DELAY_MS 30000
 #define B2L_GPU_LOG_DRAIN_MS   1500            /* the persistent log drains each second */
+/*
+ * Bring-up pauses that let each line reach the persistent log before the next
+ * step, in case that step froze the board. They added 12 s to backboardd's
+ * first GPU client open and 1.5 s to its first draw (0179), so they now run
+ * only with diagnostics on (b2l_diag=1).
+ */
+static void
+b2l_gpu_drain(void)
+{
+	if (b2l_diag_enabled()) {
+		IOSleep(B2L_GPU_LOG_DRAIN_MS);
+	}
+}
 #define B2L_GPU_BOOT_KHZ       156000          /* what the boot chain leaves */
 #define B2L_GPU_WIDTH          1440
 #define B2L_GPU_HEIGHT         2904
@@ -246,6 +259,39 @@ public:
 };
 OSDefineMetaClassAndStructors(B2LMaliUserClient, IOUserClient);
 
+/*
+ * QuartzCore's CAMetalContextCreate polls for an IOAcceleratorES service,
+ * 300 times 100 ms, before it goes on exactly as it does when one is found.
+ * There is no Apple GPU here, so backboardd's window server lost 30 s of every
+ * boot in that loop (0183). This empty service ends the wait. It has none of
+ * the properties Metal needs for a device, so no client will open it.
+ * b2l_accel_stub=0 leaves it out.
+ */
+class IOAcceleratorES : public IOService {
+	OSDeclareDefaultStructors(IOAcceleratorES);
+};
+OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+
+static void
+b2l_publish_accel_stub(IOService *provider)
+{
+	int enabled = 1;
+	PE_parse_boot_argn("b2l_accel_stub", &enabled, sizeof(enabled));
+	if (!enabled) {
+		b2l_diag_record("B2L GPU: IOAcceleratorES stub off\n");
+		return;
+	}
+	IOAcceleratorES *stub = OSTypeAlloc(IOAcceleratorES);
+	if (stub == NULL || !stub->init() || !stub->attach(provider)) {
+		OSSafeReleaseNULL(stub);
+		b2l_diag_record("B2L GPU: IOAcceleratorES stub failed\n");
+		return;
+	}
+	stub->registerService();
+	stub->release();
+	b2l_diag_record("B2L GPU: IOAcceleratorES stub published\n");
+}
+
 uint32_t
 B2LMali::ioRead(void *ctx, uint32_t offset)
 {
@@ -310,7 +356,7 @@ B2LMali::identify()
 
 	/* A stall on this read means the block is unclocked: date it in the log. */
 	b2l_diag_record("B2L GPU: reading GPU_ID\n");
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
+	b2l_gpu_drain();
 	uint32_t id = b2l_mali_r(&io, B2L_MALI_ID);
 	b2l_diag_record("B2L GPU: id=0x%x status=0x%x l2=0x%x core=0x%x tiler=0x%x mem=0x%x mmu=0x%x\n",
 	    id, b2l_mali_r(&io, B2L_MALI_GPU_STATUS), b2l_mali_r(&io, B2L_MALI_L2_FEATURES),
@@ -617,6 +663,14 @@ B2LMali::threadMain(void *owner, wait_result_t result __unused)
 	self->selfTest();
 	self->teardown();
 	if (self->selfTestPassed) {
+		/*
+		 * Firmware channels, sensors and the CPU boost thread, before any
+		 * client: started from the first client open, they held backboardd
+		 * for 12 s and left the CPUs at boot clocks until about 83 s (0179).
+		 */
+		if (self->acpmMailbox == NULL) {
+			self->acpmStart();
+		}
 		IOLockLock(self->runtimeLock);
 		self->runtimeReady = true;
 		IOLockUnlock(self->runtimeLock);
@@ -701,7 +755,7 @@ B2LMali::acpmDump()
 
 	b2l_diag_record("B2L ACPM FW: plugins %x/%u channels %x/%u ap_max %u\n", acpmRead(this, fw), acpmRead(this, fw + 4),
 	    table, acpmRead(this, fw + 12), acpmRead(this, fw + B2L_ACPM_FW_AP_MAX));
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
+	b2l_gpu_drain();
 	if (table >= B2L_ACPM_SRAM_BYTES - 16 * B2L_ACPM_CHANNEL_BYTES) {
 		return;
 	}
@@ -712,7 +766,7 @@ B2LMali::acpmDump()
 			    acpmRead(this, at + (i + 1) * 4), acpmRead(this, at + (i + 2) * 4), acpmRead(this, at + (i + 3) * 4),
 			    acpmRead(this, at + (i + 4) * 4), acpmRead(this, at + (i + 5) * 4));
 		}
-		IOSleep(B2L_GPU_LOG_DRAIN_MS);
+		b2l_gpu_drain();
 	}
 }
 
@@ -743,7 +797,7 @@ B2LMali::busyDump(unsigned second)
 	OSSafeReleaseNULL(services);
 	b2l_task_dump("configd");
 	b2l_task_dump("timed");
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
+	b2l_gpu_drain();
 }
 
 bool
@@ -798,7 +852,7 @@ B2LMali::memoryClock()
 	memset(from, 0x5a, B2L_MIF_TEST_BYTES);
 	uint64_t before = b2l_copy_bandwidth(from, to);
 	b2l_diag_record("B2L ACPM: copy %llu MB/s before, asking mif %d kHz\n", before >> 20, khz);
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
+	b2l_gpu_drain();
 	IOLockLock(runtimeLock);
 	int answered = acpmReady && b2l_acpm_set_rate(&acpm, &acpmDvfs, B2L_DVFS_MIF, (uint32_t)khz);
 	IOLockUnlock(runtimeLock);
@@ -948,21 +1002,21 @@ B2LMali::acpmStart()
 	acpm = { this, acpmRead, acpmWrite, acpmMailboxWrite, ioDelay };
 
 	b2l_diag_record("B2L ACPM: reading channel table\n");
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
+	b2l_gpu_drain();
 	acpmDump();
 	int temperatures[B2L_TMU_COUNT] = { -1, -1, -1, -1, -1 };
 	if (b2l_acpm_open(&acpm, B2L_ACPM_CHANNEL_TMU, &acpmTmu)) {
 		readTemperatures(temperatures);
 		if (temperatures[B2L_TMU_G3D] <= 0) {
 			b2l_diag_record("B2L ACPM: tmu init reply=%d\n", b2l_acpm_tmu_init(&acpm, &acpmTmu));
-			IOSleep(B2L_GPU_LOG_DRAIN_MS);
+			b2l_gpu_drain();
 			readTemperatures(temperatures);
 		}
 	}
 	tmuReady = temperatures[B2L_TMU_G3D] > 0 && temperatures[B2L_TMU_G3D] < 125;
 	b2l_diag_record("B2L ACPM: temp big=%d mid=%d little=%d g3d=%d isp=%d guard=%d\n", temperatures[0], temperatures[1],
 	    temperatures[2], temperatures[3], temperatures[4], tmuReady);
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
+	b2l_gpu_drain();
 
 	if (!b2l_acpm_open(&acpm, B2L_ACPM_CHANNEL_DVFS, &acpmDvfs)) {
 		b2l_diag_record("B2L ACPM: no DVFS channel\n");
@@ -971,7 +1025,7 @@ B2LMali::acpmStart()
 	b2l_diag_record("B2L ACPM: dvfs channel len=%u elem=%u queue tx %u/%u rx %u/%u\n", acpmDvfs.len, acpmDvfs.elem,
 	    acpmRead(this, acpmDvfs.tx_rear), acpmRead(this, acpmDvfs.tx_front), acpmRead(this, acpmDvfs.rx_rear),
 	    acpmRead(this, acpmDvfs.rx_front));
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
+	b2l_gpu_drain();
 	static const char *const names[] = { "mif", "int", "cl0", "cl1", "cl2", "npu", "disp", "score", "aud", "cp", "g3d" };
 	gpuBaseKHz = B2L_GPU_BOOT_KHZ;
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -984,7 +1038,7 @@ B2LMali::acpmStart()
 	}
 	b2l_diag_record("B2L ACPM: dvfs queue tx %u/%u rx %u/%u\n", acpmRead(this, acpmDvfs.tx_rear), acpmRead(this, acpmDvfs.tx_front),
 	    acpmRead(this, acpmDvfs.rx_rear), acpmRead(this, acpmDvfs.rx_front));
-	IOSleep(B2L_GPU_LOG_DRAIN_MS);
+	b2l_gpu_drain();
 	gpuRateKHz = gpuBaseKHz;
 	gpuBoostKHz = (uint32_t)requested;
 	if (!tmuReady && gpuBoostKHz > B2L_GPU_UNGUARDED_KHZ) {
@@ -1063,7 +1117,7 @@ B2LMali::coresUp()
 	coresOn = true;
 	if (!clockChecked && acpmReady) {
 		b2l_diag_record("B2L ACPM: first change, %u to %u kHz\n", gpuBaseKHz, gpuBoostKHz);
-		IOSleep(B2L_GPU_LOG_DRAIN_MS);
+		b2l_gpu_drain();
 	}
 	uint64_t before = nowNS();
 	gpuClock(true);
@@ -1542,10 +1596,16 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 		}
 		break;
 	case kB2LMaliInfo:
-		if (args->scalarOutputCount == 3) {
+		if (args->scalarOutputCount == 3 || args->scalarOutputCount == 4) {
 			args->scalarOutput[0] = B2L_RT_HEAP_VA;
 			args->scalarOutput[1] = B2L_RT_HEAP_BYTES;
 			args->scalarOutput[2] = owner->cleanNS;
+			if (args->scalarOutputCount == 4) {
+				/* Read now, not at start: test plans append it after early boot. */
+				uint32_t mode = 0;
+				PE_parse_boot_argn("b2l_gpu_ui_mode", &mode, sizeof(mode));
+				args->scalarOutput[3] = mode;
+			}
 			ret = kIOReturnSuccess;
 		} else {
 			ret = kIOReturnBadArgument;
@@ -1564,6 +1624,7 @@ B2LMali::start(IOService *provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
+	b2l_publish_accel_stub(this);
 	int enabled = 1;
 	if (PE_parse_boot_argn("b2l_gpu", &enabled, sizeof(enabled)) && !enabled) {
 		b2l_diag_record("B2L GPU: disabled by boot argument\n");

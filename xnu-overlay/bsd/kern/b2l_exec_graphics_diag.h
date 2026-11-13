@@ -8,8 +8,8 @@ b2l_exec_graphics_diag(struct image_params *imgp, int pointer_size)
 {
 	static const char setting[] = "CG_CONTEXT_SHOW_BACKTRACE=1";
 	static const char key[] = "CG_CONTEXT_SHOW_BACKTRACE=";
-	int enabled = 0;
-	if (!PE_parse_boot_argn("b2l_diag", &enabled, sizeof(enabled)) || enabled != 1 ||
+	extern int b2l_diag_enabled(void);
+	if (!b2l_diag_enabled() ||
 	    (pointer_size != 4 && pointer_size != 8)) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 	if (strcmp(path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") &&

@@ -1,0 +1,29 @@
+# Keyboard inside an app (Settings search field) against Spotlight's.
+# Settings' search field sits at y=2753 on 0184's capture (1440x2904).
+frames 8 420000
+sleep 20000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 3000
+settle 1500 15000
+shot settings
+tap 720 2753
+sleep 2000
+shot set-kb-2s
+sleep 4000
+shot set-kb-6s
+sleep 6000
+shot set-kb-12s
+key home
+settle 1500 15000
+tap 720 2387
+sleep 2000
+shot pill-2s
+sleep 4000
+shot pill-6s
+key home
+settle 1500 15000
+restart

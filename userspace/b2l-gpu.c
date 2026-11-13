@@ -190,6 +190,12 @@ enum reject {
 	R_GEOMETRY, R_MANY_QUADS, R_FRACTIONAL, R_SMALL, R_TEXTURE, R_TEXTURE_STRIDE, R_TINT, R_ROTATED, R_COUNT
 };
 static uint32_t rejects[R_COUNT], reject_samples[R_COUNT];
+/* b2l_gpu_ui_mode boot argument, from the kernel's info call: test switches. */
+#define UI_MODE_NO_JOIN 0x1     /* draws never join an open batch (before 0148) */
+#define UI_MODE_NO_LIVE 0x2     /* nothing is presented from the GPU; shadow comparison only */
+#define UI_MODE_CLEAN_WRITE 0x4  /* old behaviour: tiles without primitives are written back */
+#define UI_MODE_SMALL_BINS 0x8  /* tiler hierarchy 16-128 px bins only, instead of all levels */
+static uint32_t ui_mode;
 
 #define MAX_KEYS 96
 struct draw_key {
@@ -760,7 +766,51 @@ static struct {
 	struct b2l_mali_pass pass;
 	const void *textures[PASS_DRAWS];
 	unsigned texture_count, draws;
+	struct { int16_t x0, y0, x1, y1; uint8_t textured, equation; } rect[16];
 } batch;
+
+/* Batches whose bounds cross the tile row that 0153-0154 left black in every
+ * Settings frame (rows 2464-2479): bounds and the first draws, at most 40. */
+static unsigned band_logs;
+static void
+band_log(void)
+{
+	if (batch.by0 > 2464 || batch.by1 < 2480 || band_logs >= 40) {
+		return;
+	}
+	band_logs++;
+	char text[400];
+	int n = snprintf(text, sizeof(text), "C bounds=%d,%d-%d,%d of %ux%u draws=%u quads=%u:", batch.bx0, batch.by0,
+	    batch.bx1, batch.by1, batch.width, batch.height, batch.draws, batch.pass.draws);
+	for (unsigned i = 0; i < batch.draws && i < 16 && n > 0 && n < (int)sizeof(text) - 40; i++) {
+		n += snprintf(text + n, sizeof(text) - (size_t)n, " %d,%d-%d,%d%s%u", batch.rect[i].x0, batch.rect[i].y0,
+		    batch.rect[i].x1, batch.rect[i].y1, batch.rect[i].textured ? "t" : "s", batch.rect[i].equation);
+	}
+	log_line("%s", text);
+}
+
+/*
+ * Render target word 1 bit 31 is Clean Pixel Write Enable: a tile no primitive
+ * reached is still written back, with the clear colour. Every translator pass
+ * starts with a keep quad over its bounds, so such a tile means a primitive
+ * was lost, and writing it back blacked out rows 2464-2479 of every Settings
+ * frame (0153-0156). The bit is cleared on translator passes; mode 0x4 keeps
+ * it, for comparison. Kernel clear jobs and the self-test still use it.
+ */
+static void
+pass_clean_write(struct b2l_mali_pass *pass)
+{
+	uint32_t *rtd = (uint32_t *)(pass->cpu + B2L_MALI_PASS_FRAGMENT + B2L_MALI_RT_OFFSET);
+	if (ui_mode & UI_MODE_CLEAN_WRITE) {
+		rtd[1] |= 1u << 31;
+	} else {
+		rtd[1] &= ~(1u << 31);
+	}
+	/* Does binning tall primitives at the large levels lose tile row 154? */
+	if (ui_mode & UI_MODE_SMALL_BINS) {
+		((uint32_t *)(pass->cpu + B2L_F_TILER))[2] = 0x0f;
+	}
+}
 
 static void
 batch_keep(void)
@@ -796,6 +846,7 @@ batch_commit_why(unsigned why)
 	live_split.why[why < 12 ? why : 11]++;
 	uint64_t begin = mach_absolute_time();
 	batch.active = 0;
+	band_log();
 	batch_keep();
 	b2l_mali_pass_bounds(&batch.pass, (uint32_t)batch.bx0, (uint32_t)batch.by0, (uint32_t)batch.bx1, (uint32_t)batch.by1);
 	struct flush_rect drawn = { batch.target + (size_t)batch.by0 * batch.stride + (size_t)batch.bx0 * 4, batch.stride,
@@ -877,6 +928,7 @@ batch_append(struct translation *t)
 		batch.draws = 0;
 		struct b2l_mali_target rt = { target_va, t->width, t->height, t->stride, 0, B2L_RT_BGRA, heap_va, heap_bytes };
 		b2l_mali_pass_begin(&batch.pass, pass_cpu, pass_va, &rt);
+		pass_clean_write(&batch.pass);
 		struct b2l_mali_quad placeholder;
 		memset(&placeholder, 0, sizeof(placeholder));
 		placeholder.shader_va = code_va + SHADER_TEXTURED;
@@ -898,6 +950,12 @@ batch_append(struct translation *t)
 	}
 	if (t->texture != NULL && batch.texture_count < PASS_DRAWS) {
 		batch.textures[batch.texture_count++] = t->texture;
+	}
+	if (batch.draws < 16) {
+		batch.rect[batch.draws].x0 = (int16_t)t->x0; batch.rect[batch.draws].y0 = (int16_t)t->y0;
+		batch.rect[batch.draws].x1 = (int16_t)t->x1; batch.rect[batch.draws].y1 = (int16_t)t->y1;
+		batch.rect[batch.draws].textured = t->texture != NULL;
+		batch.rect[batch.draws].equation = t->quad_count ? (uint8_t)t->quads[0].equation : 255;
 	}
 	batch.draws++;
 	live_split.draws++;
@@ -942,6 +1000,7 @@ gpu_draw(struct translation *t, int live)
 	struct b2l_mali_target rt = { target_va, t->width, t->height, t->stride, 0, B2L_RT_BGRA, heap_va, heap_bytes };
 	struct b2l_mali_pass pass;
 	b2l_mali_pass_begin(&pass, pass_cpu, pass_va, &rt);
+	pass_clean_write(&pass);
 	b2l_mali_pass_bounds(&pass, (uint32_t)bx0, (uint32_t)by0, (uint32_t)bx1, (uint32_t)by1);
 
 	float u0 = (float)bx0 / (float)t->width, u1 = (float)bx1 / (float)t->width;
@@ -1097,7 +1156,8 @@ draw_hook(void *ctx, uint32_t mode, uint32_t count, const uint16_t *indices, con
 
 	/* Render threads share the pass and shadow buffers: one at a time. */
 	int want_shadow = stat != NULL && compared_in_window < SHADOW_PER_WINDOW && stat->compared < SHADOW_PER_KEY;
-	int may_go_live = stat != NULL && live_kind(&key) && stat->compared >= LIVE_SAMPLES && stat->wrong == 0;
+	int may_go_live = stat != NULL && live_kind(&key) && stat->compared >= LIVE_SAMPLES && stat->wrong == 0 &&
+	    !(ui_mode & UI_MODE_NO_LIVE);
 	int pending = __atomic_load_n(&batch.active, __ATOMIC_ACQUIRE);
 	if (pending) {
 		/* A batch is open: this draw either joins it or ends it before it touches memory. */
@@ -1111,7 +1171,7 @@ draw_hook(void *ctx, uint32_t mode, uint32_t count, const uint16_t *indices, con
 	 * small draw, still joins an open batch to its own destination: inside a pass
 	 * it costs no flush, and it keeps the batch alive.
 	 */
-	int may_join = pending && stat != NULL && stat->compared >= LIVE_SAMPLES && stat->wrong == 0 &&
+	int may_join = pending && !(ui_mode & UI_MODE_NO_JOIN) && stat != NULL && stat->compared >= LIVE_SAMPLES && stat->wrong == 0 &&
 	    (live_kind(&key) || (key.kind == 0 && key.unit0 == 0 && key.blend == BLEND_SOVER));
 	if (shadow_ready && !shadow_disabled && (want_shadow || may_go_live || may_join) &&
 	    (owner || !__atomic_exchange_n(&shadow_busy, 1, __ATOMIC_ACQUIRE))) {
@@ -1271,8 +1331,8 @@ create_buffer(uint64_t bytes, uint64_t flags, uint64_t *va, uint32_t *type, uint
 static int
 prepare_shadow(void)
 {
-	uint64_t info[3] = { 0, 0, 0 };
-	uint32_t count = 3, type;
+	uint64_t info[4] = { 0, 0, 0, 0 };
+	uint32_t count = 4, type;
 	uint8_t *code = NULL;
 
 	if (IOConnectCallMethod(connection, kB2LMaliInfo, NULL, 0, NULL, 0, info, &count, NULL, NULL) ||
@@ -1285,6 +1345,12 @@ prepare_shadow(void)
 	}
 	heap_va = info[0];
 	heap_bytes = (uint32_t)info[1];
+	ui_mode = (uint32_t)info[3];
+	log_line("translator: mode 0x%x%s%s%s", ui_mode, (ui_mode & UI_MODE_NO_JOIN) ? " no-join" : "",
+	    (ui_mode & UI_MODE_NO_LIVE) ? " no-live" : "", (ui_mode & UI_MODE_CLEAN_WRITE) ? " clean-write" : "");
+	if (ui_mode & UI_MODE_SMALL_BINS) {
+		log_line("translator: tiler hierarchy 0x0f");
+	}
 	memcpy(code + SHADER_TEXTURED, b2l_mali_shader_textured, sizeof(b2l_mali_shader_textured));
 	memcpy(code + SHADER_SOLID, b2l_mali_shader_solid, sizeof(b2l_mali_shader_solid));
 	memcpy(code + SHADER_MODULATED, b2l_mali_shader_modulated, sizeof(b2l_mali_shader_modulated));

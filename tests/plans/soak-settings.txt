@@ -1,0 +1,216 @@
+# Stability soak: 20x (unlock if needed, open Settings, scroll, home); shot every 5th.
+frames 8 420000
+sleep 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+shot start
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+shot iter-5
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+shot iter-10
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+shot iter-15
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+swipe 720 2200 720 900 400
+sleep 1500
+swipe 720 900 720 2200 400
+sleep 1500
+shot iter-20
+key home
+settle 2000 20000
+shot end
+restart

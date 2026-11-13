@@ -1,0 +1,27 @@
+bootarg b2l_gpu_ui=0
+# Lock screen, home, search, Settings and a scroll. Display is 1440x2904.
+trace PosterBoard
+frames 8 420000
+sleep 15000
+key home
+settle 1500 20000
+shot lock
+swipe 720 2903 720 1300 180
+settle 2000 20000
+shot home
+swipe 720 700 720 1900 300
+sleep 2500
+shot search
+key home
+settle 2000 20000
+tap 202 384
+sleep 2500
+shot settings
+settle 2000 20000
+shot settled
+swipe 720 2200 720 900 400
+settle 2000 20000
+shot scrolled
+key home
+settle 2000 20000
+restart

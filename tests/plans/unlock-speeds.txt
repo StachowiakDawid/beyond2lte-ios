@@ -1,0 +1,26 @@
+# GPU path: is the unlock failure timing-dependent? Several swipe speeds.
+frames 8 420000
+sleep 15000
+key home
+settle 1500 20000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+shot fast
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 600
+settle 1500 15000
+shot medium
+key home
+settle 1500 15000
+swipe 720 2903 720 600 1200
+settle 1500 15000
+shot slow
+key power
+sleep 2000
+key home
+settle 1500 15000
+swipe 720 2880 720 1600 300
+settle 1500 15000
+shot rewake
+restart

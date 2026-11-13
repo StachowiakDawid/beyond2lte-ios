@@ -1,0 +1,11 @@
+# Lock screen poster: capture it, then idle so the unified log reaches disk.
+frames 8 420000
+sleep 60000
+key home
+settle 1500 15000
+shot lock
+sleep 5000
+shot lock-5s
+key home
+sleep 120000
+restart

@@ -1,0 +1,5 @@
+# USB stage 2: bring up the controller, enumerate as ADB, stay up 6 minutes.
+bootarg b2l_usb=2
+frames 1 420000
+sleep 360000
+restart

@@ -1,0 +1,5 @@
+# Idle CPU profile with user/system split.
+bootarg b2l_perf=1
+frames 1 420000
+sleep 150000
+restart

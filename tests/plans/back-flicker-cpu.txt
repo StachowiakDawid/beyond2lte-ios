@@ -1,0 +1,76 @@
+bootarg b2l_gpu_ui=0
+# Back-navigation flicker: Settings > StandBy, tap '<', frames at staggered delays.
+frames 8 420000
+sleep 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 3000
+settle 1500 15000
+tap 720 2470
+sleep 1500
+settle 1000 8000
+tap 122 252
+shot b0d0a
+shot b0d0b
+settle 1000 8000
+tap 720 2470
+sleep 1500
+settle 1000 8000
+tap 122 252
+sleep 80
+shot b0d80a
+shot b0d80b
+settle 1000 8000
+tap 720 2470
+sleep 1500
+settle 1000 8000
+tap 122 252
+sleep 160
+shot b0d160a
+shot b0d160b
+settle 1000 8000
+tap 720 2470
+sleep 1500
+settle 1000 8000
+tap 122 252
+sleep 240
+shot b0d240a
+shot b0d240b
+settle 1000 8000
+tap 720 2470
+sleep 1500
+settle 1000 8000
+tap 122 252
+shot b1d0a
+shot b1d0b
+settle 1000 8000
+tap 720 2470
+sleep 1500
+settle 1000 8000
+tap 122 252
+sleep 80
+shot b1d80a
+shot b1d80b
+settle 1000 8000
+tap 720 2470
+sleep 1500
+settle 1000 8000
+tap 122 252
+sleep 160
+shot b1d160a
+shot b1d160b
+settle 1000 8000
+tap 720 2470
+sleep 1500
+settle 1000 8000
+tap 122 252
+sleep 240
+shot b1d240a
+shot b1d240b
+settle 1000 8000
+key home
+settle 1500 15000
+restart

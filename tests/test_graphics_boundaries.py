@@ -37,10 +37,13 @@ using IOReturn=int;
 enum{kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnNoSpace=2,kIOReturnVMError=3};
 struct Map { uint64_t a; uint64_t getAddress() { return a; } };
 struct B2LSurfaceRef { Map *data, *state; };
+#define B2L_SURFACE_MAX_PLANES 20
+struct b2l_surface_plane { uint32_t width,height,bytesPerRow,offset,size; uint16_t bytesPerElement; uint8_t elementWidth,elementHeight; };
 struct B2LSurface {
  uint32_t id,width,height,bytesPerRow,offset,pixelFormat,allocSize;
  uint16_t bytesPerElement; uint8_t elementWidth,elementHeight;
- uint32_t cacheMode,parentID;
+ uint32_t cacheMode,planeCount,parentID;
+ b2l_surface_plane planes[B2L_SURFACE_MAX_PLANES];
 };
 ''' + reply + r'''
 struct Descriptor { int prepare(int){return 0;} int complete(int){return 0;}
@@ -100,13 +103,25 @@ int main() {
   b2l_blit(dst,64,4,4,16,src,64,4,4,16,0,x,x,x,x,x,x);
  }
  Map data{0x12345678000},state{0x98765432000};B2LSurfaceRef ref{&data,&state};
- B2LSurface surf{19,1080,2400,4352,64,0x42475241,10444864,4,1,1,0,0};
+ B2LSurface surf{19,1080,2400,4352,64,0x42475241,10444864,4,1,1,0,0,0,{}};
  uint8_t *out=(uint8_t*)malloc(B2L_SURFACE_RESULT_SIZE);memset(out,0xa5,B2L_SURFACE_RESULT_SIZE);
  b2l_surface_fill_result(&surf,&ref,out);
  assert(u64(out,0)==data.a&&u64(out,8)==state.a&&u64(out,16)==state.a+0x800);
  assert(u64(out,0x20)==surf.allocSize&&u64(out,0x28)==1080&&u64(out,0x30)==2400);
  assert(u64(out,0x38)==4352&&u64(out,0x40)==64&&out[0x58]==0);
  for(unsigned i=0x74;i<B2L_SURFACE_RESULT_SIZE;++i)assert(out[i]==0);
+ /* Two-plane 4:2:0 surface: plane entries of 0x98 bytes from 0x88. */
+ B2LSurface yuv{20,1440,2904,0,0,0x34323066,6291456,1,1,1,0,2,0,{}};
+ yuv.planes[0]={1440,2904,1472,0,4274688,1,1,1};
+ yuv.planes[1]={720,1452,1472,4276224,2137344,2,1,1};
+ memset(out,0xa5,B2L_SURFACE_RESULT_SIZE);b2l_surface_fill_result(&yuv,&ref,out);
+ assert(*(uint32_t*)(out+0x58)==2);
+ assert(u64(out,0x88)==1440&&u64(out,0x90)==2904&&u64(out,0xa0)==0&&u64(out,0xa8)==1472&&u64(out,0xb0)==4274688);
+ assert(*(uint16_t*)(out+0xb8)==1&&out[0xba]==1&&out[0xbb]==1);
+ unsigned p1=0x88+0x98;
+ assert(u64(out,p1)==720&&u64(out,p1+8)==1452&&u64(out,p1+0x18)==4276224&&u64(out,p1+0x20)==1472&&u64(out,p1+0x28)==2137344);
+ assert(*(uint16_t*)(out+p1+0x30)==2&&out[p1+0x32]==1&&out[p1+0x33]==1);
+ for(unsigned i=0x88+2*0x98;i<B2L_SURFACE_RESULT_SIZE;++i)assert(out[i]==0);
  free(out);
  uint8_t guarded[42];memset(guarded,0xa5,sizeof(guarded));
  IOExternalMethodArguments q;q.structureOutput=guarded+1;q.structureOutputSize=40;

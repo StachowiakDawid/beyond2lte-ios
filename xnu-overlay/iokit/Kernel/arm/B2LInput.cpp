@@ -16,7 +16,7 @@ extern "C" {
 #include "B2LSecTsParser.h"
 }
 extern "C" void b2l_hid_key(int,int);
-extern "C" void b2l_power_request_recovery(void);
+extern "C" void b2l_power_request_recovery(const char *why);
 extern "C" void b2l_hid_touch(int,int,int,int);
 class B2LInput : public IOService {
     OSDeclareDefaultStructors(B2LInput);
@@ -186,7 +186,7 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
     /* Both volume keys for 3 s: restart into recovery (B2LPower.cpp). */
     if(s->stable[1]&&s->stable[2]){
         if(!s->chordStart)s->chordStart=begin;
-        else if(begin-s->chordStart>=3000000)b2l_power_request_recovery();
+        else if(begin-s->chordStart>=3000000)b2l_power_request_recovery("volume keys held");
     }else s->chordStart=0;
     if(s->initPending && begin>=s->nextInitUS)s->initializeTouch();
     if(s->touch){

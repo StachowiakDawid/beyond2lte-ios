@@ -265,6 +265,23 @@ def main():
     root.pref('com.apple.springboard', {'MCForceShowCloudConfigurationUI': False})
     root.pref('com.apple.managedconfiguration.notbackedup', {
         'LockdownActivationIndicatesCloudConfigurationAvailable': False})
+    # With this empty, every keyboard dock update in Spotlight rewrote it through
+    # kbd, which did not persist it, and the change notification started the next
+    # update: a main-thread loop that cost Spotlight its keyboard (0191).
+    root.pref('com.apple.keyboard.preferences', {'DictationLanguagesEnabled': {'en_US': True},
+        # The one-time "slide to type" card covers the keyboard in unattended tests.
+        'DidShowContinuousPathIntroduction': True})
+    # -[AFDictationConnection forcedOfflineDictationIsAvailableForLanguage:synchronous:]
+    # caches the installed offline languages from this key. While the key is absent
+    # the cache stays nil, so every availability query also queues
+    # _availabilityChanged and observers query again: an endless loop in Spotlight.
+    # An empty status (no offline languages) is cached and ends it.
+    root.pref('com.apple.assistant.support', {'Offline Dictation Status': {}})
+    # Reduce Transparency. iOS 26 glass materials are Metal-only; the software
+    # renderer leaves them out (no key caps on the light keyboard, rows showing
+    # through the floating search bar). With this on, UIKit uses opaque
+    # backgrounds it can draw. Settings > Accessibility > Display & Text Size.
+    root.pref('com.apple.Accessibility', {'EnhancedBackgroundContrastEnabled': True})
     ark = activation_ark(root, build, product)
     links = 0 if args.no_cryptex_links else cryptex_links(root)
     report = {

@@ -1,0 +1,18 @@
+# 0176 check: boot timing, idle CPU, lock and home screen.
+bootarg b2l_perf=1
+frames 1 420000
+frames 8 300000
+sleep 60000
+key home
+settle 1500 15000
+shot lock
+swipe 720 2903 720 1300 180
+settle 1500 15000
+shot home
+tap 202 384
+sleep 3000
+settle 1500 15000
+shot settings
+key home
+settle 1500 15000
+restart

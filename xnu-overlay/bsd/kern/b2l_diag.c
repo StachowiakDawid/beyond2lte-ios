@@ -27,6 +27,19 @@ void b2l_diag_record(const char *fmt,...)
     if((size_t)n>=sizeof(text))text[used-1]='\n';
     b2l_log_append_bytes(text,used);
 }
+int b2l_diag_enabled(void)
+{
+    static char *seen;static int value;
+    char *args=PE_boot_args();
+    if(args!=__atomic_load_n(&seen,__ATOMIC_ACQUIRE)){
+        int on=0,off=0;
+        PE_parse_boot_argn("b2l_diag",&on,sizeof(on));
+        PE_parse_boot_argn("b2l_diag_off",&off,sizeof(off));
+        __atomic_store_n(&value,on==1&&off!=1,__ATOMIC_RELAXED);
+        __atomic_store_n(&seen,args,__ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&value,__ATOMIC_RELAXED);
+}
 static int progress_role(void)
 {
     proc_t p=current_proc();if(!p||!proc_is64bit(p))return -1;
@@ -38,7 +51,7 @@ static int progress_role(void)
     else if(!strcmp(p->p_comm,"assetsd"))r=4;
     else if(!strcmp(p->p_comm,"tccd"))r=5;
     if(r<0)return -1;
-    int requested=0;PE_parse_boot_argn("b2l_diag",&requested,sizeof(requested));
+    int requested=b2l_diag_enabled();
     return requested==1?r:-1;
 }
 static int role(void)
@@ -115,7 +128,7 @@ static void progress_note(int r,unsigned event,uint64_t a,uint64_t b,uint64_t c,
 }
 void b2l_diag_progress(void)
 {
-    int requested=0;PE_parse_boot_argn("b2l_diag",&requested,sizeof(requested));if(requested!=1)return;
+    int requested=b2l_diag_enabled();if(requested!=1)return;
     static const char *const names[]={"SpringBoard","backboardd","container","lsd","assetsd","tccd"};
     uint64_t now=progress_seconds();unsigned records=0,busy=0;
     for(unsigned r=0;r<B2L_PROGRESS_ROLES;r++)for(unsigned i=0;i<B2L_PROGRESS_SLOTS;i++){
@@ -141,8 +154,13 @@ struct sample_slot {uint64_t tid,last;unsigned count,window;};
 static struct sample_slot slots[4][16];
 /* Current thread only, before potentially blocking native calls. A thread
  * which never returns still leaves its entry PC/stack in the persistent log. */
+static void slow_sys_enter(unsigned code);
+static void trace_mach(int32_t id,uint32_t remote);
+static void slow_recv_enter(void);
 void b2l_diag_wait(const char *kind,uint64_t a,uint64_t b,uint64_t c)
 {
+    if(!strcmp(kind,"syscall"))slow_sys_enter((unsigned)a);
+    else if(!strcmp(kind,"mach-recv"))slow_recv_enter();
     int pr=progress_role();
     progress_note(pr,!strcmp(kind,"syscall")?1:2,a,b,c,0);
     int r=pr<4?pr:-1;if(r<0)return;
@@ -229,7 +247,7 @@ static void tcc_ipc(int rx,uint64_t addr,uint32_t n,uint32_t bits,int32_t id,
     proc_t p=current_proc();if(!p||!proc_is64bit(p))return;
     int slot=!strcmp(p->p_comm,"assetsd")?0:!strcmp(p->p_comm,"tccd")?1:-1;
     if(slot<0)return;
-    int requested=0;PE_parse_boot_argn("b2l_diag",&requested,sizeof(requested));
+    int requested=b2l_diag_enabled();
     if(requested!=1)return;
     uint32_t h[7]={0};
     if(rx){
@@ -281,9 +299,212 @@ static int gui_window(void)
 /* Send arguments describe the current user wire ABI, including vector calls.
  * On receive, header/descriptor count are re-read only after native copyout.
  * Copy failures and truncated payloads are diagnostics, never new IPC errors. */
+/*
+ * Boot latency (bootarg b2l_slow=1): for SpringBoard and backboardd threads,
+ * remember each send's receiver; when the same thread next receives more
+ * than 500 ms later, log how long it waited and on which process.
+ */
+int b2l_port_receiver_pid(uint32_t name);
+struct vm_shared_region;
+extern struct vm_shared_region *vm_shared_region_get(task_t task);
+extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *sr,mach_vm_offset_t *start);
+extern void vm_shared_region_deallocate(struct vm_shared_region *sr);
+/* Processes on the boot path to the first frame. */
+static int slow_proc(proc_t p)
+{
+    return !strcmp(p->p_comm,"SpringBoard")?1:!strcmp(p->p_comm,"backboardd")?2:
+        !strcmp(p->p_comm,"notifyd")?3:0;
+}
+static int slow_cache_logged[4];
+static void slow_log_cache(proc_t p)
+{
+    int which=slow_proc(p);
+    if(__atomic_exchange_n(&slow_cache_logged[which],1,__ATOMIC_RELAXED))return;
+    struct vm_shared_region *sr=vm_shared_region_get(proc_task(p));
+    mach_vm_offset_t start=0;
+    if(sr){if(vm_shared_region_start_address(sr,&start)!=KERN_SUCCESS)start=0;vm_shared_region_deallocate(sr);}
+    b2l_diag_record("B2L SLOWCACHE: %s[%d] shared cache at 0x%llx\n",p->p_comm,proc_pid(p),(uint64_t)start);
+}
+static int slow_enabled(void)
+{
+    static char *seen;static int value;
+    char *args=PE_boot_args();
+    if(args!=__atomic_load_n(&seen,__ATOMIC_ACQUIRE)){
+        int on=0;PE_parse_boot_argn("b2l_slow",&on,sizeof(on));
+        __atomic_store_n(&value,on==1,__ATOMIC_RELAXED);
+        __atomic_store_n(&seen,args,__ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&value,__ATOMIC_RELAXED);
+}
+#define B2L_SLOW_SLOTS 128u
+#define B2L_SLOW_FRAMES 12u
+struct slow_slot { uint64_t tid, sent, recv; int32_t id; int pid; uint32_t nbt, nrbt; uintptr_t bt[B2L_SLOW_FRAMES], rbt[B2L_SLOW_FRAMES]; };
+static struct slow_slot slow_slots[B2L_SLOW_SLOTS];
+static uint32_t slow_logged;
+static int slow_bbd_pid;
+static void slow_ipc(int rx,int32_t id,uint32_t remote)
+{
+    if(!slow_enabled())return;
+    proc_t p=current_proc();if(!p)return;
+    int which_proc=slow_proc(p);if(!which_proc)return;
+    if(which_proc==2)__atomic_store_n(&slow_bbd_pid,proc_pid(p),__ATOMIC_RELAXED);
+    uint64_t tid=thread_tid(current_thread());
+    unsigned start=(unsigned)(tid%B2L_SLOW_SLOTS);struct slow_slot *slot=NULL;
+    for(unsigned k=0;k<B2L_SLOW_SLOTS;k++){
+        struct slow_slot *c=&slow_slots[(start+k)%B2L_SLOW_SLOTS];
+        if(c->tid==tid){slot=c;break;}
+        if(!c->tid&&!rx){c->tid=tid;slot=c;break;}
+    }
+    if(!slot)return;
+    uint64_t now=mach_absolute_time();
+    if(!rx){
+        slot->sent=now;slot->id=id;slot->pid=b2l_port_receiver_pid(remote);
+        struct backtrace_user_info bi=BTUINFO_INIT;
+        slot->nbt=backtrace_user(slot->bt,B2L_SLOW_FRAMES,NULL,&bi);
+        return;
+    }
+    if(slot->recv){
+        uint64_t rns;absolutetime_to_nanoseconds(now-slot->recv,&rns);slot->recv=0;
+        if(rns>=10000000000ull&&slow_proc(p)<3&&__atomic_fetch_add(&slow_logged,1,__ATOMIC_RELAXED)<600){
+            slow_log_cache(p);
+            b2l_diag_record("B2L SLOWRECV: sec=%llu %s tid=%llu idle receive %llu ms\n",progress_seconds(),p->p_comm,tid,rns/1000000);
+            for(unsigned i=0;i<slot->nrbt&&i<B2L_SLOW_FRAMES;i++)
+                b2l_diag_record("B2L SLOWBT: tid=%llu frame=%u pc=0x%llx\n",tid,i,(uint64_t)slot->rbt[i]);
+        }
+    }
+    if(!slot->sent)return;
+    uint64_t ns;absolutetime_to_nanoseconds(now-slot->sent,&ns);slot->sent=0;
+    if(ns<500000000ull||__atomic_fetch_add(&slow_logged,1,__ATOMIC_RELAXED)>=600)return;
+    slow_log_cache(p);
+    char name[MAXCOMLEN+1]="?";
+    if(slot->pid>0)proc_name(slot->pid,name,sizeof(name));
+    b2l_diag_record("B2L SLOW: sec=%llu %s tid=%llu waited %llu ms on %s[%d] id=0x%x\n",
+        progress_seconds(),p->p_comm,tid,ns/1000000,name,slot->pid,(unsigned)slot->id);
+    for(unsigned i=0;i<slot->nbt&&i<B2L_SLOW_FRAMES;i++)
+        b2l_diag_record("B2L SLOWBT: tid=%llu frame=%u pc=0x%llx\n",tid,i,(uint64_t)slot->bt[i]);
+}
+/* A receive with no send before it: remember when and where it started. */
+static void slow_recv_enter(void)
+{
+    if(!slow_enabled())return;
+    proc_t p=current_proc();if(!p)return;
+    int which=slow_proc(p);if(!which||which==3)return;
+    uint64_t tid=thread_tid(current_thread());
+    unsigned start=(unsigned)(tid%B2L_SLOW_SLOTS);struct slow_slot *slot=NULL;
+    for(unsigned k=0;k<B2L_SLOW_SLOTS;k++){
+        struct slow_slot *c=&slow_slots[(start+k)%B2L_SLOW_SLOTS];
+        if(c->tid==tid){slot=c;break;}
+        if(!c->tid){c->tid=tid;slot=c;break;}
+    }
+    if(!slot||slot->sent)return;
+    slot->recv=mach_absolute_time();
+    struct backtrace_user_info bi=BTUINFO_INIT;
+    slot->nrbt=backtrace_user(slot->rbt,B2L_SLOW_FRAMES,NULL,&bi);
+}
+/* A send which itself blocked (full queue, no timeout) never shows up as a
+ * send-to-receive wait; time the send part of mach_msg2 directly. */
+void b2l_diag_send_done(uint64_t start,int32_t id,uint32_t mr)
+{
+    if(!slow_enabled())return;
+    uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
+    if(ns<500000000ull)return;
+    proc_t p=current_proc();if(!p||!slow_proc(p))return;
+    if(__atomic_fetch_add(&slow_logged,1,__ATOMIC_RELAXED)>=600)return;
+    slow_log_cache(p);
+    uint64_t tid=thread_tid(current_thread());
+    b2l_diag_record("B2L SLOWSEND: sec=%llu %s tid=%llu send blocked %llu ms id=0x%x mr=0x%x\n",
+        progress_seconds(),p->p_comm,tid,ns/1000000,(unsigned)id,mr);
+    uintptr_t bt[B2L_SLOW_FRAMES];struct backtrace_user_info bi=BTUINFO_INIT;
+    unsigned n=backtrace_user(bt,B2L_SLOW_FRAMES,NULL,&bi);
+    for(unsigned i=0;i<n&&i<B2L_SLOW_FRAMES;i++)
+        b2l_diag_record("B2L SLOWBT: tid=%llu frame=%u pc=0x%llx\n",tid,i,(uint64_t)bt[i]);
+}
+/* Slow BSD syscalls of the same processes, minus calls that block by design. */
+struct slow_sys { uint64_t tid, start; unsigned code; };
+static struct slow_sys slow_sys_slots[B2L_SLOW_SLOTS];
+static int slow_sys_idle(unsigned c)
+{
+    return c==7||c==93||c==111||c==230||c==334||(c>=301&&c<=311)||c==363||c==368||c==369||
+        c==374||c==375||c==515||c==544||c==420||c==417;
+}
+static struct slow_sys *slow_sys_slot(uint64_t tid,int add)
+{
+    unsigned start=(unsigned)(tid%B2L_SLOW_SLOTS);
+    for(unsigned k=0;k<B2L_SLOW_SLOTS;k++){
+        struct slow_sys *c=&slow_sys_slots[(start+k)%B2L_SLOW_SLOTS];
+        if(c->tid==tid)return c;
+        if(!c->tid&&add){c->tid=tid;return c;}
+    }
+    return NULL;
+}
+/* Waits on locks, semaphores and select: logged only past 5 s, and not for
+ * notifyd, whose idle threads would flood the log. Event loops stay out. */
+static int slow_sys_lockwait(unsigned c)
+{
+    return c==93||c==334||(c>=301&&c<=311)||c==515||c==544||c==420||c==417||c==111;
+}
+static void slow_sys_enter(unsigned code)
+{
+    if(!slow_enabled())return;
+    proc_t p=current_proc();if(!p)return;
+    int which=slow_proc(p);if(!which)return;
+    if(slow_sys_idle(code)&&!(which<3&&slow_sys_lockwait(code)))return;
+    struct slow_sys *s=slow_sys_slot(thread_tid(current_thread()),1);
+    if(s){s->code=code;s->start=mach_absolute_time();}
+}
+static void slow_sys_exit(unsigned code,int error)
+{
+    if(!slow_enabled())return;
+    proc_t p=current_proc();if(!p||!slow_proc(p))return;
+    uint64_t tid=thread_tid(current_thread());
+    struct slow_sys *s=slow_sys_slot(tid,0);
+    if(!s||!s->start||s->code!=code)return;
+    uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time()-s->start,&ns);s->start=0;
+    if(ns<(slow_sys_idle(code)?5000000000ull:500000000ull)||__atomic_fetch_add(&slow_logged,1,__ATOMIC_RELAXED)>=600)return;
+    slow_log_cache(p);
+    b2l_diag_record("B2L SLOWSYS: sec=%llu %s tid=%llu syscall %u took %llu ms error=%d\n",
+        progress_seconds(),p->p_comm,tid,code,ns/1000000,error);
+    uintptr_t bt[B2L_SLOW_FRAMES];struct backtrace_user_info bi=BTUINFO_INIT;
+    unsigned n=backtrace_user(bt,B2L_SLOW_FRAMES,NULL,&bi);
+    for(unsigned i=0;i<n&&i<B2L_SLOW_FRAMES;i++)
+        b2l_diag_record("B2L SLOWBT: tid=%llu frame=%u pc=0x%llx\n",tid,i,(uint64_t)bt[i]);
+}
+/* Mach semaphore waits (dispatch_semaphore_wait, traps 36-39) over 1 s. */
+static uint32_t construct_fail_logged;
+void b2l_diag_trap_done(int trap,uint64_t start,int result)
+{
+    /* Failed mach_port_construct in any process: a refused port silently
+     * breaks libnotify's dispatch registrations, for one. */
+    if(trap==24&&result!=0&&__atomic_fetch_add(&construct_fail_logged,1,__ATOMIC_RELAXED)<200){
+        proc_t cp=current_proc();
+        uint64_t tid=thread_tid(current_thread());
+        b2l_diag_record("B2L CONSTRUCT FAIL: sec=%llu %s[%d] tid=%llu kr=0x%x\n",progress_seconds(),
+            cp?cp->p_comm:"?",cp?proc_pid(cp):-1,tid,(unsigned)result);
+        uintptr_t bt[12];struct backtrace_user_info bi=BTUINFO_INIT;
+        unsigned n=backtrace_user(bt,12,NULL,&bi);
+        char line[300];int len=snprintf(line,sizeof(line),"B2L CONSTRUCT BT: tid=%llu:",tid);
+        for(unsigned i=0;i<n&&len>0&&len<(int)sizeof(line)-20;i++)len+=snprintf(line+len,sizeof(line)-len," 0x%llx",(uint64_t)bt[i]);
+        b2l_diag_record("%s\n",line);
+    }
+    if(trap<36||trap>39||!slow_enabled())return;
+    proc_t p=current_proc();if(!p)return;
+    int which=slow_proc(p);if(!which||which==3)return;
+    uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
+    if(ns<1000000000ull||__atomic_fetch_add(&slow_logged,1,__ATOMIC_RELAXED)>=600)return;
+    slow_log_cache(p);
+    uint64_t tid=thread_tid(current_thread());
+    b2l_diag_record("B2L SLOWSEMA: sec=%llu %s tid=%llu trap %d took %llu ms result=0x%x\n",
+        progress_seconds(),p->p_comm,tid,trap,ns/1000000,(unsigned)result);
+    uintptr_t bt[B2L_SLOW_FRAMES];struct backtrace_user_info bi=BTUINFO_INIT;
+    unsigned n=backtrace_user(bt,B2L_SLOW_FRAMES,NULL,&bi);
+    for(unsigned i=0;i<n&&i<B2L_SLOW_FRAMES;i++)
+        b2l_diag_record("B2L SLOWBT: tid=%llu frame=%u pc=0x%llx\n",tid,i,(uint64_t)bt[i]);
+}
 void b2l_diag_ipc(int rx,uint64_t addr,uint32_t n,uint32_t bits,int32_t id,
     uint32_t remote,uint32_t local,uint32_t count)
 {
+    slow_ipc(rx,id,remote);
+    if(!rx)trace_mach(id,remote);
     tcc_ipc(rx,addr,n,bits,id,remote,local,count);
     int r=role();if(r<0||rx<0||rx>1||n<24||!addr||addr>UINT64_MAX-n)return;
     uint32_t h[7]={0};
@@ -465,7 +686,7 @@ static void tcc_result(unsigned code,int error,const uint64_t *args)
     proc_t p=current_proc();if(!p||!proc_is64bit(p))return;
     int slot=!strcmp(p->p_comm,"assetsd")?0:!strcmp(p->p_comm,"tccd")?1:-1;
     if(slot<0)return;
-    int requested=0;PE_parse_boot_argn("b2l_diag",&requested,sizeof(requested));
+    int requested=b2l_diag_enabled();
     if(requested!=1)return;
     if(code==SYS___mac_syscall){
         char policy[8];size_t n=0;
@@ -508,9 +729,158 @@ static void gui_event_result(int r,unsigned code,int error,const uint64_t *args)
         return;
     }
 }
+/* Plan-selected process names (B2LTestPlan.cpp). Names are written before the
+ * count is published; readers load the count first. */
+#define B2L_TRACE_NAMES 4u
+#define B2L_TRACE_BUDGET 3000u
+static char b2l_trace_names[B2L_TRACE_NAMES][MAXCOMLEN+1];
+static unsigned b2l_trace_count,b2l_trace_used[B2L_TRACE_NAMES];
+void b2l_trace_set(unsigned index,const char *name)
+{
+    if(index>=B2L_TRACE_NAMES||!name)return;
+    strlcpy(b2l_trace_names[index],name,sizeof(b2l_trace_names[index]));
+    unsigned want=index+1,have=__atomic_load_n(&b2l_trace_count,__ATOMIC_RELAXED);
+    if(want>have)__atomic_store_n(&b2l_trace_count,want,__ATOMIC_RELEASE);
+}
+/* 0: no path argument, 1: path in a0, 2: path in a1. */
+static int trace_path_arg(unsigned code)
+{
+    switch(code){
+    case SYS_open: case SYS_open_nocancel: case SYS_stat64: case SYS_lstat64: case SYS_access:
+    case SYS_fsctl: case SYS_getattrlist: case SYS_setattrlist: case SYS_mkdir: case SYS_rename:
+    case SYS_unlink: case SYS_chmod: case SYS_chown: case SYS_rmdir: case SYS_truncate:
+    case SYS_readlink: case SYS_setxattr: case SYS_getxattr: case SYS_removexattr:
+    case SYS_listxattr: case SYS_open_dprotected_np: case SYS_chflags: case SYS_utimes:
+        return 1;
+    case SYS_openat: case SYS_openat_nocancel: case SYS_fstatat64: case SYS_mkdirat:
+    case SYS_unlinkat: case SYS_faccessat: case SYS_getattrlistat: case SYS_readlinkat:
+    case SYS_fchmodat: case SYS_fchownat: case SYS_renameat:
+        return 2;
+    }
+    return 0;
+}
+/* Every BSD syscall of a traced process, by number (successes too): the
+ * profiler logs the busiest numbers each 10 s (0168: launchd 60000/s). */
+static uint32_t b2l_trace_hist[B2L_TRACE_NAMES][560];
+static uint32_t b2l_trace_samples;
+static void trace_count(unsigned code,const uint64_t *args)
+{
+    unsigned n=__atomic_load_n(&b2l_trace_count,__ATOMIC_ACQUIRE);
+    if(!n||code>=560)return;
+    proc_t p=current_proc();if(!p)return;
+    for(unsigned i=0;i<n;i++){
+        if(strncmp(p->p_comm,b2l_trace_names[i],MAXCOMLEN))continue;
+        uint32_t seen=__atomic_fetch_add(&b2l_trace_hist[i][code],1,__ATOMIC_RELAXED);
+        /* A busy loop shows up as one number seen thousands of times: sample
+         * its arguments, and for __mac_syscall the policy it asks. */
+        if(args&&seen==2000&&__atomic_fetch_add(&b2l_trace_samples,1,__ATOMIC_RELAXED)<120){
+            char policy[40];size_t len=0;policy[0]=0;
+            if(code==SYS___mac_syscall&&copyinstr((user_addr_t)args[0],policy,sizeof(policy),&len))strlcpy(policy,"?",sizeof(policy));
+            b2l_diag_record("B2L TRACE SAMPLE: %s pid=%d tid=%llu sys=%u a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx policy=%s\n",
+                p->p_comm,proc_selfpid(),thread_tid(current_thread()),code,args[0],args[1],args[2],args[3],args[4],policy);
+            uintptr_t bt[32];struct backtrace_user_info bi=BTUINFO_INIT;
+            unsigned n=backtrace_user(bt,32,NULL,&bi);
+            char line[720];int len2=snprintf(line,sizeof(line),"B2L TRACE BT: tid=%llu sys=%u:",thread_tid(current_thread()),code);
+            for(unsigned i=0;i<n&&len2>0&&len2<(int)sizeof(line)-20;i++)len2+=snprintf(line+len2,sizeof(line)-len2," 0x%llx",(uint64_t)bt[i]);
+            b2l_diag_record("%s\n",line);
+        }
+        return;
+    }
+}
+/* Mach sends of traced processes by (receiving process, msgh_id). */
+struct trace_mach_slot { int pid; int32_t id; uint32_t count; };
+static struct trace_mach_slot trace_mach_slots[4][32];
+int b2l_port_receiver_pid(uint32_t name);
+static void trace_mach(int32_t id,uint32_t remote)
+{
+    unsigned n=__atomic_load_n(&b2l_trace_count,__ATOMIC_ACQUIRE);
+    if(!n)return;
+    proc_t p=current_proc();if(!p)return;
+    for(unsigned i=0;i<n&&i<4;i++){
+        if(strncmp(p->p_comm,b2l_trace_names[i],MAXCOMLEN))continue;
+        int pid=b2l_port_receiver_pid(remote);
+        for(unsigned k=0;k<32;k++){
+            struct trace_mach_slot *t=&trace_mach_slots[i][k];
+            if(t->count&&t->pid==pid&&t->id==id){
+                uint32_t c=__atomic_fetch_add(&t->count,1,__ATOMIC_RELAXED)+1;
+                if(c==2000&&__atomic_fetch_add(&b2l_trace_samples,1,__ATOMIC_RELAXED)<120){
+                    uintptr_t bt[32];struct backtrace_user_info bi=BTUINFO_INIT;
+                    unsigned nb=backtrace_user(bt,32,NULL,&bi);
+                    char line[720];int len=snprintf(line,sizeof(line),"B2L TRACE MACHBT: %s to[%d] id=0x%x:",p->p_comm,pid,(unsigned)id);
+                    for(unsigned b=0;b<nb&&len>0&&len<(int)sizeof(line)-20;b++)len+=snprintf(line+len,sizeof(line)-len," 0x%llx",(uint64_t)bt[b]);
+                    b2l_diag_record("%s\n",line);
+                }
+                return;
+            }
+            if(!t->count){t->pid=pid;t->id=id;__atomic_store_n(&t->count,1,__ATOMIC_RELAXED);return;}
+        }
+        return;
+    }
+}
+static void trace_mach_report(unsigned i)
+{
+    if(i>=4)return;
+    char line[400];int len=snprintf(line,sizeof(line),"B2L CPU: %s mach sends:",b2l_trace_names[i]);
+    for(unsigned k=0;k<6&&len>0&&len<(int)sizeof(line)-48;k++){
+        int best=-1;uint32_t bc=0;
+        for(unsigned j=0;j<32;j++)if(trace_mach_slots[i][j].count>bc){bc=trace_mach_slots[i][j].count;best=(int)j;}
+        if(best<0)break;
+        char name[MAXCOMLEN+1]="?";int pid=trace_mach_slots[i][best].pid;
+        if(pid>0)proc_name(pid,name,sizeof(name));
+        len+=snprintf(line+len,sizeof(line)-(size_t)len," %s[%d]/0x%x=%u",name,pid,(unsigned)trace_mach_slots[i][best].id,bc);
+        trace_mach_slots[i][best].count=0;
+    }
+    bzero(trace_mach_slots[i],sizeof(trace_mach_slots[i]));
+    if(len>0&&len<(int)sizeof(line)-1){line[len++]='\n';line[len]=0;b2l_diag_record("%s",line);}
+}
+static void trace_hist_report(void)
+{
+    unsigned n=__atomic_load_n(&b2l_trace_count,__ATOMIC_ACQUIRE);
+    for(unsigned i=0;i<n;i++){
+        char line[300];int len=snprintf(line,sizeof(line),"B2L CPU: %s syscalls:",b2l_trace_names[i]);
+        for(unsigned k=0;k<6&&len>0&&len<(int)sizeof(line)-24;k++){
+            unsigned best=0;uint32_t bc=0;
+            for(unsigned c=0;c<560;c++){uint32_t v=__atomic_load_n(&b2l_trace_hist[i][c],__ATOMIC_RELAXED);if(v>bc){bc=v;best=c;}}
+            if(!bc)break;
+            len+=snprintf(line+len,sizeof(line)-(size_t)len," %u=%u",best,bc);
+            __atomic_store_n(&b2l_trace_hist[i][best],0,__ATOMIC_RELAXED);
+        }
+        for(unsigned c=0;c<560;c++)__atomic_store_n(&b2l_trace_hist[i][c],0,__ATOMIC_RELAXED);
+        if(len>0&&len<(int)sizeof(line)-1){line[len++]='\n';line[len]=0;b2l_diag_record("%s",line);}
+        trace_mach_report(i);
+    }
+}
+static void trace_syscall(unsigned code,int error,const uint64_t *args)
+{
+    unsigned n=__atomic_load_n(&b2l_trace_count,__ATOMIC_ACQUIRE);
+    if(!n)return;
+    proc_t p=current_proc();if(!p)return;
+    for(unsigned i=0;i<n;i++){
+        if(strncmp(p->p_comm,b2l_trace_names[i],MAXCOMLEN))continue;
+        if(__atomic_fetch_add(&b2l_trace_used[i],1,__ATOMIC_RELAXED)>=B2L_TRACE_BUDGET)return;
+        char path[256];size_t len=0;int which=trace_path_arg(code);
+        path[0]=0;
+        if(which&&copyinstr((user_addr_t)args[which-1],path,sizeof(path),&len))strlcpy(path,"?",sizeof(path));
+        /* A failing send: its text names what the sender keeps doing (0165:
+         * launchd's log lines to an unread socket, ENOBUFS). */
+        if((code==SYS_sendto||code==SYS_write||code==SYS_sendmsg)&&code!=SYS_sendmsg&&args[1]&&args[2]){
+            size_t n=args[2]<180?(size_t)args[2]:180;
+            if(!copyin((user_addr_t)args[1],path,n)){
+                for(size_t k=0;k<n;k++)if((unsigned char)path[k]<32||(unsigned char)path[k]>126)path[k]='.';
+                path[n]=0;
+            } else strlcpy(path,"?",sizeof(path));
+        }
+        b2l_diag_record("B2L TRACE: %s pid=%d tid=%llu sys=%u err=%d a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx path=%s\n",
+            p->p_comm,proc_selfpid(),thread_tid(current_thread()),code,error,args[0],args[1],args[2],args[3],path);
+        return;
+    }
+}
 void b2l_diag_syscall(unsigned code,int error,const uint64_t *args)
 {
     b2l_diag_checkpoint();
+    slow_sys_exit(code,error);
+    trace_count(code,args);
+    if(error&&args)trace_syscall(code,error,args);
     progress_note(progress_role(),3,code,args?args[0]:0,args?args[1]:0,error);
     tcc_result(code,error,args);
     int r=role();if(r<0||!args)return;
@@ -561,4 +931,134 @@ void b2l_diag_service(const char *className,const char *matchName,uint64_t timeo
     b2l_diag_record("B2L IOKITWAIT: pid=%d tid=%llu class=%.96s name=%.96s timeout_ns=%llu\n",
         proc_selfpid(),thread_tid(current_thread()),className?className:"-",matchName?matchName:"-",timeout);
     b2l_diag_wait("iokit-wait",timeout,0,0);
+}
+
+/*
+ * CPU profile for test plans (`bootarg b2l_perf=1`, read 55 s after start so
+ * the plan's argument is in): every 10 s, each process's user+system time
+ * since the last sample; the top 8 and the total across all CPUs.
+ */
+#include <sys/bsdtask_info.h>
+extern void IOSleep(unsigned int milliseconds);
+extern kern_return_t thread_terminate(thread_t);
+void b2l_perf_start(void);
+#define B2L_PERF_MAX 640u
+struct b2l_perf_sample { int pid; uint64_t abs, sys; uint32_t threads, syscalls, mach, faults, csw; char name[MAXCOMLEN + 1]; };
+static struct b2l_perf_sample *perf_prev, *perf_cur;
+static unsigned perf_prev_n, perf_cur_n;
+static int perf_ids_pid;
+int b2l_task_thread_pcs(task_t task, uint64_t *out, int max_threads);
+/* identityservices spends ~7 s of every 10 in the kernel after boot: where? */
+static void perf_sample_ids(void)
+{
+    int pid = perf_ids_pid; if (pid <= 0) return;
+    proc_t p = proc_find(pid); if (p == PROC_NULL) return;
+    for (int round = 0; round < 3; round++) {
+        uint64_t pcs[2 * 12]; int n = b2l_task_thread_pcs(proc_task(p), pcs, 12);
+        char line[600]; int len = snprintf(line, sizeof(line), "B2L IDS: sec=%llu round=%d threads=%d:", progress_seconds(), round, n);
+        for (int i = 0; i < n && len > 0 && len < (int)sizeof(line) - 40; i++)
+            len += snprintf(line + len, sizeof(line) - len, " %llx/%llx", pcs[2 * i], pcs[2 * i + 1]);
+        b2l_diag_record("%s\n", line);
+        IOSleep(300);
+    }
+    proc_rele(p);
+}
+static int perf_callout(proc_t p, void *arg __unused)
+{
+    if (perf_cur_n >= B2L_PERF_MAX) return PROC_RETURNED;
+    task_t t = proc_task(p);
+    if (!t) return PROC_RETURNED;
+    struct proc_taskinfo_internal ti;
+    bzero(&ti, sizeof(ti));
+    fill_taskprocinfo(t, &ti);
+    struct b2l_perf_sample *s = &perf_cur[perf_cur_n++];
+    s->pid = proc_pid(p);
+    s->abs = ti.pti_total_user + ti.pti_total_system;
+    s->sys = ti.pti_total_system;
+    s->threads = (uint32_t)ti.pti_threadnum;
+    s->syscalls = (uint32_t)ti.pti_syscalls_unix;
+    s->mach = (uint32_t)ti.pti_syscalls_mach;
+    s->faults = (uint32_t)ti.pti_faults;
+    s->csw = (uint32_t)ti.pti_csw;
+    strlcpy(s->name, p->p_comm, sizeof(s->name));
+    if (!strncmp(p->p_comm, "identityservice", 15)) perf_ids_pid = s->pid;
+    return PROC_RETURNED;
+}
+static void perf_thread(void *arg __unused, wait_result_t w __unused)
+{
+    IOSleep(55000);
+    int enabled = 0;
+    PE_parse_boot_argn("b2l_perf", &enabled, sizeof(enabled));
+    if (enabled != 1) { thread_terminate(current_thread()); return; }
+    perf_prev = kalloc_data(sizeof(*perf_prev) * B2L_PERF_MAX, Z_WAITOK | Z_ZERO);
+    perf_cur = kalloc_data(sizeof(*perf_cur) * B2L_PERF_MAX, Z_WAITOK | Z_ZERO);
+    if (!perf_prev || !perf_cur) { thread_terminate(current_thread()); return; }
+    b2l_diag_record("B2L CPU: profiling every 10 s\n");
+    uint64_t last = mach_absolute_time();
+    for (;;) {
+        perf_cur_n = 0;
+        proc_iterate(PROC_ALLPROCLIST, perf_callout, NULL, NULL, NULL);
+        uint64_t now = mach_absolute_time(), wall_ns, busy_ns = 0;
+        absolutetime_to_nanoseconds(now - last, &wall_ns);
+        last = now;
+        static uint64_t delta[B2L_PERF_MAX], dsys[B2L_PERF_MAX];
+        static uint32_t dcalls[B2L_PERF_MAX], dmach[B2L_PERF_MAX], dfault[B2L_PERF_MAX], dcsw[B2L_PERF_MAX];
+        for (unsigned i = 0; i < perf_cur_n; i++) {
+            uint64_t before = 0, sys_before = 0, ns = 0, sns = 0; uint32_t calls_before = 0, mach_before = 0, fault_before = 0, csw_before = 0;
+            for (unsigned j = 0; j < perf_prev_n; j++)
+                if (perf_prev[j].pid == perf_cur[i].pid) { before = perf_prev[j].abs; sys_before = perf_prev[j].sys; calls_before = perf_prev[j].syscalls; mach_before = perf_prev[j].mach; fault_before = perf_prev[j].faults; csw_before = perf_prev[j].csw; break; }
+            if (perf_prev_n && perf_cur[i].abs >= before) absolutetime_to_nanoseconds(perf_cur[i].abs - before, &ns);
+            if (perf_prev_n && perf_cur[i].sys >= sys_before) absolutetime_to_nanoseconds(perf_cur[i].sys - sys_before, &sns);
+            delta[i] = ns; dsys[i] = sns; dcalls[i] = perf_cur[i].syscalls - calls_before; dmach[i] = perf_cur[i].mach - mach_before; dfault[i] = perf_cur[i].faults - fault_before; dcsw[i] = perf_cur[i].csw - csw_before;
+            busy_ns += ns;
+        }
+        int top_i[8]; uint64_t top_ns[8], top_sys[8]; uint32_t top_calls[8], top_mach[8], top_fault[8], top_csw[8]; unsigned top_n = 0;
+        for (; top_n < 8; top_n++) {
+            int best = -1;
+            for (unsigned i = 0; i < perf_cur_n; i++)
+                if (delta[i] && (best < 0 || delta[i] > delta[best])) best = (int)i;
+            if (best < 0) break;
+            top_i[top_n] = best; top_ns[top_n] = delta[best]; delta[best] = 0;
+            top_sys[top_n] = dsys[best]; top_calls[top_n] = dcalls[best]; top_mach[top_n] = dmach[best]; top_fault[top_n] = dfault[best]; top_csw[top_n] = dcsw[best];
+        }
+        if (perf_prev_n && wall_ns) {
+            char line[1100]; int n = snprintf(line, sizeof(line), "B2L CPU: sec=%llu load=%llu%% of 8 cpus:",
+                progress_seconds(), busy_ns * 100 / (wall_ns * 8));
+            for (unsigned k = 0; k < top_n && n > 0 && n < (int)sizeof(line) - 48; k++)
+                n += snprintf(line + n, sizeof(line) - (size_t)n, " %s[%d]=%llums(sys%llu,bsd%u,mach%u,flt%u,csw%u,thr%u)", perf_cur[top_i[k]].name,
+                    perf_cur[top_i[k]].pid, top_ns[k] / 1000000, top_sys[k] / 1000000, top_calls[k], top_mach[k], top_fault[k], top_csw[k], perf_cur[top_i[k]].threads);
+            if (n > 0 && n < (int)sizeof(line) - 1) { line[n++] = '\n'; line[n] = 0; }
+            b2l_diag_record("%s", line);
+        }
+        trace_hist_report();
+        perf_sample_ids();
+        struct b2l_perf_sample *t = perf_prev; perf_prev = perf_cur; perf_cur = t;
+        perf_prev_n = perf_cur_n;
+        IOSleep(10000);
+    }
+}
+/* With b2l_slow=1: backboardd's main-thread user stack every 2 s, 60-120 s. */
+int b2l_task_main_stack(task_t task,uint64_t *pcs,int max);
+static void mainbt_thread(void *arg __unused, wait_result_t w __unused)
+{
+    IOSleep(60000);
+    for(unsigned k=0;k<30&&slow_enabled();k++){
+        int pid=__atomic_load_n(&slow_bbd_pid,__ATOMIC_RELAXED);
+        proc_t p=pid>0?proc_find(pid):PROC_NULL;
+        if(p!=PROC_NULL){
+            uint64_t pcs[14];int n=b2l_task_main_stack(proc_task(p),pcs,14);
+            proc_rele(p);
+            char line[400];int len=snprintf(line,sizeof(line),"B2L MAINBT: sec=%llu pid=%d frames=%d:",progress_seconds(),pid,n);
+            for(int i=0;i<n&&len>0&&len<(int)sizeof(line)-20;i++)len+=snprintf(line+len,sizeof(line)-len," 0x%llx",pcs[i]);
+            b2l_diag_record("%s\n",line);
+        }
+        IOSleep(2000);
+    }
+    thread_terminate(current_thread());
+}
+void b2l_perf_start(void)
+{
+    thread_t thread;
+    if (kernel_thread_start(perf_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    if (kernel_thread_start(mainbt_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

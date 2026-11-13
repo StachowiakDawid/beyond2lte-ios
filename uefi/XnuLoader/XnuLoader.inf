@@ -23,6 +23,8 @@
   BootPayload.c
   BootDevicePath.h
   BootMetadata.h
+  b2l_power.h
+  b2l_wdt.h
   CacheEfi.c
   CacheHfs.c
   CacheSha.c
@@ -41,6 +43,7 @@
   UefiBootServicesTableLib
   UefiLib
   DevicePathLib
+  PrintLib
 
 [Protocols]
   gEfiLoadedImageProtocolGuid

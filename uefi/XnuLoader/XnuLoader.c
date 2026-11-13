@@ -14,6 +14,7 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
+#include <Library/PrintLib.h>
 #include "MachO.h"
 #include "DeviceTree.h"
 #include "BootPayload.h"
@@ -22,6 +23,7 @@
 #include "b2l_secondary.h"
 extern const UINT8 B2LSecondaryTemplate[], B2LSecondaryTemplateEnd[];
 #include "b2l_cache_core.h"
+#include "b2l_wdt.h"
 UINTN B2lStageNativeCache(VOID*,UINTN);
 VOID B2lTouchHandoff(UINT64[24]);
 STATIC_ASSERT(B2L_SEED_BYTES == B2L_BOOT_SEED_SIZE, "BOOT payload and XNU seed sizes must match");
@@ -29,6 +31,17 @@ STATIC_ASSERT(B2L_SEED_BYTES == B2L_BOOT_SEED_SIZE, "BOOT payload and XNU seed s
 #define B2L_DT_SPACE (64 * 1024)
 #define B2L_MAP_SPACE (1024 * 1024)
 #define B2L_MAX_KERNEL (128 * 1024 * 1024)
+
+/* Firmware maps both blocks as device memory at their physical addresses. */
+STATIC UINT32 WdtRead(VOID *Ctx, UINT32 Offset)
+{ (VOID)Ctx; return *(volatile UINT32 *)(UINTN)(B2L_WDT_BASE + Offset); }
+STATIC VOID WdtWrite(VOID *Ctx, UINT32 Offset, UINT32 Value)
+{ (VOID)Ctx; *(volatile UINT32 *)(UINTN)(B2L_WDT_BASE + Offset) = Value; __asm__ volatile("dsb sy" ::: "memory"); }
+STATIC UINT32 PmuRead(VOID *Ctx, UINT32 Offset)
+{ (VOID)Ctx; return *(volatile UINT32 *)(UINTN)(0x15860000ULL + Offset); }
+STATIC VOID PmuWrite(VOID *Ctx, UINT32 Offset, UINT32 Value)
+{ (VOID)Ctx; *(volatile UINT32 *)(UINTN)(0x15860000ULL + Offset) = Value; __asm__ volatile("dsb sy" ::: "memory"); }
+STATIC CONST struct b2l_wdt_io mWdtIo = { NULL, WdtRead, WdtWrite, PmuRead, PmuWrite };
 
 VOID EFIAPI B2LXnuHandoff(UINT64 EntryPhysical, UINT64 BootArgsPhysical,
                           const struct b2l_handoff_info *Info);
@@ -280,6 +293,9 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     UINT64 Base, ArenaSize=0, DtPhysical, ArgsPhysical, Used, Entry, Stack;
     struct b2l_handoff_info Handoff;
     BOOLEAN PayloadSeed = FALSE;
+    struct b2l_run_control Run = { 0, 0, 0 };
+    UINT32 WdtCal = 0, WdtCount = 0, WdtStart;
+    CHAR8 RunArgs[96];
     struct b2l_macho Mach;
     struct b2l_dt_config Dt;
     struct b2l_boot_args *Args;
@@ -291,7 +307,7 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         Print(L"Unsupported CurrentEL: EL1 is required.\r\n");
         return EFI_UNSUPPORTED;
     }
-    Status = B2lLoadBootPayload(&Kernel, &KernelSize, Dt.random_seed, Dt.wifi_mac);
+    Status = B2lLoadBootPayload(&Kernel, &KernelSize, Dt.random_seed, Dt.wifi_mac, &Run);
     if (!EFI_ERROR(Status)) {
         PayloadSeed = TRUE;
         Dt.has_wifi_mac = b2l_wifi_mac_valid(Dt.wifi_mac);
@@ -377,7 +393,21 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     AsciiStrCpyS(Args->command_line, sizeof(Args->command_line),
                 "-v debug=0x14e serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam "
                 "rd=b2l-userdata b2l_root_rw=1 b2l_unsealed_root=1 b2l_arm64e_compat=1 b2l_pacga_siphash=1 b2l_pacga_pair=1 cs_enforcement_disable=1 "
-                "launchd_unsecure_cache=1 b2l_system_log=1 b2l_native_cache=1 b2l_precompiled=1 b2l_pacga_keyless=1 b2l_diag=1 b2l_userspace_bootstrap=1 exception_log_max_pid=4096");
+                "launchd_unsecure_cache=1 b2l_system_log=1 b2l_native_cache=1 b2l_precompiled=1 b2l_pacga_keyless=1 b2l_userspace_bootstrap=1 exception_log_max_pid=4096");
+    /* Measure the watchdog tick first: a gated clock or a block the normal
+     * world cannot drive leaves the counter still, and then nothing is armed. */
+    if (Run.wdt_seconds) {
+        WdtStart = b2l_wdt_calibrate_begin(&mWdtIo);
+        gBS->Stall(B2L_WDT_CAL_US);
+        WdtCal = b2l_wdt_calibrate_end(&mWdtIo, WdtStart);
+        WdtCount = b2l_wdt_count(WdtCal, Run.wdt_seconds);
+        Print(L"B2L: watchdog %u s, %u ticks in %u us, count %u%s\r\n", Run.wdt_seconds, WdtCal,
+              B2L_WDT_CAL_US, WdtCount, WdtCount ? L"" : L" (not armed)");
+    }
+    AsciiSPrint(RunArgs, sizeof(RunArgs), " b2l_wdt_count=%u b2l_wdt_cal=%u b2l_run=%u b2l_run_flags=%u",
+                WdtCount, WdtCal, Run.run_seconds, Run.flags);
+    Status = AsciiStrCatS(Args->command_line, sizeof(Args->command_line), RunArgs);
+    if (EFI_ERROR(Status)) goto Fail;
     Entry = Base + Mach.entry - Mach.virtual_base;
     if(Kernel){FreePool(Kernel); Kernel = NULL;}
     if (Root) { Root->Close(Root); Root = NULL; }
@@ -403,6 +433,12 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         Status=EFI_UNSUPPORTED; goto Fail;
     }
     B2lProgressPrepare(Dt.video.base,Dt.video.row_bytes,Dt.video.width,Dt.video.height,&Handoff);
+    /* From here a hang, a dead loop below or a kernel that never feeds the
+     * watchdog resets into recovery. XNU feeds it from early IOKit start. */
+    if (WdtCount) {
+        b2l_wdt_reason_recovery(&mWdtIo);
+        b2l_wdt_arm(&mWdtIo, WdtCount);
+    }
     /* No console, allocation, protocol or other boot-service calls after the
      * first ExitBootServices attempt. Firmware may invalidate the map key. */
     for (Attempt = 0; Attempt < 8; ++Attempt) {

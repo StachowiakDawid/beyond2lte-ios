@@ -1,0 +1,33 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -1026,7 +1026,13 @@
+ 			send_uctx.send_msg_size = (mach_msg_size_t)(mb_ss >> 32);
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		uint64_t b2l_send_start = mach_absolute_time();
++#endif
+ 		mr = mach_msg_trap_send(&send_uctx, option64, msg_timeout, priority);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		b2l_diag_send_done(b2l_send_start, (int32_t)(mv_id >> 32), (uint32_t)mr);
++#endif
+ 	}
+ 
+ send_fail:
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -298,10 +298,14 @@
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	uint64_t b2l_trap_start = mach_absolute_time();
++#endif
+ 	retval = mach_call(&args);
+ #if defined(ARM64_BOARD_CONFIG_B2L)
+ 	/* User stack reads only after the native trap returns, with no IPC locks. */
+ 	b2l_diag_checkpoint();
++	b2l_diag_trap_done(call_number, b2l_trap_start, (int)retval);
+ #endif
+ 
+ skip_machcall:

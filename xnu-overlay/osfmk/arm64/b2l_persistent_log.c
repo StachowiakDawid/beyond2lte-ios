@@ -30,6 +30,18 @@ static uint64_t flush_failures;
 static int last_error;
 void b2l_log_append(char c){b2l_log_ring_append(&console_ring,(uint8_t)c);}
 void b2l_log_append_bytes(const void*p,size_t n){b2l_log_ring_append_bytes(&console_ring,p,n);}
+size_t b2l_log_tail(char*out,size_t cap,size_t want)
+{
+    uint64_t next=__atomic_load_n(&console_ring.next,__ATOMIC_ACQUIRE);
+    if(want>cap)want=cap;
+    if(want>B2L_LOG_TEXT_CAPACITY)want=B2L_LOG_TEXT_CAPACITY;
+    uint64_t pos=next>want?next-want:0;size_t n=0;
+    for(;pos<next&&n<cap;pos++){
+        uint64_t slot=__atomic_load_n(&console_ring.slots[pos%B2L_LOG_TEXT_CAPACITY],__ATOMIC_ACQUIRE);
+        if((slot>>8)==pos+1)out[n++]=(char)(slot&255);
+    }
+    return n;
+}
 static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
 {
     unsigned reports=0,ticks=0;

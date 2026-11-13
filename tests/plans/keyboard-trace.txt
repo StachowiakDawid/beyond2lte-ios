@@ -1,0 +1,22 @@
+# Trace the wallpaper and keyboard processes, then open Spotlight search.
+trace PosterBoard
+trace InputUI
+trace kbd
+trace Spotlight
+frames 8 420000
+sleep 15000
+key home
+settle 1500 20000
+shot lock
+swipe 720 2903 720 1300 180
+settle 2000 20000
+shot home
+swipe 720 700 720 1900 300
+sleep 4000
+shot search
+tap 720 1850
+sleep 3000
+shot search-tap
+key home
+settle 2000 20000
+restart

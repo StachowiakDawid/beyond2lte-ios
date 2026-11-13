@@ -9,6 +9,28 @@ checks. This is an experimental bring-up: UI responsiveness, service stability
 and hardware coverage remain incomplete. An IPSW is needed for iOS userspace,
 but not for a standalone kernel/console boot.
 
+## Unattended testing
+
+Since [0149](docs/build-0149.md), the phone returns to TWRP by itself. A run
+limit or the hardware watchdog ends each run, the latter after panics and
+hangs. [0150](docs/build-0150.md) and later run test plans: injected touches and
+keys, waits, and full-resolution screenshots of the frame being scanned out.
+`scripts/b2l-device.py test PLAN` flashes, boots, waits and collects the results
+with nobody at the phone. `scripts/b2l-compare.py` diffs GPU runs against
+CPU-only runs. See [unattended testing](docs/unattended-testing.md).
+
+First findings:
+
+- **Black band:** the GPU path left a 16-row black band in every Settings
+  frame. With Clean Pixel Write off for translator passes (opt-in A/B in
+  [0155](docs/build-0155.md)), GPU frames matched the CPU reference pixel for
+  pixel. It is the default from [0159](docs/build-0159.md).
+- **Wallpaper:** PosterBoard failed on an APFS-only call; the call is accepted
+  on HFS since [0152](docs/build-0152.md). The poster extensions' sandbox
+  extensions are issued since [0155](docs/build-0155.md).
+- **Keyboard:** it appears only on the first Spotlight open after boot, on
+  both the GPU and CPU paths.
+
 ## Boot chain
 
 `Samsung S-Boot → BootShim → beyond2lte UEFI → embedded XnuLoader → XNU`
@@ -127,7 +149,7 @@ BOOT image have not been built or installed**, and device timing is pending.
 | System suspend / resume | Not implemented | Deep system sleep is disabled to avoid entering unsupported CPU halt/resume paths. Display blanking and interrupt-driven CPU idle are separate; battery life and sustained thermal behavior are not validated. |
 | WiFi | Address metadata only | The loader privately supplies this device's real WiFi address to MobileGestalt, avoiding a known discovery timeout. There is no working WiFi networking driver in this iOS port; the address is not committed to the repository. |
 | Bluetooth, cellular and audio | Not validated | No working Bluetooth, modem/call or speaker/microphone path is claimed. Installing an iPhone IPSW or advertising its product identity does not add these hardware drivers. |
-| USB / ADB | Recovery only | Logs and BOOT updates use Android recovery's USB/ADB stack. A working iOS USB gadget/ADB connection is not provided by XNU. |
+| USB / ADB | Recovery only, unattended | Logs and BOOT updates use TWRP's USB/ADB stack. XNU has no USB gadget, but since [0149](docs/build-0149.md)–[0150](docs/build-0150.md) it returns to TWRP by itself and runs test plans with injected input and screenshots. See [unattended testing](docs/unattended-testing.md). |
 
 ## Source baseline
 

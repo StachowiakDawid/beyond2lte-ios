@@ -1,0 +1,24 @@
+# Spotlight keyboard opened after the boot CPU storm has ended (~200 s).
+bootarg b2l_perf=1
+trace Spotlight
+bootarg b2l_slow=1
+frames 8 420000
+sleep 40000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+shot home
+tap 720 2387
+sleep 2000
+shot late-2s
+sleep 6000
+shot late-8s
+sleep 6000
+shot late-14s
+key home
+settle 1500 15000
+sleep 60000
+restart

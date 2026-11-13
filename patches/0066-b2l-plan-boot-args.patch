@@ -1,0 +1,27 @@
+--- a/pexpert/arm/pe_bootargs.c
++++ b/pexpert/arm/pe_bootargs.c
+@@ -4,9 +4,24 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/boot.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * B2L test plans append boot arguments after early boot. The loader's copy
++ * is mapped read-only by then, so the plan publishes a writable copy here
++ * (B2LTestPlan.cpp) and every later parse reads that instead.
++ */
++char *b2l_boot_args_copy;
++#endif
++
+ char *
+ PE_boot_args(
+ 	void)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	char *copy = __atomic_load_n(&b2l_boot_args_copy, __ATOMIC_ACQUIRE);
++	if (copy != NULL) {
++		return copy;
++	}
++#endif
+ 	return (char *)((boot_args *)PE_state.bootArgs)->CommandLine;
+ }

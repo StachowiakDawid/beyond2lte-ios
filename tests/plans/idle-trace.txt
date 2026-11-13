@@ -1,0 +1,9 @@
+# Why launchd, audiomxd and dasd burn CPU at idle: failing syscalls, plus CPU profile.
+bootarg b2l_perf=1
+trace launchd
+trace audiomxd
+trace nanotimekitcompa
+trace dasd
+frames 1 420000
+sleep 180000
+restart

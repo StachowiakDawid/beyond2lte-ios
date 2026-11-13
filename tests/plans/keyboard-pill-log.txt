@@ -1,0 +1,16 @@
+# Spotlight keyboard dismissal, with time for logd to flush before restart.
+frames 8 420000
+sleep 20000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 720 2387
+sleep 2000
+shot pill-2s
+sleep 4000
+shot pill-6s
+key home
+settle 1500 15000
+sleep 120000
+restart

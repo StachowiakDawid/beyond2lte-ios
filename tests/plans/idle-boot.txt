@@ -1,0 +1,12 @@
+# A normal boot with no input: what does the panel show, and does Home wake it?
+frames 1 420000
+sleep 30000
+shot at-first-plus30
+sleep 60000
+shot plus90
+sleep 120000
+shot plus210
+key home
+sleep 3000
+shot after-home
+restart

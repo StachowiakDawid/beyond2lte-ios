@@ -1,0 +1,22 @@
+# Wake, unlock and look at the home screen. Display is 1440x2904.
+frames 8 420000
+sleep 15000
+key home
+settle 1500 20000
+shot lock
+swipe 720 2903 720 1300 180
+settle 2000 20000
+shot home
+swipe 1300 1500 140 1500 250
+settle 2000 20000
+shot page2
+swipe 140 1500 1300 1500 250
+settle 2000 20000
+shot page1
+swipe 720 700 720 1900 300
+settle 2000 20000
+shot search
+key home
+settle 2000 20000
+shot home-again
+restart

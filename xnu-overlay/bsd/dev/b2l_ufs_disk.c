@@ -23,6 +23,10 @@
 #include <arm64/b2l_persistent_log.h>
 #include "../kern/b2l_native_cache.h"
 #include "../kern/b2l_cache_core.h"
+#include "b2l_plan.h"
+void b2l_plan_start(void);
+int b2l_capture_io(int,uint64_t,void*,size_t);
+int b2l_capture_sync(void);
 
 struct b2l_ufs_view {
 	uint64_t base, size;
@@ -449,6 +453,48 @@ static void b2l_start_native_cache(void)
  printf("B2L NCACHE: bounded SYSTEM file storage ready (%llu MiB); log tail unchanged\n",file.data.size/(1024*1024));
 }
 
+/* Test-plan capture region: raw USERDATA space after the HFS volume, never
+ * inside it (b2l_plan.h). The volume's own header bounds it on every boot, so
+ * a grown volume makes the region move or disappear rather than overlap. */
+static struct b2l_ufs_reader b2l_capture_reader;
+static int b2l_capture_ready;
+static void b2l_start_capture(void)
+{
+ const struct b2l_gpt_partition *user=NULL;
+ for(unsigned i=0;i<b2l_partitions.partition_count;i++)
+  if(b2l_partitions.partitions[i].index==b2l_root_index)user=&b2l_partitions.partitions[i];
+ if(!b2l_root_index||!user||!b2l_gpt_label_equal(user->name,"userdata"))return;
+ uint64_t bs=b2l_reader.block_size,base=user->first_lba*bs,size=user->block_count*bs;
+ unsigned char vh[512];size_t done=0;
+ lck_mtx_lock(&b2l_ufs_disk_lock);
+ int error=b2l_ufs_read_view(&b2l_reader,base,size,1024,sizeof(vh),0,vh,&done);
+ lck_mtx_unlock(&b2l_ufs_disk_lock);
+ if(error||done!=sizeof(vh)||vh[0]!='H'||(vh[1]!='+'&&vh[1]!='X')){printf("B2L CAPTURE: USERDATA volume header unreadable\n");return;}
+ uint64_t hfs=(uint64_t)((uint32_t)vh[40]<<24|(uint32_t)vh[41]<<16|(uint32_t)vh[42]<<8|vh[43])*
+  ((uint32_t)vh[44]<<24|(uint32_t)vh[45]<<16|(uint32_t)vh[46]<<8|vh[47]);
+ uint64_t off=b2l_capture_offset(hfs,size);
+ if(!off||hfs>size){printf("B2L CAPTURE: no room after the %llu-byte volume\n",hfs);return;}
+ b2l_capture_reader=b2l_reader;
+ b2l_capture_reader.writable_base=base+off;b2l_capture_reader.writable_size=B2L_CAP_BYTES;
+ b2l_capture_ready=1;
+ printf("B2L CAPTURE: USERDATA +%llu, %llu MiB after a %llu-byte volume\n",off,B2L_CAP_BYTES>>20,hfs);
+}
+/* 1 MiB at a time so HFS I/O on the same disk is not held off for a whole frame. */
+int b2l_capture_io(int write,uint64_t off,void *buf,size_t count)
+{
+ if(!b2l_capture_ready)return ENXIO;
+ if(off>B2L_CAP_BYTES||count>B2L_CAP_BYTES-off)return EINVAL;
+ for(size_t at=0;at<count;){
+  size_t n=count-at<(1u<<20)?count-at:(1u<<20);
+  int error=write?b2l_aux_log_write(&b2l_capture_reader,off+at,(const char*)buf+at,n):
+   b2l_aux_log_read(&b2l_capture_reader,off+at,(char*)buf+at,n);
+  if(error)return error;
+  at+=n;
+ }
+ return 0;
+}
+int b2l_capture_sync(void){return b2l_capture_ready?b2l_aux_log_sync(NULL):ENXIO;}
+
 void
 b2l_ufs_disk_init(void)
 {
@@ -498,6 +544,10 @@ b2l_ufs_disk_init(void)
 	lck_mtx_unlock(&b2l_ufs_disk_lock);
 	b2l_start_system_log();
 	b2l_start_native_cache();
+	b2l_start_capture();
+	if (b2l_capture_ready) {
+		b2l_plan_start();
+	}
 	for (unsigned i = 0; i < b2l_partitions.partition_count; i++) {
 		const struct b2l_gpt_partition *p = &b2l_partitions.partitions[i];
 		error = b2l_publish(p->index, p->first_lba * geometry.block_size,

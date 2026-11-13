@@ -52,6 +52,8 @@ IONetworkStackUserClient::clientClose(void)
 }
 
 extern "C" void b2l_power_init(void);
+extern "C" void b2l_usb_start(void);
+extern "C" void b2l_perf_start(void);
 extern "C" bool b2l_power_halt_restart(unsigned int type);
 
 int
@@ -64,6 +66,8 @@ bool
 B2LPlatformExpert::start(IOService *provider)
 {
 	b2l_power_init();
+	b2l_usb_start();
+	b2l_perf_start();
 	IOLog("B2L: starting device-tree platform expert\n");
 	if (!IODTPlatformExpert::start(provider)) {
 		return false;

@@ -97,7 +97,23 @@ static void test_tcc_native_file_class(void){
  struct b2l_ext_release_args a={0,0,0x3000};uint64_t h;
  const char*bad[]={"com.apple.tcc.kTCCServiceAddressBook.extra","com.apple.tcc.kTCCServicePhotos.extra","com.apple.tcc.kTCCServicePhotosAdd","com.apple.tcc."};
  for(unsigned i=0;i<sizeof(bad)/sizeof(bad[0]);i++){setup();strcpy((char*)memory+0x2000,bad[i]);strcpy((char*)memory+0x3000,"/");assert(issue(&processes[0])==ENOTSUP);}
- setup();strcpy((char*)memory+0x2000,"com.apple.tcc.kTCCServiceAddressBook");issueargs.type=3;assert(issue(&processes[0])==ENOTSUP);
+ /* Non-file types are generic classes 0x100+type holding a printable name. */
+ reset_registry();setup();strcpy((char*)memory+0x2000,"com.apple.tcc.kTCCServiceAddressBook");issueargs.type=3;assert(!issue(&processes[0]));
+ assert(B2L_EXT_TOKEN_AT(0).class_id==0x103&&!B2L_EXT_TOKEN_AT(0).writable);
+ assert(!consume(&processes[1],&h));assert(!release(&processes[1],h));assert(!token_count());
+ setup();issueargs.type=9;assert(issue(&processes[0])==ENOTSUP);
+ reset_registry();setup();issueargs.type=3;issueargs.resource=0;assert(!issue(&processes[0])&&!strcmp(B2L_EXT_TOKEN_AT(0).path,"-"));
+ assert(!consume(&processes[1],&h));assert(!release(&processes[1],h));reset_registry();
+ setup();issueargs.resource=0;assert(issue(&processes[0])==EINVAL);
+ setup();issueargs.type=1;strcpy((char*)memory+0x3000,"");assert(issue(&processes[0])==EINVAL);
+ setup();issueargs.type=1;strcpy((char*)memory+0x3000,"com.apple.x\x7f");assert(issue(&processes[0])==EINVAL);
+ /* File classes added for the poster extensions. */
+ reset_registry();setup();strcpy((char*)memory+0x2000,"com.apple.assets.read");strcpy((char*)memory+0x3000,"/private/var/MobileAsset");
+ assert(!issue(&processes[0])&&B2L_EXT_TOKEN_AT(0).class_id==B2L_EXT_ASSETS_READ_CLASS&&!B2L_EXT_TOKEN_AT(0).writable);
+ assert(!consume(&processes[1],&h));assert(!release(&processes[1],h));
+ reset_registry();setup();strcpy((char*)memory+0x2000,"com.apple.tcc.kTCCServiceMediaLibrary");strcpy((char*)memory+0x3000,"/");
+ assert(!issue(&processes[0])&&B2L_EXT_TOKEN_AT(0).class_id==B2L_EXT_MEDIALIBRARY_CLASS);
+ assert(!consume(&processes[1],&h));assert(!release(&processes[1],h));reset_registry();
  setup();strcpy((char*)memory+0x2000,"com.apple.tcc.kTCCServiceAddressBook");strcpy((char*)memory+0x3000,"/../");assert(issue(&processes[0])==EINVAL);
  setup();strcpy((char*)memory+0x3000,"/");assert(issue(&processes[0])==EINVAL);
  /* Root path release cannot retire a different class, even for its owner. */
@@ -146,7 +162,7 @@ static void test_publication_races(void){
 static void test_validation(void){
  reset_registry();const char*bad[]={"relative","/","/private//var","/private/./var","/private/../var","/private/var/","/private/var\n"};
  for(unsigned i=0;i<sizeof(bad)/sizeof(bad[0]);i++){setup();strcpy((char*)memory+0x3000,bad[i]);assert(issue(&processes[0])==EINVAL);}
- setup();issueargs.type=1;assert(issue(&processes[0])==ENOTSUP);setup();strcpy((char*)memory+0x2000,"forged.class");assert(issue(&processes[0])==ENOTSUP);
+ setup();issueargs.type=9;assert(issue(&processes[0])==ENOTSUP);setup();strcpy((char*)memory+0x2000,"forged.class");assert(issue(&processes[0])==ENOTSUP);
  setup();issueargs.flags=0x20000;assert(issue(&processes[0])==EINVAL);setup();issueargs.flags=0x40000;assert(issue(&processes[0])==EINVAL);
  setup();memset(memory+0x3000,'x',1024);assert(issue(&processes[0])==ENAMETOOLONG);
  setup();assert(!issue(&processes[0]));uint64_t h;memory[0x4009]='X';assert(consume(&processes[1],&h)==EINVAL);

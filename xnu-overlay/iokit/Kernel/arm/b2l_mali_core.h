@@ -150,6 +150,12 @@ b2l_mali_clear_job(void *page, uint64_t page_va, uint64_t rt_va, uint32_t width,
 	fbd[11] = (2u << 6) | (8u << 9) | (1u << 24); /* tie break, 16x16, 1 KiB */
 
 	rtd[0] = 1u << 26;              /* R8G8B8A8 tile buffer */
+	/*
+	 * Bit 31, Clean Pixel Write Enable: tiles no primitive reached still take
+	 * the clear colour. Clear jobs and the boot self-test depend on it (0157
+	 * cleared it here and the self-test failed). The backboardd translator
+	 * clears it on its own passes, which always start with a keep quad.
+	 */
 	rtd[1] = 1 | (19u << 3) | (2u << 8) | (0x688u << 16) | (1u << 31);
 	rtd[8] = (uint32_t)rt_va;
 	rtd[9] = (uint32_t)(rt_va >> 32);

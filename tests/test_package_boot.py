@@ -94,6 +94,26 @@ class BootTrailerTests(unittest.TestCase):
         self.assertEqual(result["payload_version"], 2)
         self.assertEqual(result["seed_bytes"], 256)
 
+    def test_run_control_is_independent_and_bounded(self):
+        mac = bytes([2, 0, 0, 0, 0, 1])  # synthetic local fixture
+        header = pack.make_payload_header(4096, mac, 60, 900, pack.RUN_FLAG_WDT_TEST)
+        self.assertEqual(header[304:320], b"B2LR" + bytes([60, 0, 1, 0]) + (900).to_bytes(4, "little") + bytes(4))
+        result = self.verify(self.android_prefix() + header + self.kernel())
+        self.assertTrue(result["wifi_mac_present"])
+        self.assertEqual(result["run_control"], {"wdt_seconds": 60, "run_seconds": 900, "flags": 1})
+        self.assertEqual(result["run_control_file_offset"], result["trailer_file_offset"] + 304)
+        plain = pack.make_payload_header(4096, None, 60)
+        self.assertEqual(plain[288:304], bytes(16))
+        self.assertFalse(self.verify(self.android_prefix() + plain + self.kernel())["wifi_mac_present"])
+        for offset in (305, 310, 316):
+            bad = bytearray(header)
+            bad[offset] ^= 0x40
+            with self.assertRaises(ValueError):
+                self.verify(self.android_prefix() + bad + self.kernel())
+        for args in ((19, 0, 0), (81, 0, 0), (60, 0, 1), (0, 60, 1), (60, 60, 2)):
+            with self.assertRaises(ValueError):
+                pack.make_payload_header(4096, None, *args)
+
     def test_private_wifi_metadata_is_validated_and_not_disclosed(self):
         mac = bytes([2, 0, 0, 0, 0, 1])  # synthetic local fixture
         header = pack.make_payload_header(4096, mac)

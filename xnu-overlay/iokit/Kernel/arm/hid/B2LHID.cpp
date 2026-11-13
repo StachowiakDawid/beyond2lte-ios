@@ -558,6 +558,15 @@ b2l_hid_touch_display_y(int y, uint32_t inset, uint32_t rows)
 	return (int)(out > 4095 ? 4095 : out);
 }
 
+/* Test plans: x and y already on the 0..4095 scale of the presented area. */
+extern "C" void
+b2l_hid_touch_display(int finger, int down, int x, int y)
+{
+	if (gB2LTouch) {
+		gB2LTouch->touch(finger, down != 0, x, y);
+	}
+}
+
 extern "C" void
 b2l_hid_touch(int finger, int down, int x, int y)
 {

@@ -46,27 +46,61 @@ def read_wifi_mac(path):
     return mac
 
 
+# Reserved field after the seed: WiFi half (0..15) and run-control half
+# (16..31), as uefi/XnuLoader/BootMetadata.h decodes them.
+RUN_TAG = b"B2LR"
+WDT_MAX_SECONDS = 80
+RUN_FLAG_WDT_TEST = 0x1
+
+
 def wifi_metadata(mac=None):
     if mac is None:
-        return bytes(32)
+        return bytes(16)
     if len(mac) != 6 or not any(mac) or mac[0] & 1:
         raise ValueError("WiFi metadata requires six nonzero unicast address octets")
-    return b"B2LWIFI1" + mac + bytes(18)
+    return b"B2LWIFI1" + mac + bytes(2)
+
+
+def run_control(wdt_seconds=0, run_seconds=0, flags=0):
+    """Watchdog timeout, run limit and test flags; all zero means absent."""
+    if not (wdt_seconds == 0 or 20 <= wdt_seconds <= WDT_MAX_SECONDS):
+        raise ValueError(f"watchdog seconds must be 0 or 20..{WDT_MAX_SECONDS}")
+    if not 0 <= run_seconds < 1 << 32 or flags & ~RUN_FLAG_WDT_TEST:
+        raise ValueError("invalid run seconds or flags")
+    if flags & RUN_FLAG_WDT_TEST and not (wdt_seconds and run_seconds):
+        raise ValueError("the watchdog test needs a watchdog and a run limit")
+    if not (wdt_seconds or run_seconds or flags):
+        return bytes(16)
+    return RUN_TAG + struct.pack("<HHI", wdt_seconds, flags, run_seconds) + bytes(4)
+
+
+def check_run_control(half):
+    if half == bytes(16):
+        return {"wdt_seconds": 0, "run_seconds": 0, "flags": 0}
+    if len(half) != 16 or half[:4] != RUN_TAG or any(half[12:]):
+        raise ValueError("invalid optional BOOT run control")
+    wdt, flags, run = struct.unpack_from("<HHI", half, 4)
+    run_control(wdt, run, flags)
+    return {"wdt_seconds": wdt, "run_seconds": run, "flags": flags}
 
 
 def check_wifi_metadata(field):
-    if field == bytes(32):
+    if len(field) != 32:
+        raise ValueError("invalid optional BOOT metadata")
+    check_run_control(field[16:])
+    if field[:16] == bytes(16):
         return False
-    if len(field) != 32 or field[:8] != b"B2LWIFI1" or any(field[14:]):
+    if field[:8] != b"B2LWIFI1" or any(field[14:16]):
         raise ValueError("invalid optional BOOT WiFi metadata")
     wifi_metadata(field[8:14])
     return True
 
 
-def make_payload_header(kernel_size, wifi_mac=None):
+def make_payload_header(kernel_size, wifi_mac=None, wdt_seconds=0, run_seconds=0, flags=0):
     """Supply the full XNU boot seed directly from the host operating system."""
     header = struct.pack("<8sIIQQ", MAGIC, PAYLOAD_VERSION, HEADER_SIZE, kernel_size, HEADER_SIZE)
-    return header + os.urandom(SEED_SIZE) + wifi_metadata(wifi_mac)
+    return (header + os.urandom(SEED_SIZE) + wifi_metadata(wifi_mac) +
+            run_control(wdt_seconds, run_seconds, flags))
 
 
 def volume_contains_loader(data, loader):
@@ -153,7 +187,9 @@ def check_boot(path):
     return {"android_kernel_bytes": kernel_size, "trailer_file_offset": trailer,
             "xnu_bytes": size, "boot_bytes": len(data), "ramdisk_bytes": 0,
             "payload_version": PAYLOAD_VERSION, "seed_bytes": SEED_SIZE,
-            "wifi_mac_present": wifi_present}
+            "wifi_mac_present": wifi_present,
+            "run_control_file_offset": trailer + 288 + 16,
+            "run_control": check_run_control(data[trailer + 304:trailer + 320])}
 
 
 def main():
@@ -168,6 +204,10 @@ def main():
     p.add_argument("--boot-partition-bytes", type=lambda x: int(x, 0), help="Confirmed target BOOT capacity, if available")
     p.add_argument("--clang", default=shutil.which("clang"))
     p.add_argument("--objcopy", default=shutil.which("llvm-objcopy") or "/opt/homebrew/opt/llvm/bin/llvm-objcopy")
+    p.add_argument("--wdt-seconds", type=int, default=60,
+                   help="Hardware watchdog timeout armed by the loader, 0 or 20..80 (default 60)")
+    p.add_argument("--run-seconds", type=int, default=0,
+                   help="Restart into recovery after this many seconds of uptime; 0 for no limit")
     p.add_argument("--verify", type=Path, help="Only validate an existing packaged image")
     a = p.parse_args()
     if a.verify:
@@ -218,7 +258,7 @@ def main():
     if len(boot) != expected_trailer:
         p.error("unexpected Android BOOT component padding")
     wifi_mac = read_wifi_mac(a.wifi_mac_file) if a.wifi_mac_file else None
-    header = make_payload_header(len(kernel), wifi_mac)
+    header = make_payload_header(len(kernel), wifi_mac, a.wdt_seconds, a.run_seconds)
     final_size = len(boot) + len(header) + len(kernel)
     limit = min(a.max_image_bytes, a.boot_partition_bytes or a.max_image_bytes)
     if final_size > limit:

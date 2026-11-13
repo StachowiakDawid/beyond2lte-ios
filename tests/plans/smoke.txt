@@ -1,0 +1,17 @@
+# Boot to the lock screen, unlock, open Settings, scroll, go home.
+# Display is 1440x2904 presented pixels.
+frames 40 420000
+settle 3000 180000
+shot lock
+swipe 720 2860 720 1200 250
+settle 2000 30000
+shot home
+tap 720 1450
+sleep 1000
+shot tapped
+settle 2000 30000
+shot after-tap
+key home
+settle 2000 30000
+shot home-again
+restart

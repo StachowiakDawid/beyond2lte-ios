@@ -1,0 +1,39 @@
+# Glass surfaces: Settings' floating search bar while scrolled, the light keyboard
+# (Settings search field) and the dark one (Spotlight).
+frames 8 420000
+sleep 60000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1200 250
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1200 250
+settle 2000 15000
+shot home
+tap 202 384
+sleep 3000
+settle 1500 15000
+shot settings
+swipe 720 2300 720 1100 300
+settle 1500 15000
+shot scrolled
+swipe 720 1100 720 2300 300
+settle 1500 15000
+tap 720 2753
+sleep 3000
+shot set-keyboard
+key home
+settle 1500 15000
+tap 720 2387
+sleep 3000
+shot spotlight-3s
+sleep 6000
+shot spotlight-9s
+key home
+settle 1500 15000
+restart

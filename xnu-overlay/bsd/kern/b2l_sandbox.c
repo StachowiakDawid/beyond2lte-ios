@@ -15,6 +15,9 @@
 #include <kern/locks.h>
 #include <sys/priv.h>
 #include <sys/codesign.h>
+#include <sys/proc_internal.h>
+#include <sys/vnode.h>
+#include <pexpert/pexpert.h>
 #include <security/mac_policy.h>
 #include <os/atomic_private.h>
 #include <os/refcnt.h>
@@ -160,7 +163,46 @@ b2l_sandbox_process_exit(proc_t process)
     b2l_extension_process_exit(process);
 }
 
+/*
+ * audiomxd's Bluetooth HAL plugin asks launchd for com.apple.BTAudioHALPlugin.xpc
+ * about 10000 times a second: bluetoothd is disabled (no Bluetooth controller),
+ * the look-up fails and the plugin retries at once. That held about 1.2 cores
+ * at idle (0164-0170: launchd 85% answering, audiomxd 35% asking). Refuse
+ * audiomxd, and only audiomxd, any open inside that bundle, so the plugin is
+ * never loaded. Nothing on disk changes; b2l_bt_audio=1 lets it load again.
+ */
+static int
+b2l_sandbox_vnode_check_open(kauth_cred_t cred __unused, struct vnode *vp,
+    struct label *label __unused, int acc_mode __unused)
+{
+    static const char bundle[] = "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver";
+    proc_t p = current_proc();
+    if (p == NULL || strncmp(p->p_comm, "audiomxd", MAXCOMLEN) != 0 || vp == NULL) {
+        return 0;
+    }
+    char path[MAXPATHLEN];
+    int len = sizeof(path);
+    if (vn_getpath(vp, path, &len) != 0 || strncmp(path, bundle, sizeof(bundle) - 1) != 0) {
+        return 0;
+    }
+    static int allowed = -1;
+    if (allowed < 0) {
+        int value = 0;
+        PE_parse_boot_argn("b2l_bt_audio", &value, sizeof(value));
+        allowed = value == 1;
+    }
+    if (allowed) {
+        return 0;
+    }
+    static uint32_t logged;
+    if (os_atomic_inc_orig(&logged, relaxed) < 3) {
+        printf("B2L AUDIO: audiomxd kept from the Bluetooth HAL plugin (%s)\n", path);
+    }
+    return ENOENT;
+}
+
 static const struct mac_policy_ops b2l_sandbox_ops = {
+    .mpo_vnode_check_open = b2l_sandbox_vnode_check_open,
     .mpo_policy_syscall = b2l_sandbox_syscall,
     .mpo_priv_grant = b2l_sandbox_priv_grant,
     .mpo_proc_notify_exit = b2l_sandbox_process_exit,

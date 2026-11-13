@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-SERIAL = 'R58M33609TR'
+SERIAL = os.environ.get('B2L_SERIAL', 'R58M33609TR')
 DEVICE = '/dev/block/sda31'
 CHUNK = 8 * 1024 * 1024
 MAX_METADATA = 512 * 1024 * 1024

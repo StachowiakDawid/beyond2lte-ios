@@ -1,0 +1,53 @@
+bootarg b2l_gpu_ui=0
+# Scrolling artifacts: fling Settings and capture frames while it decelerates.
+frames 8 420000
+sleep 60000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1200 250
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1200 250
+settle 2000 15000
+shot home
+tap 202 384
+sleep 3000
+settle 1500 15000
+swipe 720 2300 720 900 120
+shot f0a
+shot f0b
+shot f0c
+settle 800 6000
+swipe 720 900 720 2300 120
+shot f1a
+shot f1b
+shot f1c
+settle 800 6000
+swipe 720 2300 720 900 120
+shot f2a
+shot f2b
+shot f2c
+settle 800 6000
+swipe 720 900 720 2300 120
+shot f3a
+shot f3b
+shot f3c
+settle 800 6000
+swipe 720 2300 720 900 120
+shot f4a
+shot f4b
+shot f4c
+settle 800 6000
+swipe 720 900 720 2300 120
+shot f5a
+shot f5b
+shot f5c
+settle 800 6000
+key home
+settle 1500 15000
+restart

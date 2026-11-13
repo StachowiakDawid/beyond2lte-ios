@@ -1,0 +1,4 @@
+# First boot after a root flash: let iOS finish its first-boot work, then restart.
+frames 8 420000
+sleep 120000
+restart

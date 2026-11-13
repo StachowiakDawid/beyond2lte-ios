@@ -1,0 +1,6 @@
+# Boot timing, diagnostics on (loader default).
+bootarg b2l_perf=1
+frames 1 420000
+frames 8 300000
+sleep 30000
+restart

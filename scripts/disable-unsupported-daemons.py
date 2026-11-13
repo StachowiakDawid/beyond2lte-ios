@@ -9,6 +9,8 @@ an xpcproxy, a dyld start and a 32 MiB shared-region unnest per launch):
   com.apple.bluetoothd     no Bluetooth controller driver
   com.apple.wifip2pd       no WiFi driver
   com.apple.fairplayd.H2   no secure enclave; exits with status 190
+  com.apple.identityservicesd  cannot make its keybag-protected key; retries
+                           identity generation all boot (0193)
 
 The script writes launchd's own override file,
 /private/var/db/com.apple.xpc.launchd/disabled.plist, exactly what
@@ -28,6 +30,10 @@ JOBS = {
     'com.apple.bluetoothd': 'no Bluetooth controller driver',
     'com.apple.wifip2pd': 'no WiFi driver',
     'com.apple.fairplayd.H2': 'no secure enclave (exit 190)',
+    # Retries its messaging identity about 120 times a boot: each attempt makes
+    # big-number keys (~60 s of CPU in all), then fails on a keybag-protected
+    # P-256 key (SecKeyCreateRandomKey -26276). No activation or network here.
+    'com.apple.identityservicesd': 'no keybag-protected key generation (endless identity retries)',
 }
 RELATIVE = 'private/var/db/com.apple.xpc.launchd/disabled.plist'
 

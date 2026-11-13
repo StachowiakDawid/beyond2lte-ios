@@ -70,7 +70,12 @@ python3 "$repo_root/scripts/apply-board-patches.py" "$xnu_path" \
   "$repo_root/patches/0060-b2l-max77705-battery.patch" \
   "$repo_root/patches/0061-b2l-mali-g76-selftest.patch" \
   "$repo_root/patches/0062-b2l-gpu-ui-exec.patch" \
-  "$repo_root/patches/0063-b2l-power.patch"
+  "$repo_root/patches/0063-b2l-power.patch" \
+  "$repo_root/patches/0064-b2l-test-plan.patch" \
+  "$repo_root/patches/0065-b2l-hfs-purgeable.patch" \
+  "$repo_root/patches/0066-b2l-plan-boot-args.patch" \
+  "$repo_root/patches/0067-b2l-usb.patch" \
+  "$repo_root/patches/0068-b2l-send-timing.patch"
 # New files have separate provenance and are kept as an overlay.
 while IFS= read -r -d '' source_file; do
   relative="${source_file#"$repo_root/xnu-overlay/"}"
@@ -91,7 +96,15 @@ for source_file in "$repo_root/common/cache/"*; do
 done
 echo "Prepared B2L source: $xnu_path"
 
-for source_file in "$repo_root/common/smp/"*; do
+for source_file in "$repo_root/common/test/"*; do
+  destination="$xnu_path/bsd/dev/$(basename "$source_file")"
+  if [[ -f "$destination" ]] && ! cmp -s "$source_file" "$destination"; then
+    echo "Refusing different generated test-plan header: $destination" >&2; exit 1
+  fi
+  cp "$source_file" "$destination"
+done
+
+for source_file in "$repo_root/common/smp/"* "$repo_root/common/power/"* "$repo_root/common/test/"* "$repo_root/common/usb/"*; do
   destination="$xnu_path/iokit/Kernel/arm/$(basename "$source_file")"
   if [[ -f "$destination" ]] && ! cmp -s "$source_file" "$destination"; then
     echo "Refusing different generated SMP header: $destination" >&2; exit 1

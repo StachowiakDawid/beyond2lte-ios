@@ -1,0 +1,96 @@
+# Band root cause: b2l_gpu_ui_mode=4.
+bootarg b2l_gpu_ui_mode=4
+frames 8 420000
+sleep 15000
+key home
+settle 1500 20000
+swipe 720 2903 720 1300 180
+settle 2000 20000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+swipe 720 700 720 1900 300
+sleep 3000
+shot search1
+key home
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+swipe 720 700 720 1900 300
+sleep 3000
+shot search2
+key home
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+swipe 720 700 720 1900 300
+sleep 3000
+shot search3
+key home
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+settle 1500 15000
+shot settings1
+key home
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+settle 1500 15000
+shot settings2
+key home
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+settle 1500 15000
+shot settings3
+key home
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+settle 1500 15000
+shot settings4
+key home
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+settle 1500 15000
+shot settings5
+key home
+settle 1500 15000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+tap 202 384
+sleep 2500
+settle 1500 15000
+shot settings6
+key home
+settle 1500 15000
+restart

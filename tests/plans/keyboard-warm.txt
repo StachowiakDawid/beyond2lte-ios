@@ -1,0 +1,33 @@
+# Spotlight keyboard: cold open, then two warm opens. Is the dismissal a cold-launch timeout?
+frames 8 420000
+sleep 20000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+shot home
+tap 720 2387
+sleep 2000
+shot cold-2s
+sleep 6000
+shot cold-8s
+key home
+settle 1500 15000
+tap 720 2387
+sleep 2000
+shot warm1-2s
+sleep 6000
+shot warm1-8s
+key home
+settle 1500 15000
+tap 720 2387
+sleep 2000
+shot warm2-2s
+sleep 10000
+shot warm2-12s
+key home
+settle 1500 15000
+sleep 90000
+restart

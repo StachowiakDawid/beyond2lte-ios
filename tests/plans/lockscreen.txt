@@ -1,0 +1,17 @@
+# Lock screen poster: is the clock drawn? Trace the poster extensions.
+trace PosterBoard
+trace ClockPosterExten
+trace MercuryPosterExt
+frames 8 420000
+sleep 30000
+key home
+settle 1500 20000
+shot lock
+sleep 5000
+shot lock-5s
+key power
+sleep 3000
+key home
+settle 1500 20000
+shot lock-rewake
+restart

@@ -1,0 +1,24 @@
+# Open Spotlight, watch the keyboard over time, then type "qw".
+trace InputUI
+trace kbd
+frames 8 420000
+sleep 15000
+key home
+settle 1500 20000
+swipe 720 2903 720 1300 180
+settle 2000 20000
+swipe 720 700 720 1900 300
+sleep 2000
+shot kb-2s
+sleep 6000
+shot kb-8s
+tap 80 2088
+sleep 700
+tap 224 2088
+sleep 1500
+shot typed
+sleep 8000
+shot typed-10s
+key home
+settle 2000 20000
+restart

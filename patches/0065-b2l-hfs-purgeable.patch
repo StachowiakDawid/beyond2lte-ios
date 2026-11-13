@@ -1,0 +1,27 @@
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -13677,6 +13677,24 @@
+ 		}
+ 		/* Invoke the filesystem-specific code */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		/*
++		 * The B2L root is HFS, not APFS. PosterBoard marks its store files
++		 * purgeable with APFSIOC_MARK_PURGEABLE (_IOWR('J', 68, uint64_t))
++		 * and gives up on the whole store when that fails, leaving no
++		 * wallpaper. Purgeability only lets the system reclaim the space
++		 * later, so on HFS accept it as a no-op: the flags are returned
++		 * unchanged and nothing on disk changes.
++		 */
++		if (error == ENOTTY && cmd == 0xc0084a44UL && vp != NULL && vnode_mount(vp) != NULL &&
++		    strncmp(vfs_statfs(vnode_mount(vp))->f_fstypename, "hfs", MFSNAMELEN) == 0) {
++			static uint32_t b2l_purgeable_logged;
++			if (__atomic_fetch_add(&b2l_purgeable_logged, 1, __ATOMIC_RELAXED) < 4) {
++				printf("B2L HFS: APFSIOC_MARK_PURGEABLE accepted as a no-op\n");
++			}
++			error = 0;
++		}
++#endif
+ 	}
+ 	} /* end switch stmt */
+ 

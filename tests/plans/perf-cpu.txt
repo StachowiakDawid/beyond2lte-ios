@@ -1,0 +1,30 @@
+# CPU profile: boot, 2 min idle, then unlock, Settings and scrolling.
+bootarg b2l_perf=1
+bootarg b2l_gpu_ui=0
+frames 1 420000
+sleep 120000
+key home
+settle 1500 15000
+swipe 720 2903 720 1300 180
+settle 1500 15000
+shot home
+tap 202 384
+sleep 3000
+settle 1500 15000
+shot settings
+swipe 720 2300 720 900 200
+sleep 1500
+swipe 720 900 720 2300 200
+sleep 1500
+swipe 720 2300 720 900 200
+sleep 1500
+swipe 720 900 720 2300 200
+sleep 1500
+swipe 720 2300 720 900 200
+sleep 1500
+swipe 720 900 720 2300 200
+sleep 1500
+key home
+settle 1500 15000
+sleep 20000
+restart

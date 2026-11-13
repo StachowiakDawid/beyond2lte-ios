@@ -1,0 +1,5 @@
+# Read-only USB probe (b2l_usb=1): power domain, PHY, controller ID.
+bootarg b2l_usb=1
+frames 1 420000
+sleep 20000
+restart

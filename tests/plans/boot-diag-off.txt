@@ -1,0 +1,7 @@
+# Boot timing, diagnostics off.
+bootarg b2l_perf=1
+bootarg b2l_diag_off=1
+frames 1 420000
+frames 8 300000
+sleep 30000
+restart

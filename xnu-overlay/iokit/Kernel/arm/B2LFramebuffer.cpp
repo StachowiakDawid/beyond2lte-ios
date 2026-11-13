@@ -38,6 +38,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <sys/proc.h>
+#include <sys/errno.h>
 #include <arm64/b2l_early.h>
 
 enum {
@@ -108,6 +109,7 @@ public:
 	OSArray      *fClients;
 	uint32_t      fSwapID;
 	bool          fConsolePaused;
+	volatile uint32_t fFrames;      /* presentations, for test-plan settling */
 	/* Present-path counters, reported every 10 s for the first 60 reports;
 	 * guarded by fLock. */
 	uint32_t      fPerfSwaps, fPerfCopies, fPerfFull, fPerfReports, fPerfWaits, fCopyLogs;
@@ -144,6 +146,88 @@ public:
 };
 
 OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+
+static AppleCLCD *gB2LFB;
+
+/* Frames presented so far; test plans wait for this to start and to settle. */
+extern "C" uint32_t
+b2l_fb_frames(void)
+{
+	return gB2LFB ? __atomic_load_n(&gB2LFB->fFrames, __ATOMIC_RELAXED) : 0;
+}
+
+/* Presented display size once iOS has drawn its first frame; else EAGAIN. */
+extern "C" int
+b2l_fb_size(uint32_t *width, uint32_t *height)
+{
+	AppleCLCD *fb = gB2LFB;
+
+	if (fb == NULL || !fb->fConsolePaused) {
+		return EAGAIN;
+	}
+	*width = fb->fWidth;
+	*height = fb->fHeight;
+	return 0;
+}
+
+/*
+ * Copy the frame the display controller is scanning out into dst as tightly
+ * packed BGRA rows: the flipped surface if channel 0 points at one, otherwise
+ * the presented area of the panel memory. Returns 0, or an errno. source is
+ * 1 for a surface, 0 for the panel.
+ */
+extern "C" int
+b2l_fb_capture(void *dst, size_t capacity, uint32_t *width, uint32_t *height, uint32_t *source)
+{
+	AppleCLCD *fb = gB2LFB;
+	B2LSurface *s = NULL;
+	const uint8_t *src;
+	uint32_t stride;
+
+	if (fb == NULL || fb->fLock == NULL || !fb->fConsolePaused) {
+		return EAGAIN;          /* no iOS frame yet: still the boot console */
+	}
+	uint32_t w = fb->fWidth, h = fb->fHeight, row = w * 4;
+	if ((uint64_t)row * h > capacity) {
+		return ENOSPC;
+	}
+	/* Claim the copier, as a swap does: a capture taken while a copy is
+	 * half done mixes two frames (duplicated or missing rows while
+	 * scrolling, 0161 and 0191). The next swap waits until the read ends. */
+	IOLockLock(fb->fLock);
+	while (fb->fBusy) {
+		IOLockSleep(fb->fLock, &fb->fBusy, THREAD_UNINT);
+	}
+	fb->fBusy = true;
+	if (fb->fFlipped && fb->fShown[0] != NULL) {
+		s = fb->fShown[0];
+		s->retain();
+	}
+	IOLockUnlock(fb->fLock);
+	if (s != NULL) {
+		src = (const uint8_t *)s->kernelAddress() + s->offset;
+		stride = s->bytesPerRow;
+		/* What the controller reads is DRAM: write back anything still cached. */
+		flush_dcache64((addr64_t)(uintptr_t)src, (unsigned)((uint64_t)stride * h), FALSE);
+	} else {
+		src = (const uint8_t *)fb->fPixels;
+		stride = fb->fRowBytes;
+	}
+	for (uint32_t y = 0; y < h; y++) {
+		memcpy((uint8_t *)dst + (size_t)y * row, src + (size_t)y * stride, row);
+	}
+	IOLockLock(fb->fLock);
+	fb->fBusy = false;
+	IOLockWakeup(fb->fLock, &fb->fBusy, false);
+	IOLockUnlock(fb->fLock);
+	if (s != NULL) {
+		s->release();
+	}
+	*width = w;
+	*height = h;
+	*source = s != NULL;
+	return 0;
+}
 
 class IOMobileFramebufferUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
@@ -197,6 +281,7 @@ AppleCLCD::start(IOService *provider)
 		OSSafeReleaseNULL(fWorkLoop);
 		return false;
 	}
+	gB2LFB = this;
 	/* From here on fPixels/fHeight describe only the area below the camera
 	 * band: GetDisplaySize, copies, clipping and the shadow all use it. The
 	 * default surface stays the whole physical panel and is never copied. */
@@ -232,7 +317,7 @@ AppleCLCD::start(IOService *provider)
 	OSSafeReleaseNULL(regs);
 	fDecon = fDeconMap ? (volatile uint32_t *)fDeconMap->getVirtualAddress() : NULL;
 	fDma = fDmaMap ? (volatile uint32_t *)fDmaMap->getVirtualAddress() : NULL;
-	int scanout = 1;
+	int scanout = 0;   /* 0160: off until the panel is seen to follow flips */
 	PE_parse_boot_argn("b2l_scanout", &scanout, sizeof(scanout));
 	fScanout = scanout && fDecon != NULL && fDma != NULL;
 	IOLog("B2L FB: scanout from surfaces %s\n", fScanout ? "on" : "off");
@@ -517,7 +602,9 @@ AppleCLCD::pointAtPanel(void)
 		return;
 	}
 	programChannel((uint32_t)fPhys, fRowBytes / 4, fWidth, fHeight, 0);
+	IOLockLock(fLock);
 	fFlipped = false;
+	IOLockUnlock(fLock);
 	fShadowValid = false;   /* the panel memory is stale: the next copy fills it */
 	fPerfFallbacks++;
 }
@@ -548,13 +635,16 @@ AppleCLCD::flipTo(B2LSurface *s, const Layer *l)
 	flush_dcache64((addr64_t)s->kernelAddress() + s->offset, (unsigned)bytes, FALSE);
 	uint64_t cleaned = mach_absolute_time();
 	programChannel((uint32_t)pa, s->bytesPerRow / 4, s->width, s->height, fTopInset);
-	fFlipped = true;
 	s->retain();
-	if (fShown[1] != NULL) {
-		fShown[1]->release();
-	}
+	IOLockLock(fLock);      /* b2l_fb_capture reads fShown[0] and fFlipped */
+	B2LSurface *gone = fShown[1];
+	fFlipped = true;
 	fShown[1] = fShown[0];
 	fShown[0] = s;
+	IOLockUnlock(fLock);
+	if (gone != NULL) {
+		gone->release();
+	}
 	fPerfFlips++;
 	fPerfCleanTicks += cleaned - start;
 	fPerfFlipTicks += mach_absolute_time() - start;
@@ -584,6 +674,9 @@ AppleCLCD::runCopy(void)
 			for (uint32_t x = 0; x < fRowBytes / 8; x++) row[x] = 0xff000000ff000000ull;
 		}
 		IOLog("B2L FB: first IOSurface frame copied to physical scanout\n");
+	}
+	if (job.count) {
+		__atomic_fetch_add(&fFrames, 1, __ATOMIC_RELAXED);
 	}
 	if (job.count == 1 && flipTo(job.layer[0].s, &job.layer[0])) {
 		job.layer[0].s->release();

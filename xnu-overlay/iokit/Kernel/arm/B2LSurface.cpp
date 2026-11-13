@@ -600,7 +600,19 @@ b2l_surface_fill_result(B2LSurface *s, B2LSurfaceRef *ref, uint8_t *out)
     put64(out,0x20,s->allocSize);put64(out,0x28,s->width);
     put64(out,0x30,s->height);put64(out,0x38,s->bytesPerRow);
     put64(out,0x40,s->offset);put32(out,0x48,s->pixelFormat);
-    put64(out,0x50,s->allocSize);put32(out,0x58,0); /* single-plane only */
+    put64(out,0x50,s->allocSize);put32(out,0x58,s->planeCount);
+    /* Plane i: 0x98 bytes at 0x88 + i*0x98 (IOSurface.framework 23G90 reads the
+     * copied result at +0x70: width +0, height +8, offset +0x18, bytes per row
+     * +0x20, size +0x28, bytes per element u16 +0x30, element w/h u8 +0x32/+0x33).
+     * 0x88 + 20 * 0x98 is exactly B2L_SURFACE_RESULT_SIZE. */
+    for(uint32_t i=0;i<s->planeCount&&i<B2L_SURFACE_MAX_PLANES;i++){
+        const struct b2l_surface_plane *pl=&s->planes[i];
+        size_t at=0x88+(size_t)i*0x98;
+        put64(out,at+0x00,pl->width);put64(out,at+0x08,pl->height);
+        put64(out,at+0x18,pl->offset);put64(out,at+0x20,pl->bytesPerRow);
+        put64(out,at+0x28,pl->size);
+        memcpy(out+at+0x30,&pl->bytesPerElement,2);out[at+0x32]=pl->elementWidth;out[at+0x33]=pl->elementHeight;
+    }
     memcpy(out+0x60,&s->bytesPerElement,2);out[0x62]=s->elementWidth;out[0x63]=s->elementHeight;
     put32(out,0x64,s->cacheMode);put32(out,0x70,s->parentID);
 
@@ -694,7 +706,6 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 	}
 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
 	ret = b2l_surface_layout(s, props);
-    if(ret==kIOReturnSuccess && s->planeCount) ret=kIOReturnUnsupported;
 	if (ret == kIOReturnSuccess) {
 		IOBufferMemoryDescriptor *mem = NULL;
 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&b2l_surface_wired) +

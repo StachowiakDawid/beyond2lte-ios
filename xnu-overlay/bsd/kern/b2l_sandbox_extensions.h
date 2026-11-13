@@ -16,12 +16,22 @@
  * are not aliases and do not grant a TCC authorization decision. */
 #define B2L_EXT_ADDRESSBOOK_CLASS 7u
 #define B2L_EXT_PHOTOS_CLASS 8u
+#define B2L_EXT_ASSETS_READ_CLASS 9u
+#define B2L_EXT_MEDIALIBRARY_CLASS 10u
+/* Classes 9 and 10 were refused with ENOTSUP when ExtensionKit set up the
+ * poster extensions (0153 runtime). */
 static const char *const b2l_ext_classes[] = {
     NULL, "com.apple.app-sandbox.read", "com.apple.app-sandbox.read-write",
     "com.apple.sandbox.container", "com.apple.sandbox.application-group",
     "com.apple.sandbox.system-container", "com.apple.sandbox.system-group",
-    "com.apple.tcc.kTCCServiceAddressBook", "com.apple.tcc.kTCCServicePhotos"
+    "com.apple.tcc.kTCCServiceAddressBook", "com.apple.tcc.kTCCServicePhotos",
+    "com.apple.assets.read", "com.apple.tcc.kTCCServiceMediaLibrary"
 };
+/* Non-file extensions (type 1 is a Mach service name) are kept as class
+ * 0x100 + type with their resource name; like every class here they are
+ * bookkeeping for the unconfined provider and grant nothing by themselves. */
+#define B2L_EXT_GENERIC_CLASS 0x100u
+#define B2L_EXT_MAX_TYPE 8u
 static unsigned
 b2l_ext_class(const char *name)
 {
@@ -32,7 +42,8 @@ b2l_ext_class(const char *name)
 static bool
 b2l_ext_root_class(unsigned class_id)
 {
-    return class_id == B2L_EXT_ADDRESSBOOK_CLASS || class_id == B2L_EXT_PHOTOS_CLASS;
+    return class_id == B2L_EXT_ADDRESSBOOK_CLASS || class_id == B2L_EXT_PHOTOS_CLASS ||
+        class_id == B2L_EXT_MEDIALIBRARY_CLASS;
 }
 static void
 b2l_ext_issue_trace(proc_t process, const char *name, uint64_t type, uint64_t flags, int error)
@@ -171,11 +182,11 @@ b2l_ext_issue(proc_t process, user_addr_t argument)
     size_t n = 0;
     int error = copyin(argument, &a, sizeof(a));
     if (error) return error;
-    if (a.type != 0) {
+    if (a.type > B2L_EXT_MAX_TYPE) {
         b2l_ext_issue_trace(process, NULL, a.type, a.flags, ENOTSUP);
         return ENOTSUP;
     }
-    if (!a.class_name || !a.resource || !a.token) {
+    if (!a.class_name || (!a.resource && a.type == 0) || !a.token) {
         b2l_ext_issue_trace(process, NULL, a.type, a.flags, EINVAL);
         return EINVAL;
     }
@@ -184,16 +195,25 @@ b2l_ext_issue(proc_t process, user_addr_t argument)
         b2l_ext_issue_trace(process, NULL, a.type, a.flags, error);
         return error;
     }
-    unsigned class_id = b2l_ext_class(class_name);
+    bool generic = a.type != 0;
+    unsigned class_id = generic ? B2L_EXT_GENERIC_CLASS + (unsigned)a.type : b2l_ext_class(class_name);
     if (!class_id) {
         b2l_ext_issue_trace(process, class_name, a.type, a.flags, ENOTSUP);
         return ENOTSUP;
     }
-    bool writable = class_id != 1;
-    error = copyinstr(a.resource, path, sizeof(path), &n);
+    bool writable = !generic && class_id != 1 && class_id != B2L_EXT_ASSETS_READ_CLASS;
+    /* A generic extension (0156: type 3) may name no resource at all. */
+    if (a.resource) error = copyinstr(a.resource, path, sizeof(path), &n);
+    else strlcpy(path, "-", sizeof(path));
     /* Native tccd issues these exact AddressBook/Photos file capabilities for
-     * "/". Keep the root resource limited to those verified classes. */
-    if (!error && !b2l_ext_canonical(path) &&
+     * "/". Keep the root resource limited to those verified classes. A
+     * non-file resource is a name: non-empty and printable. */
+    if (!error && generic) {
+        if (!path[0]) error = EINVAL;
+        for (const char *c = path; !error && *c; c++) {
+            if ((unsigned char)*c < 32 || (unsigned char)*c > 126) error = EINVAL;
+        }
+    } else if (!error && !b2l_ext_canonical(path) &&
         !(b2l_ext_root_class(class_id) && !strcmp(path, "/"))) error = EINVAL;
     if (error) {
         b2l_ext_issue_trace(process, class_name, a.type, a.flags, error);

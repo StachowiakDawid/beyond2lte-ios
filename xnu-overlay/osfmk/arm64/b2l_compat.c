@@ -162,3 +162,103 @@ b2l_compat_emulate(uint32_t i, struct b2l_compat_ctx *c,
 #endif
     return b2l_compat_emulate_reference(i, c, o);
 }
+
+/* Test plans (b2l_slow): which process receives a send right of the current
+ * task. -1 if the name is not a send right or nobody holds the receive right. */
+#include <ipc/ipc_port.h>
+#include <ipc/ipc_space.h>
+#include <kern/task.h>
+int b2l_port_receiver_pid(mach_port_name_t name);
+int
+b2l_port_receiver_pid(mach_port_name_t name)
+{
+	ipc_port_t port = IP_NULL;
+	int pid = -1;
+
+	if (!MACH_PORT_VALID(name)) {
+		return -1;
+	}
+	if (ipc_port_translate_send(current_space(), name, &port) == KERN_SUCCESS && port != IP_NULL) {
+		pid = ipc_port_get_receiver_task_locked(port, NULL);
+		ip_mq_unlock(port);
+	}
+	return pid;
+}
+
+/*
+ * Boot-latency sampler: the user stack of a task's first (main) thread, read
+ * from its saved registers and frame-pointer chain through the task's map.
+ * The thread is not stopped; a frame that changes underneath only ends the
+ * walk early. Pointer authentication bits are stripped.
+ */
+#include <vm/vm_map_xnu.h>
+int b2l_task_main_stack(task_t task, uint64_t *pcs, int max);
+int
+b2l_task_main_stack(task_t task, uint64_t *pcs, int max)
+{
+	thread_t th = THREAD_NULL;
+	int n = 0;
+
+	if (task == TASK_NULL || max < 2) {
+		return 0;
+	}
+	task_lock(task);
+	if (!queue_empty(&task->threads)) {
+		th = (thread_t)queue_first(&task->threads);
+		thread_reference(th);
+	}
+	task_unlock(task);
+	if (th == THREAD_NULL) {
+		return 0;
+	}
+	arm_saved_state_t *st = get_user_regs(th);
+	if (st != NULL) {
+		const uint64_t mask = 0x0000007fffffffffULL;
+		pcs[n++] = get_saved_state_pc(st) & mask;
+		pcs[n++] = get_saved_state_lr(st) & mask;
+		uint64_t fp = get_saved_state_fp(st);
+		vm_map_t map = get_task_map_reference(task);
+		while (map != VM_MAP_NULL && n < max && fp != 0 && (fp & 7) == 0) {
+			uint64_t frame[2];
+			if (vm_map_read_user(map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+				break;
+			}
+			pcs[n++] = frame[1] & mask;
+			if (frame[0] <= fp) {
+				break;
+			}
+			fp = frame[0];
+		}
+		if (map != VM_MAP_NULL) {
+			vm_map_deallocate(map);
+		}
+	}
+	thread_deallocate(th);
+	return n;
+}
+
+/* Each thread's saved user PC and LR (pairs), for profiling a busy process. */
+int b2l_task_thread_pcs(task_t task, uint64_t *out, int max_threads);
+int
+b2l_task_thread_pcs(task_t task, uint64_t *out, int max_threads)
+{
+	thread_t th;
+	int n = 0;
+	const uint64_t mask = 0x0000007fffffffffULL;
+
+	if (task == TASK_NULL) {
+		return 0;
+	}
+	task_lock(task);
+	queue_iterate(&task->threads, th, thread_t, task_threads) {
+		if (n >= max_threads) {
+			break;
+		}
+		arm_saved_state_t *st = get_user_regs(th);
+		out[2 * n] = st ? (get_saved_state_pc(st) & mask) : 0;
+		out[2 * n + 1] = st ? (get_saved_state_lr(st) & mask) : 0;
+		n++;
+	}
+	task_unlock(task);
+	return n;
+}

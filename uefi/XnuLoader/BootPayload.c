@@ -31,12 +31,14 @@ STATIC UINT64 Le64(CONST UINT8 *P) {
   return (UINT64)Le32(P) | (UINT64)Le32(P + 4) << 32;
 }
 
-EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_BOOT_SEED_SIZE], UINT8 WifiMac[6]) {
+EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_BOOT_SEED_SIZE], UINT8 WifiMac[6],
+                               struct b2l_run_control *Run) {
   EFI_HANDLE *Handles = NULL;
   UINTN Count = 0;
   EFI_STATUS Status;
-  if (Kernel == NULL || KernelSize == NULL || Seed == NULL || WifiMac == NULL) return EFI_INVALID_PARAMETER;
+  if (Kernel == NULL || KernelSize == NULL || Seed == NULL || WifiMac == NULL || Run == NULL) return EFI_INVALID_PARAMETER;
   ZeroMem(WifiMac, B2L_WIFI_MAC_BYTES);
+  Run->wdt_seconds = 0; Run->run_seconds = 0;
   *Kernel = NULL;
   *KernelSize = 0;
   mBootUfsLun = MAX_UINT32;
@@ -89,7 +91,11 @@ EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_B
         KernelOffset > Capacity - Offset || Length > Capacity - Offset - KernelOffset) break;
     // Decode only after recognizing and bounding our complete BOOT header.
     UINT8 CandidateMac[B2L_WIFI_MAC_BYTES];
+    struct b2l_run_control CandidateRun;
     if (b2l_boot_wifi_decode(Payload + 32 + B2L_BOOT_SEED_SIZE, CandidateMac) < 0) break;
+    // A damaged run-control half only loses the watchdog and run limit.
+    if (b2l_boot_run_decode(Payload + 32 + B2L_BOOT_SEED_SIZE, &CandidateRun) < 0)
+      Print(L"B2L: malformed BOOT run control ignored\r\n");
     Buffer = AllocatePool((UINTN)Length);
     if (Buffer == NULL) { Status = EFI_OUT_OF_RESOURCES; break; }
     ReadStatus = Disk->ReadDisk(Disk, MediaId, Offset + KernelOffset, (UINTN)Length, Buffer);
@@ -100,6 +106,7 @@ EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_B
     }
     CopyMem(Seed, Payload + 32, B2L_BOOT_SEED_SIZE);
     CopyMem(WifiMac, CandidateMac, B2L_WIFI_MAC_BYTES);
+    *Run = CandidateRun;
     *Kernel = Buffer;
     *KernelSize = (UINTN)Length;
     EFI_DEVICE_PATH_PROTOCOL *Path;
