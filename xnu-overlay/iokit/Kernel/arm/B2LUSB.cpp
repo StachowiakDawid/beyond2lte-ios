@@ -115,6 +115,34 @@ struct trb { uint32_t bpl, bph, size, ctrl; };
 static volatile uint8_t *pmu, *cmu, *con, *dwc;
 static IOBufferMemoryDescriptor *dma_md;
 static uint8_t *dma;
+
+/*
+ * The DMA block is mapped write-combined, which this XNU makes Device
+ * memory: unaligned or paired accesses there take an alignment fault
+ * (an ADB packet parsed in place faulted at +0x2004). Only these two
+ * helpers touch it, one aligned 32-bit access at a time; everything
+ * else works on ordinary kernel memory.
+ */
+static void
+dma_read(void *dst, uint32_t off, uint32_t len)
+{
+	uint8_t *d = (uint8_t *)dst;
+	for (uint32_t i = 0; i < len; i += 4) {
+		uint32_t w = *(volatile uint32_t *)(dma + off + i);
+		for (uint32_t k = 0; k < 4 && i + k < len; k++) d[i + k] = (uint8_t)(w >> (8 * k));
+	}
+}
+
+static void
+dma_write(uint32_t off, const void *src, uint32_t len)
+{
+	const uint8_t *s = (const uint8_t *)src;
+	for (uint32_t i = 0; i < len; i += 4) {
+		uint32_t w = 0;
+		for (uint32_t k = 0; k < 4 && i + k < len; k++) w |= (uint32_t)s[i + k] << (8 * k);
+		*(volatile uint32_t *)(dma + off + i) = w;
+	}
+}
 static uint64_t dma_pa;
 static uint32_t event_pos;
 static enum { EP0_SETUP, EP0_DATA_IN, EP0_WAIT_STATUS2, EP0_WAIT_STATUS3, EP0_STATUS } ep0_state;
@@ -363,7 +391,7 @@ in_pump(void)
 {
 	if (!configured || in_busy || queue_head == queue_tail) return;
 	uint32_t i = queue_head % QUEUE_SLOTS;
-	memcpy(dma + DMA_BULK_IN, queue[i].data, queue[i].len);
+	dma_write(DMA_BULK_IN, queue[i].data, queue[i].len);
 	queue_head++;
 	in_busy = true;
 	in_len = queue[i].len;
@@ -415,11 +443,12 @@ static const struct b2l_adb_ops adb_ops = { NULL, adb_send, adb_run, adb_reboot 
 static void
 ep0_handle_setup(void)
 {
-	const uint8_t *s = dma + DMA_SETUP;
+	uint8_t s[8];
+	static uint8_t buf[512] __attribute__((aligned(16)));
+	dma_read(s, DMA_SETUP, sizeof(s));
 	uint8_t type = s[0], req = s[1];
 	uint16_t value = (uint16_t)(s[2] | s[3] << 8), index = (uint16_t)(s[4] | s[5] << 8);
 	uint16_t length = (uint16_t)(s[6] | s[7] << 8);
-	uint8_t *buf = dma + DMA_EP0;
 	uint32_t n = 0;
 	bool in = type & 0x80, ok = true;
 
@@ -466,6 +495,8 @@ ep0_handle_setup(void)
 	}
 	if (in && length) {
 		if (n > length) n = length;
+		if (n > sizeof(buf)) n = sizeof(buf);
+		dma_write(DMA_EP0, buf, n);
 		ep0_state = EP0_DATA_IN;
 		start_trb(1, DMA_EP0, n, TRB_DATA);
 	} else {
@@ -527,7 +558,11 @@ handle_event(uint32_t e)
 	if (ep == 2 && type == 1) {                        /* bulk OUT complete */
 		volatile struct trb *t = (volatile struct trb *)(dma + DMA_TRB(2));
 		uint32_t got = out_armed - (t->size & 0xffffff);
-		if (got <= BULK_BYTES) b2l_adb_receive(&adb, dma + DMA_BULK_OUT, got);
+		static uint8_t out_copy[BULK_BYTES] __attribute__((aligned(16)));
+		if (got <= BULK_BYTES) {
+			dma_read(out_copy, DMA_BULK_OUT, got);
+			b2l_adb_receive(&adb, out_copy, got);
+		}
 		if (configured) bulk_arm();
 	} else if (ep == 3 && type == 1) {                 /* bulk IN complete */
 		in_busy = false;
