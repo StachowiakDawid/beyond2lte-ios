@@ -1,0 +1,38 @@
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -77,8 +77,35 @@
+ 	t.tv_sec = 30;
+ 	t.tv_nsec = 0;
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/*
++	 * No driver on this board publishes IORTC, so the wait below can only
++	 * end by its limit: half a minute of every boot in which nothing else
++	 * happens. b2l_rtc_wait=N (seconds, 0 to 29) shortens the limit; without
++	 * the argument it stays 30. The calendar is initialized afterwards in
++	 * either case, exactly as after the full wait. The measured time is
++	 * logged so a run shows what the wait cost.
++	 */
++	uint32_t b2l_rtc_wait = 30;
++	if (PE_parse_boot_argn("b2l_rtc_wait", &b2l_rtc_wait, sizeof(b2l_rtc_wait)) && b2l_rtc_wait < 30) {
++		t.tv_sec = b2l_rtc_wait;
++		if (b2l_rtc_wait == 0) {
++			t.tv_nsec = 1000000;    /* a real, 1 ms, deadline rather than a zero interval */
++		}
++	}
++	uint64_t b2l_rtc_begin = mach_absolute_time();
++#endif
++
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IORTC"), &t );
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	{
++		uint64_t b2l_rtc_ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - b2l_rtc_begin, &b2l_rtc_ns);
++		printf("B2L RTC: waited %llu ms for IORTC (limit %u s%s)\n", b2l_rtc_ns / 1000000,
++		    (unsigned)t.tv_sec, t.tv_sec == 30 ? ", b2l_rtc_wait shortens it" : "");
++	}
++#endif
+ #if defined(__i386__) || defined(__x86_64__)
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IONVRAM"), &t );
