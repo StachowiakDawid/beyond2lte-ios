@@ -7,7 +7,10 @@
  *   scan    one active scan of all channels; the results as a table
  *   join    WPA2-PSK (the firmware's own supplicant does the handshake; it
  *           is given the PMK, computed here from the passphrase), WPA3-SAE
- *           (the firmware is given the password) or an open network
+ *           (the firmware is given the password) or an open network.
+ *           Samsung's firmware for this phone (18.41.117) has no supplicant:
+ *           it refuses sup_wpa and wpa_ie with -23, so a WPA2 join fails
+ *           there until the handshake is done on the host
  *   frames  Ethernet frames out through the flow ring, in through the
  *           rx-complete ring; an upcall for the operating system's stack
  *   ip      a very small IPv4 end point of our own: it resolves and

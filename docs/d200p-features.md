@@ -1,8 +1,9 @@
 # Features taken over from the d200p fork
 
-Status: written and host-tested on 2026-11-22; the kernel builds and links
-with them. **Nothing here has run on the phone.** No BOOT image was
-packaged and no build number was assigned.
+Status: written and host-tested on 2026-11-22. The kernel that now boots on
+the phone contains all of it, with the switches at their defaults. **None of
+the checks under "What to look for on the phone" has been carried out**, and
+no result for a switch is recorded.
 
 [d200p/beyond2lte-ios](https://github.com/d200p/beyond2lte-ios) is a fork of
 this repository at `b11e2ef` that targets the Galaxy S10 (`beyond1lte`). It has

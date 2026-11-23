@@ -453,7 +453,12 @@ restart. `adb shell flashboot drop` frees a staged image.
 
 Host tests: `python3 tests/test_flashboot.py` (image checks, partition choice,
 card errors, and that nothing outside `BOOT` is written), `tests/test_adb.py`
-(the upload stream). Not yet run on the phone.
+(the upload stream).
+
+Verified on the phone: an image was staged in about 10 s (4 MB/s),
+`flashboot <sha256>` wrote its 82014 blocks and read them back in about 3 s,
+and two boot images installed this way started. `adb shell flashboot` just
+after the upload may still report it as in progress for a few seconds.
 
 ## Other changes with the switch
 
@@ -477,4 +482,18 @@ Host test: `python3 tests/test_usb_muic.py` (a model of the microcontroller:
 open, other and USB states, read-only mode, slow, silent and failing chip;
 the descriptors at both speeds).
 
-Not yet run on the phone.
+## State on the phone
+
+With the switch closed the phone enumerates at high speed and ADB works:
+one-shot commands (`adb shell log 20000`, `adb shell wifi 6`), `adb reboot`,
+`adb exec-in` and `flashboot`. The first ADB packet of the first such boot
+hit an alignment fault in the DMA block, which is mapped as Device memory;
+the block is since touched only with aligned 32-bit accesses.
+
+Known and open:
+
+- The interactive `adb shell` (no command) does not work as a terminal: the
+  phone drops the carriage return the host's terminal sends and does not
+  echo. `adb shell COMMAND`, and commands piped in with line feeds, work.
+- After one boot the phone did not enumerate until the cable was pulled and
+  plugged in again. It has not repeated since and is unexplained.

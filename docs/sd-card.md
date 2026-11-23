@@ -1,8 +1,10 @@
 # microSD card: firmware bring-up, kernel transport, root on the card
 
-Status: **host-built and host-tested only. Nothing here has run on the phone.**
-Every statement about hardware behaviour below is an expectation until the
-device test plan at the end has been carried out.
+Status: iOS boots on the phone with its root on the card, the card running
+SDR104 with programmed I/O. Not every part of this document has run there:
+[Verified on the phone, and not](#verified-on-the-phone-and-not) says which
+has. Where nothing is said, a statement about hardware behaviour is an
+expectation from the host tests.
 
 The goal is an iOS root on the microSD card, so that UFS `userdata` no longer
 has to hold it.
@@ -315,9 +317,11 @@ starts with `===== B2L boot N (slot S, B bytes) =====`.
 
 ## UHS-I and DMA
 
-SDR104 with programmed I/O runs on the device. The engine's FIFO thresholds
-("FIFO thresholds for the engine" below) are host-built and
-host-tested only.
+SDR104 with programmed I/O runs on the device. The engine's self-test failed
+on the first device run and the transport stayed on programmed I/O, as
+designed. The FIFO thresholds written after that ("FIFO thresholds for the
+engine" below) are host-built and host-tested; no device result with them is
+recorded here.
 
 Firmware (`B2L_ENABLE_SD_UHS=1`, default off):
 
@@ -486,8 +490,12 @@ the four checksums covering it, and verifies the result afterwards.
 
 ## Device test plan
 
-Not started. Every step needs the user's go-ahead; each flash replaces what is
-in `BOOT` (sda14), which on the dual-use phone is pmOS's U-Boot.
+This plan was written before the first run, for a boot through S-Boot with
+the image in UFS `BOOT` (sda14), which on the dual-use phone is pmOS's
+U-Boot. The phone reached step 3 another way, with U-Boot left in sda14 and
+the image on the card (see [coexistence](#coexistence-with-u-boot-and-postmarketos)),
+so steps 1 and 2 were not carried out as written and step 4 is open. Every
+step that flashes sda14 needs the owner's go-ahead.
 
 Before anything: a verified copy of the current `BOOT` content (U-Boot) on the
 Mac, TWRP reachable, battery above 50 %, the Linux SD card **out** of the tray.
@@ -533,9 +541,9 @@ this document does not explain.
 
 ## Coexistence with U-Boot and postmarketOS
 
-Today the iOS boot image occupies `BOOT` (sda14), the partition pmOS's U-Boot
-lives in, and the loader reads the kernel from that same partition. What this
-work changes is the root: with the root on the card, an iOS boot no longer
+The iOS boot image was made for `BOOT` (sda14), the partition pmOS's U-Boot
+lives in, and the loader reads the kernel from the partition named `BOOT`
+that carries its trailer. What the SD root changes is the root: with the root on the card, an iOS boot no longer
 writes `userdata` (it stays read-only and is never mounted), so pmOS's data
 survives an iOS session. The only UFS writes left are the log tail and cache
 file inside `SYSTEM` (sda25), and only if that partition already holds the
@@ -544,10 +552,14 @@ port's provisioned HFS volume.
 | Way | What changes hands | State |
 | --- | --- | --- |
 | Swap `BOOT` from TWRP | write the iOS `boot.img` or the saved U-Boot image to sda14 for each switch | works as is; manual, about a minute |
-| U-Boot menu entry | U-Boot stays in sda14 and chain-loads BootShim + Mu from a file on the pmOS ESP (`dcache off; go`); iOS is opt-in per boot | **not implemented.** Needs (a) a U-Boot env entry, (b) the loader to take the kernel from somewhere other than `BOOT`, e.g. a `b2lboot` partition on the card, since sda14 then holds no XNU trailer, (c) a check that Mu starts correctly from U-Boot instead of S-Boot. Without a UFS boot LUN the kernel has no UFS transport, so the log and cache are off; the SD root does not need them |
+| Image on the card, started by U-Boot | U-Boot stays in sda14. The card has a GPT partition named `BOOT` (64 MiB here) with the iOS `boot.img`; U-Boot power-cycles the card's supply and enters BootShim from that image before it has initialised UFS; the loader finds the `B2LXNU02` trailer in the card's `BOOT` and the root in `b2lroot` | **in use on the phone.** The U-Boot side is not in this repository. After U-Boot, `PLL_MMC` reads enabled and selected with its lock flag clear; the board library accepts that (report flag `0x4`). Without a UFS boot LUN the kernel has no UFS transport, so the UFS log tail and cache are off; the log goes to `b2llog` |
+| Entry in pmOS's systemd-boot menu | `uefi/B2lUbootMenu`: an EFI program that leaves a marker in RAM (`0x8F000000`) and warm-resets; U-Boot's boot command finds it before it touches UFS and shows its menu (`B2LM`, no options) or starts iOS from the card (`B2LI`, `options ios`) | built with `scripts/build-efi.sh`; needs the matching U-Boot command |
+| Chain-load from systemd-boot | `uefi/B2lChain`: finds the boot image on a `BOOT` partition, leaves boot services and enters BootShim as S-Boot would (EL1, MMU and caches off) | reaches BootShim, then Mu hangs on the UFS controller U-Boot has initialised by then. Kept for a U-Boot that leaves UFS alone; the marker entry above is the way that works |
 
-The second way makes iOS a card plus one 4 MiB file, with nothing of pmOS
-replaced. It is the natural next step once the card works.
+With the image on the card, iOS is a card and nothing of pmOS is replaced. A
+new image is written from the running system with `adb shell flashboot`
+([USB notes](usb-device-notes.md#a-new-boot-image-over-adb-flashboot)), or
+from TWRP or Linux to the card's `BOOT` partition.
 
 ## Risks and open points
 
@@ -587,12 +599,30 @@ replaced. It is the natural next step once the card works.
    card error in the log path goes through the same retry and recovery as the
    root's, and a card that cannot be recovered is disabled for both. The blank
    check samples the partition (see the table), it does not read all of it.
-   None of this has run on the phone yet.
+
+## Verified on the phone, and not
+
+Verified:
+
+- the firmware bring-up after U-Boot (supplies, pins, clock from an idle
+  `PLL_MMC`, identification) and the hand-over to the kernel;
+- UHS-I: the 1.8 V switch and SDR104, every tuning phase passing;
+- the kernel transport with programmed I/O, the disk layer, `rd=b2l-sd`: iOS
+  boots from `b2lroot`;
+- the boot image in the card's `BOOT` partition, read by the loader and
+  rewritten from iOS with `flashboot`.
+
+Seen and not resolved: the DMA engine's self-test failed on its first run
+(`error=4 RINTSTS=0x424`, "FIFO thresholds for the engine"); programmed I/O
+took over.
+
+No result recorded: the engine with its new thresholds; arguments from
+`b2largs`; the probe firmware and a card without a root (steps 1 and 2 of the
+plan); a boot through S-Boot with the image in UFS `BOOT` and the card as
+root; the soak (step 4); a second card.
 
 ## Not done
 
-- any run on the phone;
-- kernel payload on the card and the U-Boot menu entry (see coexistence);
 - card re-identification inside XNU (a card lost at 1.8 V cannot be
   brought back without the firmware);
 - DMA in the firmware driver (MshcDxe still uses PIO);

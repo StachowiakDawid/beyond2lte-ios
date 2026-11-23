@@ -31,13 +31,15 @@ First findings:
 - **Keyboard:** it appears only on the first Spotlight open after boot, on
   both the GPU and CPU paths.
 
-## microSD root (not yet run on the phone)
+## microSD root
 
 The port has a firmware SD bring-up (Mu-Silicium MshcDxe with a new
 Exynos 9820 board library), a kernel transport that takes the running card
 over, and `rd=b2l-sd` for an HFS root on a card partition named `b2lroot`.
-It is built and tested on the host only. See [microSD card](docs/sd-card.md)
-for the design, card preparation, the device test plan and the open risks.
+iOS boots from the card on the phone, with the boot image in a `BOOT`
+partition of the same card and U-Boot left in place on UFS. See
+[microSD card](docs/sd-card.md) for the design, card preparation, what has
+and has not been verified, and the open risks.
 
 ## Boot chain
 
@@ -155,9 +157,9 @@ BOOT image have not been built or installed**, and device timing is pending.
 | Software product identity | Partial: native iPhone artwork profile verified on0098 | `hw.product`/`hw.machine` now advertise `iPhone17,2`; `/buttons/home-button-type=2` selects no physical Home button. Samsung driver matching is retained. Previously, the unknown product fell back to the iPod class. Native MobileGestalt now regenerates phone idiom, subtype2868, scale3 and iPhone16ProMax artwork metadata. The displayed identity still needs runtime confirmation. |
 | Battery status | Built, not device-verified | [0110](docs/build-0110.md) reads the MAX77705 fuel gauge and charger over HSI2C45, read-only, and publishes an `AppleSmartBattery` power source for powerd. |
 | System suspend / resume | Not implemented | Deep system sleep is disabled to avoid entering unsupported CPU halt/resume paths. Display blanking and interrupt-driven CPU idle are separate; battery life and sustained thermal behavior are not validated. |
-| WiFi | Address metadata only | The loader privately supplies this device's real WiFi address to MobileGestalt, avoiding a known discovery timeout. There is no verified WiFi networking in this iOS port yet; the address is not committed to the repository. The PCIe link to the BCM4375, the chip's bring-up and the start of its firmware work on the phone; message rings, scan, join and an `en0` interface are implemented and not yet run there ([notes](docs/wifi-notes.md)). |
+| WiFi | Partial: firmware up, scan | The loader privately supplies this device's real WiFi address to MobileGestalt, avoiding a known discovery timeout; the address is not committed to the repository. On the phone the PCIe link to the BCM4375 trains, the chip is brought up, its firmware starts, the message rings and firmware commands work and a scan lists the networks in range. Joining a WPA2 network does not work yet (this firmware has no supplicant; the handshake has to move to the host), so there is no networking: `en0`, addresses and ping are untested ([notes](docs/wifi-notes.md)). |
 | Bluetooth, cellular and audio | Not validated | No working Bluetooth, modem/call or speaker/microphone path is claimed. Installing an iPhone IPSW or advertising its product identity does not add these hardware drivers. |
-| USB / ADB | Recovery only, unattended | Logs and BOOT updates use TWRP's USB/ADB stack. XNU has no USB gadget, but since [0149](docs/build-0149.md)–[0150](docs/build-0150.md) it returns to TWRP by itself and runs test plans with injected input and screenshots. See [unattended testing](docs/unattended-testing.md). |
+| USB / ADB | Partial: ADB commands from XNU | With the root on the SD card XNU brings up the USB device controller itself and answers ADB: `adb shell COMMAND` (kernel log, Wi-Fi stages, test commands), `adb reboot`, and `flashboot`, which writes a new boot image to the card's `BOOT` partition and has installed images on the phone ([USB notes](docs/usb-device-notes.md)). The interactive `adb shell` is not usable yet (no echo, carriage returns dropped). With the root on UFS, logs and BOOT updates still use TWRP's USB/ADB stack: since [0149](docs/build-0149.md)–[0150](docs/build-0150.md) XNU returns to TWRP by itself and runs test plans with injected input and screenshots. See [unattended testing](docs/unattended-testing.md). |
 
 ## Source baseline
 

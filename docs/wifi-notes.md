@@ -16,11 +16,19 @@ Status:
   doorbell, DAR registers, XOR checksum on device messages; neither host
   memory indices nor 2-byte indices), 511 rx buffers; console banner `RTE
   (SDIO-PCIE-MSGBUF) 18.41.117 (B1 Network/rsdb) on BCM4375 r5`.
-- **M3 and M4, implemented, not yet run on the phone.** Message rings,
-  firmware commands, regulatory blob, scan, join, frames, an `en0`
-  interface, a small IPv4 end point for `wifi ping`
-  (`common/wifi/b2l_msgbuf.h`, `b2l_wl.h`, `bsd/dev/b2l_wifi_netif.c`; tested
-  against a model of the firmware, `tests/test_wl.py`).
+- **M3, verified on the phone (2026-11-23).** `wifi 6` on the first try:
+  2 MiB of DMA memory, ring info read (IPC 7, index stride 4), the five
+  rings and their buffers posted, 35 firmware commands answered, the
+  regulatory blob accepted (CLM API 20.0), country `PL` revision 0, the
+  interface up. `wifi scan` works with the version 2 scan request and lists
+  the networks in range on both bands.
+- **M4, join: does not work with this firmware.** Samsung's build
+  (18.41.117) has no supplicant of its own: `sup_wpa` and `wpa_ie` return
+  -23 (`BCME_UNSUPPORTED`), while `wsec`, `wpa_auth` and `mfp` exist. A
+  WPA2 network therefore needs the 4-way handshake done by the host; that
+  is the next step. Frames, `en0`, `wifi ip` and `wifi ping`
+  (`common/wifi/b2l_msgbuf.h`, `b2l_wl.h`, `bsd/dev/b2l_wifi_netif.c`) have
+  only run against the model of the firmware in `tests/test_wl.py`.
 
 The first research (2026-11-12) used the LineageOS 4.14 kernel. The
 implementation (2026-11-23) follows the mainline-style driver of this phone's
@@ -72,18 +80,18 @@ where it stopped: `00>01` (detect) means the chip is not seen at all (power,
 PERST#, reference clock), stopping in `02`..`04` (polling) means it is seen but
 the PHY does not lock.
 
-Unverified on hardware, in the order they are met:
+What the first run on the phone settled (all three were assumptions):
 
 1. Bit 21 of a `CLK_CON_GAT` register runs the clock (true while the CMU is in
    manual mode, which nothing in this kernel changes). The run stops before
    touching the controller if a gate does not read back as on.
 2. The controller, PHY and DBI answer once their gates are on and the PHY is
-   out of isolation. If one does not, the access hangs the bus and the
-   watchdog restarts the phone; the last `B2L WIFI:` line in the SD log says
-   where.
+   out of isolation. Had one not answered, the access would have hung the bus
+   and the watchdog restarted the phone, with the last `B2L WIFI:` line in
+   the SD log saying where.
 3. The reference clock: the muxes (`CMU_TOP +0x1070`, `CMU_FSYS1 +0x140`) are
-   left as the bootloader set them, as Linux leaves them. Their values are
-   logged; compare with postmarketOS if the link stops in detect or polling.
+   left as the bootloader set them, as Linux leaves them, and the link
+   trains. Their values are logged.
 
 After a restart nothing of this remains: the SoC reset returns every register
 and pin to its default, which also unpowers the chip.
@@ -225,20 +233,17 @@ M3 sets it through the firmware.
 The regulatory blob (`.clm_blob`) is packaged with `--wifi-clm` and
 downloaded by stage 6.
 
-### Unverified on hardware
+### What the run on the phone settled, and what it did not
 
-1. The root port has a second viewport and the memory window passes reads
-   and writes (M1 used viewport 0 only).
-2. The first read through BAR0 and through BAR2. If either hangs the bus the
-   watchdog restarts the phone; the last `B2L WIFI:` line says which.
-3. The BCM4375's cores: that it has an ARM CR4 (not a CA7), where the EROM
-   is, the RAM size. `0x170000` as the RAM base is what the Linux port uses.
-4. The chip's watchdog reset leaving the link and the configuration space
-   usable (Linux relies on it; here it is checked before the next access).
-5. Powering the chip down and bringing it up again in one boot (the retry of
-   stage 5, and any run after one that left the link up).
-6. Whether the firmware comes up within 5 s with interrupts unserved: the
-   controller's interrupt sources are all masked and nothing is polled yet.
+Confirmed by `wifi 4` and `wifi 5`: the root port's second viewport and the
+memory window; the first reads through BAR0 and BAR2; the core table (an
+ARM CR4, RAM base `0x170000`); the chip's watchdog reset leaving the link and
+the configuration space usable; and the firmware coming up (350 ms) with the
+controller's interrupt sources masked and nothing polled.
+
+Not exercised yet: the second try of stage 5 from a full power cycle (the
+firmware came up on the first), and with it powering the chip down and up
+again within one boot after the firmware has run.
 
 ## Milestones 3 and 4: rings, commands, scan, join, frames
 
@@ -313,7 +318,7 @@ B2L WIFI: result: ok: ready for wifi scan; MAC ..; .. commands, .. events
 | Command | What it does |
 | --- | --- |
 | `wifi scan` | One active scan of all channels (`escan`, request version 1 or 2 as the firmware says). Up to 12 s. Table: BSSID, channel, signal, security (from the RSN and WPA elements), SSID; strongest first. |
-| `wifi join SSID [PASSPHRASE]` | SSID in double quotes if it has spaces; everything after the following space is the passphrase. WPA2-PSK: `wsec` 4, `wpa_auth` 0x80, `sup_wpa` 1, the RSN element, and the PMK (PBKDF2-HMAC-SHA1 of passphrase and SSID, computed here) through `SET_WSEC_PMK`, as Linux does; the firmware's supplicant does the handshake. WPA3-SAE (only if the last scan showed the network without WPA2): `wpa_auth` 0x40000, `auth` 3, `mfp` 2, the password through `sae_password`. Without a passphrase: open. Then `SET_SSID` and up to 15 s for the events. On success the transmit flow ring is created. |
+| `wifi join SSID [PASSPHRASE]` | **Fails on this phone's firmware for WPA2 (no supplicant in it, see the status above); the description is of what the code asks for.** SSID in double quotes if it has spaces; everything after the following space is the passphrase. WPA2-PSK: `wsec` 4, `wpa_auth` 0x80, `sup_wpa` 1, the RSN element, and the PMK (PBKDF2-HMAC-SHA1 of passphrase and SSID, computed here) through `SET_WSEC_PMK`, as Linux does; the firmware's supplicant does the handshake. WPA3-SAE (only if the last scan showed the network without WPA2): `wpa_auth` 0x40000, `auth` 3, `mfp` 2, the password through `sae_password`. Without a passphrase: open. Then `SET_SSID` and up to 15 s for the events. On success the transmit flow ring is created. |
 | `wifi leave` | Flow ring deleted, disassociation. |
 | `wifi status` | State, BSSID, signal, addresses, ring indices, counters. |
 | `wifi netif` | Attaches the `en0` interface (once per boot) and reports its counters. `b2l_wifi_netif=1` attaches it at the end of stage 6. |
@@ -328,7 +333,8 @@ shown)`), is wiped from the ADB command line and from the driver's buffers
 once the firmware has the key, and is not stored. `tests/test_wl.py` checks
 that it does not appear in any log line of a join, successful or not.
 
-Good lines:
+Lines of a good run. The scan lines are as seen on the phone; those from
+`join` on are what the model of the firmware in the test produces:
 
 ```
 B2L WIFI: scan finished with status 0: N networks (M result events)
@@ -374,30 +380,36 @@ B2L WIFI: ping: 3 of 3 answered; tx 4 done 4 failed 0, rx ..
   (`--wifi-clm`, `common/boot/b2l_wifi_fw.h`), inside the block's firmware
   bytes so that the block keeps the shape older readers know.
 
-### Unverified on hardware (M3 and M4)
+### Verified on hardware, and not
 
-1. DMA by the chip into and out of host memory through this root port at
-   all (bus mastering is on since M2; no inbound window is programmed, as
-   under Linux).
-2. Every firmware command and structure layout against this firmware
-   build: all of it is from brcmfmac, none of it has met the chip from this
-   driver yet. The scan request version, the event mask length (27 bytes)
-   and the country revision are the likeliest to need a correction.
-3. WPA2 with the PMK and the RSN element set by the host; WPA3-SAE entirely
-   (and it is only chosen for WPA3-only networks).
-4. Whether rx and tx completions arrive with these host capabilities.
-5. `en0`: that iOS accepts an interface of this kind at this point of its
+Verified by `wifi 6` and `wifi scan`: DMA by the chip into and out of host
+memory through this root port, with no inbound window programmed (as under
+Linux); the ring set-up and the host capabilities, as far as control
+messages and events go; the command and event layouts used up to the scan
+(35 commands, scan request version 2, the 27-byte event mask, country `PL`
+revision 0).
+
+Not verified:
+
+1. Joining. WPA2 as written here cannot work: the firmware refuses `sup_wpa`
+   and `wpa_ie` (-23). WPA3-SAE (only chosen for WPA3-only networks) and open
+   networks are untried.
+2. Data frames: the flow ring, and whether rx and tx completions arrive with
+   these host capabilities.
+3. `en0`: that iOS accepts an interface of this kind at this point of its
    life, that `configd` adopts it (DHCP), and what user space makes of a
    default route it did not set. Attaching is an explicit command for that
-   reason.
-6. Throughput and latency with a 1 ms poll and uncached buffers; nothing is
+   reason. `wifi ip` and `wifi ping` are untried for the same reason: they
+   need a joined network.
+4. Throughput and latency with a 1 ms poll and uncached buffers; nothing is
    tuned.
 
 ## Next milestones
 
 | | Work | Size |
 | --- | --- | --- |
-| M5 | Whatever the first runs of M3 and M4 show. Then: the chip's interrupt in place of the poll, more than one flow ring (priorities), reconnect and roaming events passed on, DHCP (by `configd` if it adopts `en0`, which needs IONetworkingFamily's registry shape, else a small client here), DNS for user space, a place to keep networks. | L |
+| M5 | The WPA2 4-way and group-key handshake on the host: EAPOL frames through the event and data path, the PTK from the PMK (PRF-SHA1), AES key unwrap for the group key, keys to the firmware with `wsec_key`; `sup_wpa` and `wpa_ie` are no longer sent. Then `en0`, `wifi ip` and `wifi ping` on a joined network. | M |
+| M6 | The chip's interrupt in place of the poll, more than one flow ring (priorities), reconnect and roaming events passed on, DHCP (by `configd` if it adopts `en0`, which needs IONetworkingFamily's registry shape, else a small client here), DNS for user space, a place to keep networks. | L |
 
 The three firmware files are never committed. They are the ones the
 postmarketOS port already extracts from this phone
@@ -476,8 +488,9 @@ would have to be copied from the phone's own vendor partition.
   real IO80211Family binary; iOS has none to subclass. Expect months.
 - **The workable route is to show up as Ethernet**, as plain `itlwm` does on
   macOS:
-  - Create a network interface (`ifnet_allocate_extended`) and let the
-    firmware's own supplicant handle WPA2 (`sup_wpa=1`).
+  - Create a network interface (`ifnet_allocate_extended`). WPA2 has to be
+    done by the host: this phone's firmware has no supplicant (`sup_wpa` is
+    refused).
   - configd discovers interfaces through IOKit objects of class
     `kIONetworkInterfaceClass` (`Plugins/InterfaceNamer/ifnamer.c`). That
     needs IONetworkingFamily (open source, `IONetworkingFamily-188`) or an
