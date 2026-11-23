@@ -78,7 +78,8 @@ python3 "$repo_root/scripts/apply-board-patches.py" "$xnu_path" \
   "$repo_root/patches/0068-b2l-send-timing.patch" \
   "$repo_root/patches/0069-b2l-rtc-wait.patch" \
   "$repo_root/patches/0070-b2l-sd-root.patch" \
-  "$repo_root/patches/0071-b2l-sd-log.patch"
+  "$repo_root/patches/0071-b2l-sd-log.patch" \
+  "$repo_root/patches/0072-b2l-wifi-pcie.patch"
 # New files have separate provenance and are kept as an overlay.
 while IFS= read -r -d '' source_file; do
   relative="${source_file#"$repo_root/xnu-overlay/"}"
@@ -107,7 +108,7 @@ for source_file in "$repo_root/common/test/"*; do
   cp "$source_file" "$destination"
 done
 
-for source_file in "$repo_root/common/smp/"* "$repo_root/common/power/"* "$repo_root/common/test/"* "$repo_root/common/usb/"* "$repo_root/common/boot/"*; do
+for source_file in "$repo_root/common/smp/"* "$repo_root/common/power/"* "$repo_root/common/test/"* "$repo_root/common/usb/"* "$repo_root/common/boot/"* "$repo_root/common/wifi/"*; do
   destination="$xnu_path/iokit/Kernel/arm/$(basename "$source_file")"
   if [[ -f "$destination" ]] && ! cmp -s "$source_file" "$destination"; then
     echo "Refusing different generated SMP header: $destination" >&2; exit 1

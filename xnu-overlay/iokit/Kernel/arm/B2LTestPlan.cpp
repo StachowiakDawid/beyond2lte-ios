@@ -30,6 +30,7 @@ void b2l_power_request_recovery(const char *why);
 void b2l_plan_start(void);
 size_t b2l_plan_command(const char *line, char *out, size_t cap);
 size_t b2l_log_tail(char *out, size_t cap, size_t want);
+size_t b2l_wifi_command(const char *line, char *out, size_t cap);
 }
 
 #define B2L_PLAN_FRAME_BYTES   (24u << 20)     /* 1440x3040 BGRA with room to spare */
@@ -353,6 +354,7 @@ b2l_plan_command(const char *line, char *out, size_t cap)
 	static const char help[] =
 	    "commands: help | uptime | log [bytes] | tap X Y | hold X Y MS | swipe X1 Y1 X2 Y2 MS |\n"
 	    "  key power|volup|voldown|home [MS] | sleep MS | settle QUIET TIMEOUT | frames N TIMEOUT\n"
+	    "wifi [0-3]: PCIe link to the Wi-Fi chip; 1 survey, 2 bring-up and power down, 3 bring-up\n"
 	    "adb reboot | adb reboot recovery restart the phone\n";
 	int n;
 
@@ -378,6 +380,9 @@ b2l_plan_command(const char *line, char *out, size_t cap)
 			}
 		}
 		return b2l_log_tail(out, cap, want ? want : 4000);
+	}
+	if (!strncmp(line, "wifi", 4) && (line[4] == 0 || line[4] == ' ')) {
+		return b2l_wifi_command(line, out, cap);
 	}
 	/* A plan step: reuse the parser, so the syntax is exactly the plan's. */
 	char text[300];

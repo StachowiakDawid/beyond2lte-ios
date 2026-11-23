@@ -16,3 +16,10 @@ out/
 
 __pycache__/
 *.pyc
+
+# Broadcom Wi-Fi firmware, NVRAM and regulatory blobs: local only
+brcmfmac*
+bcmdhd*
+nvram*.txt
+*.clm_blob
+*.hcd
