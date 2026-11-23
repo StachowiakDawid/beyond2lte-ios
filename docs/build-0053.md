@@ -61,7 +61,7 @@ private log contents remain local under ignored out/.
 Example after the next recovery capture:
 
 ```sh
-python3 scripts/pull-b2l-log.py --serial R58M33609TR --adb /opt/homebrew/bin/adb --output out/logs/0053-recovery-first.txt
+python3 scripts/pull-b2l-log.py --serial <adb serial> --adb /opt/homebrew/bin/adb --output out/logs/0053-recovery-first.txt
 python3 scripts/decode-b2l-diag.py out/logs/0053-recovery-first.txt --output out/logs/0053-diagnostics.json
 ```
 

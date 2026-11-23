@@ -98,7 +98,8 @@ with tempfile.TemporaryDirectory() as d:
  subprocess.run([str(p/'test')],check=True)
 # Audit actual firmware profile, independently from the C allowlist.
 spec=importlib.util.spec_from_file_location('prep',R/'scripts/prepare-boot-firmware.py');prep=importlib.util.module_from_spec(spec);spec.loader.exec_module(prep)
-ref=Path('/Users/orhuntx/UEFI_beyond2lte/mu-silicium-overlay/Platforms/Samsung/beyond2ltePkg/Library/MemoryMapLib/MemoryMapLib.c').read_text()
+# The reference port's memory map: B2L_MEMORY_MAP_LIB, or the checkout scripts/setup-firmware-tree.sh makes in out/firmware.
+ref=Path(os.environ.get('B2L_MEMORY_MAP_LIB',R/'out/firmware/beyond2lte-uefi/mu-silicium-overlay/Platforms/Samsung/beyond2ltePkg/Library/MemoryMapLib/MemoryMapLib.c')).read_text()
 profile=prep.xnu_memory_profile(ref);assert prep.xnu_memory_profile(profile)==profile
 assert not re.search(r'^\s*\{"(?:Lower dynamic guard|Upper bank guard)"',profile,re.M)
 spans=[(int(a,16),int(b,16)) for a,b in re.findall(r'^\s*\{"[^"]+",\s*(0x[0-9a-fA-F]+)(?:ULL)?,\s*(0x[0-9a-fA-F]+)(?:ULL)?,.*?Reserv,',profile,re.M)]

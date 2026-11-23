@@ -36,7 +36,7 @@ concurrency. The DEVELOPMENT ARM64 B2L kernel builds successfully.
 BOOT is 23,372,744 bytes, SHA-256:
 da72f2a89430e1ece6d14991119fb35d2107a75d92390361d1dc66d91b28ddba.
 
-The connected R58M33609TR beyond2lte recovery identity and 57,671,680-byte BOOT
+The connected beyond2lte recovery identity and 57,671,680-byte BOOT
 capacity were checked. Full previous BOOT was backed up and its image prefix
 matched 0063. Only BOOT was written; full image-prefix readback matched SHA-256
 and reboot was requested. Receipts, backup, image and matching debug symbols

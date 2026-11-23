@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-SERIAL = os.environ.get('B2L_SERIAL', 'R58M33609TR')
+SERIAL = os.environ.get('B2L_SERIAL')   # the phone's adb serial; needed unless --image is used
 DEVICE = '/dev/block/sda31'
 CHUNK = 8 * 1024 * 1024
 MAX_METADATA = 512 * 1024 * 1024
@@ -61,6 +61,7 @@ class ImageReader:
 
 class AdbReader:
     def __init__(self, adb):
+        require(bool(SERIAL), 'set B2L_SERIAL to the adb serial of the phone (see `adb devices`)')
         self.adb = [adb, '-s', SERIAL]
         require(self.call('get-state').strip() == b'recovery', 'target must be in recovery')
         require(self.shell('getprop ro.product.device').strip() == b'beyond2lte', 'wrong product')

@@ -21,11 +21,11 @@ expected rooted beyond2lte recovery. The return to TWRP relies on the run limit,
 the hardware watchdog (armed by the loader from BOOT run control) or, failing
 both, someone holding the buttons; `boot` reports which it was from the log.
 """
-import argparse, hashlib, importlib.util, json, re, shlex, struct, subprocess, sys, tempfile, time
+import argparse, hashlib, importlib.util, json, os, re, shlex, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SERIAL = "R58M349LK1D"
+SERIAL = os.environ.get("B2L_SERIAL")   # the phone's adb serial; --serial overrides it
 BOOT_BYTES = 57671680
 PAGE = 2048
 REMOTE = "/tmp/b2l-boot.img"
@@ -36,6 +36,7 @@ pack = importlib.util.module_from_spec(spec); spec.loader.exec_module(pack)
 
 class Device:
     def __init__(self, serial, adb):
+        self.serial = serial
         self.adb = [adb, "-s", serial]
 
     def run(self, *args, timeout=600, **kw):
@@ -230,7 +231,7 @@ def cmd_boot(d, a):
 
 def cmd_logs(d, a):
     d.require_recovery()
-    subprocess.run([sys.executable, str(ROOT / "scripts/pull-b2l-log.py"), "--serial", SERIAL,
+    subprocess.run([sys.executable, str(ROOT / "scripts/pull-b2l-log.py"), "--serial", d.serial,
                     "--output", str(a.output), "--adb", d.adb[0]], check=True)
     summarize(Path(a.output))
 
@@ -335,7 +336,7 @@ def cmd_cycle(d, a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--serial", default=SERIAL)
+    p.add_argument("--serial", default=SERIAL, help="adb serial of the phone (default: $B2L_SERIAL)")
     p.add_argument("--adb", default="/opt/homebrew/bin/adb")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
@@ -361,6 +362,8 @@ def main():
         if not a.run:
             sys.exit("cycle needs --run so the phone comes back by itself")
         a.wait = a.wait or a.run + 300
+    if not a.serial:
+        sys.exit("name the phone: --serial SERIAL or B2L_SERIAL in the environment (see `adb devices`)")
     d = Device(a.serial, a.adb)
     {"status": cmd_status, "backup": cmd_backup, "flash": cmd_flash, "run-control": cmd_run_control,
      "boot": cmd_boot, "logs": cmd_logs, "cycle": cmd_cycle, "plan": cmd_plan,

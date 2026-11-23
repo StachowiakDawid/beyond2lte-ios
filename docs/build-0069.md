@@ -29,6 +29,6 @@ All0068 logs were preserved first:552 files/775,334,724 bytes, all_selected_comp
 0069 BOOT23,373,768 bytes, SHA256:
 3f5d60fdd3bd6540f4cb46cf3084c06af55cb7c0d497d10e55cc5214bb43e1d4.
 
-Firmware/loader prefix matches0068 byte for byte. Rooted beyond2lte recovery serialR58M33609TR and BOOT capacity57,671,680 checked; only BOOT written. Readback matches exact image hash and reboot was requested. Receipts/symbols/backups stay in ignored out/0069.
+Firmware/loader prefix matches0068 byte for byte. Rooted beyond2lte recovery serial and BOOT capacity57,671,680 checked; only BOOT written. Readback matches exact image hash and reboot was requested. Receipts/symbols/backups stay in ignored out/0069.
 
 Installation is verified. Runtime result0, loop reduction and UI progress require the next device observation.

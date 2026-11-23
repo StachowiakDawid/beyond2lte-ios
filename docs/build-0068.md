@@ -24,6 +24,6 @@ The decoder retains records in mach_provenance_records. To test the anonymous ca
 - Real DEVELOPMENT ARM64 B2L kernel builds; both new marker strings are present in the packaged Mach-O.
 - BOOT is23,373,672 bytes. SHA256 9e1a69582e064f20077d2e59186965093bd38ea40b2014a46a29e98783bcac68.
 - Firmware/loader prefix matches0067 byte for byte. Full previous BOOT backup and all0067 logs were saved first.
-- Target serialR58M33609TR, rooted beyond2lte recovery, BOOT capacity57,671,680 were checked. Only BOOT was written. Readback matched the exact image hash and reboot was requested.
+- Target serial, rooted beyond2lte recovery, BOOT capacity57,671,680 were checked. Only BOOT was written. Readback matched the exact image hash and reboot was requested.
 
 This verifies installation, not the anonymous-port hypothesis or a GUI fix. The next short runtime capture is required.

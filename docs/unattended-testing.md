@@ -22,7 +22,8 @@ python3 scripts/b2l-device.py test tests/plans/tour.txt \
   --image out/0153/boot.img --run 900 --output out/logs/my-run
 ```
 
-This flashes the image if it differs, then loads the plan with a fresh sequence
+The phone is named by its adb serial: `B2L_SERIAL` in the environment or
+`--serial` before the command. This flashes the image if it differs, then loads the plan with a fresh sequence
 number. It sets a 900 s safety run limit and boots. Back in TWRP it fetches
 `results.json`, the screenshots as PNG and the kernel log. A plan runs at most
 once: if it crashes the phone, the next boot does not repeat it.
@@ -74,7 +75,7 @@ python3 scripts/b2l-compare.py out/logs/gpu out/logs/cpu --output out/logs/compa
 
 ## iOS logs
 
-`B2L_SERIAL=R58M349LK1D python3 scripts/pull-b2l-unified-logs.py --output DIR
+`B2L_SERIAL=<adb serial> python3 scripts/pull-b2l-unified-logs.py --output DIR
 --include-crash-reports` exports the unified log and crash reports. Mandiant
 macos-UnifiedLogs (`unifiedlog_iterator -m log-archive`) decodes them once the
 `uuidtext` children are copied, not linked, to the archive root. Keep only the

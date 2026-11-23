@@ -1,7 +1,7 @@
 # Native unified log export from recovery
 
 Run from this repository with the S10+ in rooted recovery. The exporter targets
-only serial `R58M33609TR`, checks `beyond2lte`, and reads `/dev/block/sda31`.
+only the serial named in `B2L_SERIAL`, checks `beyond2lte`, and reads `/dev/block/sda31`.
 It does not mount, repair, replay a journal, write the phone, or reboot it.
 
 ```sh
