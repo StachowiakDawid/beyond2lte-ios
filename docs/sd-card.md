@@ -51,8 +51,9 @@ The board library:
   GPIO and regulator protocols cannot set a 4-bit pull value, a drive strength
   or an LDO voltage. Each supply write is read back;
 - powers nothing when the tray is out;
-- refuses 1.8 V signalling. With the importer's one-line change to MshcDxe the
-  driver never asks for it, so the card stays in high speed (no UHS);
+- refuses 1.8 V signalling unless built with `B2L_ENABLE_SD_UHS=1` (see
+  "UHS-I and DMA" below). Without it the importer's one-line change to
+  MshcDxe keeps the driver from asking, so the card stays in high speed;
 - leaves the controller's own clock gating off, so the clock is still running
   when the kernel takes over.
 
@@ -61,10 +62,13 @@ controller's security block (`+0x1000`), which this port has no evidence is
 readable on the 9820.
 
 The release firmware prints no debug output. The board library therefore
-leaves a 48-byte record in a UEFI configuration table (stage reached, status,
-clock and pin registers, both supply bytes before and after). XnuLoader prints
-it and passes it on as `/chosen` `b2l,sd-firmware`; the kernel logs it as
-`B2L SD: firmware stage=...`.
+leaves a 64-byte record (layout version 2) in a UEFI configuration table
+(stage reached, status, clock and pin registers, both supply bytes before and
+after; the bus mode MshcDxe reached, the card clock, the final CLKSEL and
+UHS_REG, the last tuning run's pass mask and the LDO2 byte after a 1.8 V
+write). XnuLoader prints it and passes it on as `/chosen` `b2l,sd-firmware`;
+the kernel logs it as `B2L SD: firmware stage=...` and `B2L SD: firmware
+mode=...`.
 
 | Stage | Meaning |
 | --- | --- |
@@ -81,9 +85,10 @@ Stage 5 with no card handed over means identification failed inside MshcDxe
 
 - **Takeover checks.** Core version at least 2.40a, FIFO width 32 or 64 bits,
   no reset or DMA in progress, slot power and card clock on, 1 or 4 data lines,
-  card idle and in the transfer state with no error bit. Anything else: the
-  card is ignored for this boot. The clock, bus width and timing registers are
-  never written.
+  single data rate (3.3 V class or 1.8 V UHS-I, no DDR), card idle and in the
+  transfer state with no error bit. Anything else: the card is ignored for
+  this boot. The clock, bus width, timing and voltage registers are never
+  written; the firmware's card read threshold is put back after a reset.
 - **No relative card address.** The loader cannot learn the RCA from MshcDxe,
   so the data path uses only commands that do not need it: CMD17/18/24/25,
   the controller's automatic CMD12, and CMD16 (`SET_BLOCKLEN 512`, harmless on
@@ -99,8 +104,11 @@ Stage 5 with no card handed over means identification failed inside MshcDxe
   after a controller reset, a stop command and a clean transfer-state status.
   If the card cannot be brought back, it is disabled until reboot (with the
   root on it, that ends in a panic and the watchdog).
-- **Transfers** are at most 64 KiB, like UFS. Aligned reads go to the card as
+- **Transfers** are at most 512 KiB (UFS: 64 KiB, unchanged); the disk
+  layer advertises each disk's own ceiling. Aligned reads go to the card as
   one multi-block command; UFS still reads one block per call, unchanged.
+- **Data movement**: the internal DMA (IDMAC) through a bounce buffer, PIO as
+  fallback; see below.
 
 ### Disk layer and root selection
 
@@ -124,11 +132,58 @@ With the root on the card:
 - the test-plan capture region is UFS `userdata` only and stays off, so
   `b2l-device.py test` plans do not run from an SD root yet.
 
+## UHS-I and DMA
+
+Branch `sd-uhs-dma`. Host-built and host-tested only.
+
+Firmware (`B2L_ENABLE_SD_UHS=1`, default off):
+
+- the importer lets MshcDxe attempt the CMD11 voltage switch when the card
+  sets S18A; the board library then writes LDO2 to 1.8 V (control byte
+  `0xC0`: S2MPS19 LDO2 is 1.8 V + 25 mV a step, selector 0, from Linux
+  `regulator_desc_s2mps19_ldo(2, MIN_1800_MV, STEP_25_MV)`) and reads it
+  back. LDO15 (card supply) stays at 2.8 V. A failed switch power-cycles the
+  card (both LDOs back to 2.8 V) and identification runs again at 3.3 V;
+- MshcDxe tries SDR104 with CMD19 tuning over the eight CLKSEL sample phases
+  (needs at least three adjacent passing phases), then SDR50, then high speed.
+  SDR104 asks for its 208 MHz limit so that the board divider gives
+  806 MHz / 4 = 201.5 MHz (Linux asks for 202 MHz for the same reason);
+  SDR50 runs at 67.2 MHz (the ratio rounds up, as Linux's divider does);
+- CLKSEL for both UHS modes is `<div 3, drive 3, sample tuned>` (Linux:
+  `samsung,dw-mshc-sdr-timing = <0 2>`, ciu-div 3, and dw_mmc-exynos puts the
+  divider into the drive field for SDR50/SDR104);
+- at SDR104 the board library sets the card read threshold to one 512-byte
+  block (CDTHRCTL `0x02000001`), as Linux's dw_mci_ctrl_thld does for every
+  SDR104 read.
+
+Kernel:
+
+- IDMAC with 64-bit chained descriptors (4 KiB each, one 4 KiB ring page for
+  512 KiB), a bounce buffer and the ring in one `kmem_alloc_contig`
+  allocation checked page by page against loader-owned RAM, like UFS. Clean
+  before the engine reads, clean+invalidate around what it writes. Completion
+  is polled: data over (and the automatic stop), plus the receive/transmit
+  status or the last descriptor handed back. A fatal bus error or a transfer
+  the engine did not finish is retried by PIO; three such failures and DMA is
+  off for the boot. No security unit window is programmed: Linux runs this
+  controller as `DW_MCI_TYPE_EXYNOS7870` (no `-smu` compatible) and does not
+  either;
+- before DMA is used, the first 128 and the last 8 blocks are read by DMA
+  into a pattern-filled buffer and compared block by block with PIO reads;
+  the first DMA write is read back by PIO. A difference leaves PIO (or DMA
+  for reads only) in charge;
+- boot argument `b2l_sd_dma=0`: PIO only; `b2l_sd_dma=2`: DMA for reads only.
+
+Expected lines: loader `B2L: SD mode SDR104 card clock 201500000 Hz ...`,
+kernel `B2L SD: IDMAC ring pa=... self-test 128+8 blocks matched PIO` and
+`B2L SD: inherited card ... 4-bit SDR104 1.8V card-clock=201.5 MHz ...;
+IDMAC DMA reads+writes; ...`.
+
 ## Building
 
 ```sh
 scripts/setup-firmware-tree.sh "$FIRMWARE_DIR"       # also fetches the MshcDxe commit
-B2L_ENABLE_SD=1 B2L_ENABLE_TOUCH=1 ... scripts/build-boot-firmware.sh
+B2L_ENABLE_SD=1 B2L_ENABLE_TOUCH=1 ... scripts/build-boot-firmware.sh   # + B2L_ENABLE_SD_UHS=1 for UHS-I
 scripts/prepare-xnu.sh && scripts/build-kernel.sh ...
 scripts/package-boot.py ...
 ```
@@ -262,10 +317,10 @@ replaced. It is the natural next step once the card works.
    the interrupt bits follow the Synopsys core as MshcDxe uses it, but the
    first real transfer is the first real test. Errors are logged with the raw
    status so a wrong assumption is visible.
-6. **Performance.** PIO at 40 MHz, 64 KiB per command, a status command after
-   every write: expect well under the 18.6 MB/s Linux measured in this mode,
-   and slow random writes. Boot will be slower than from UFS. IDMAC and
-   UHS (1.8 V, tuning) are not implemented.
+6. **Performance.** Without `B2L_ENABLE_SD_UHS`: high speed at 40 MHz (Linux
+   measured 18.6 MB/s in this mode). With it and a UHS-I card: SDR104 at
+   201.5 MHz (Linux: 87 MB/s reads with IDMAC). A status command after every
+   write keeps random writes slow either way.
 7. **Hybrid tray.** Tray detect cannot tell a SIM-only tray from one with a
    card: the slot is powered and identification fails, harmlessly. Pulling the
    tray while iOS runs loses the root.
@@ -280,7 +335,9 @@ replaced. It is the natural next step once the card works.
 
 - any run on the phone;
 - kernel payload on the card and the U-Boot menu entry (see coexistence);
-- IDMAC, UHS-I, card re-identification inside XNU;
+- card re-identification inside XNU (a card lost at 1.8 V cannot be
+  brought back without the firmware);
+- DMA in the firmware driver (MshcDxe still uses PIO);
 - capture region and test plans with an SD root;
 - unsealed-root and precompiled-root tooling still assume `userdata` when
   they talk to the phone (`scripts/b2l-device.py` and friends were not changed).
