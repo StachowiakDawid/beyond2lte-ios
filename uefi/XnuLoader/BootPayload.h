@@ -3,6 +3,7 @@
 #define B2L_BOOT_PAYLOAD_H
 #include <Uefi.h>
 #include "BootMetadata.h"
+#include "b2l_card_args.h"
 #define B2L_BOOT_SEED_SIZE 256U
 
 // Returns an AllocatePool-owned Mach-O buffer from the current BOOT image.
@@ -27,4 +28,9 @@ EFI_STATUS B2lFindSdCard(UINT64 *Blocks, BOOLEAN *RootIsHfs);
 EFI_STATUS B2lSdFirmwareReport(UINT8 Report[B2L_SD_REPORT_BYTES]);
 // Byte reader over that b2lroot partition after a successful B2lFindSdCard.
 EFI_STATUS B2lSdRootDisk(VOID **DiskIo, UINT32 *MediaId, UINT64 *Bytes);
+// The first 1024 bytes of the card's one b2largs partition, for
+// b2l_card_args_apply(): 0 with Block filled, else a B2L_CARD_ARGS_ storage
+// code (no partition, more than one or too small, read error). Only after a
+// successful B2lFindSdCard; a card that was not handed over supplies nothing.
+INTN B2lSdCardArgsBlock(UINT8 Block[B2L_CARD_ARGS_BLOCK]);
 #endif

@@ -107,7 +107,7 @@ for source_file in "$repo_root/common/test/"*; do
   cp "$source_file" "$destination"
 done
 
-for source_file in "$repo_root/common/smp/"* "$repo_root/common/power/"* "$repo_root/common/test/"* "$repo_root/common/usb/"*; do
+for source_file in "$repo_root/common/smp/"* "$repo_root/common/power/"* "$repo_root/common/test/"* "$repo_root/common/usb/"* "$repo_root/common/boot/"*; do
   destination="$xnu_path/iokit/Kernel/arm/$(basename "$source_file")"
   if [[ -f "$destination" ]] && ! cmp -s "$source_file" "$destination"; then
     echo "Refusing different generated SMP header: $destination" >&2; exit 1

@@ -30,16 +30,42 @@ EFI_STATUS B2lSdFirmwareReport(UINT8 Report[B2L_SD_REPORT_BYTES]) {
 STATIC EFI_DISK_IO_PROTOCOL *mRootDisk;
 STATIC UINT32 mRootMedia;
 STATIC UINT64 mRootBytes;
+// The optional b2largs partition of the same card (b2l_card_args.h).
+STATIC EFI_DISK_IO_PROTOCOL *mArgsDisk;
+STATIC UINT32 mArgsMedia;
+STATIC UINT64 mArgsBytes;
+STATIC UINTN mArgsCount;
 
 // GPT names are case-insensitive for this port, like the kernel's label check.
-STATIC BOOLEAN RootLabel(CONST CHAR16 *Name) {
-  STATIC CONST CHAR16 Want[] = L"b2lroot";
-  for (UINTN I = 0; I < sizeof(Want) / sizeof(Want[0]); I++) {
+// Want is lower case and includes its terminator.
+STATIC BOOLEAN Label(CONST CHAR16 *Name, CONST CHAR16 *Want, UINTN Characters) {
+  for (UINTN I = 0; I < Characters; I++) {
     CHAR16 C = Name[I];
     if (C >= L'A' && C <= L'Z') C = (CHAR16)(C - L'A' + L'a');
     if (C != Want[I]) return FALSE;
   }
   return TRUE;
+}
+STATIC BOOLEAN RootLabel(CONST CHAR16 *Name) {
+  STATIC CONST CHAR16 Want[] = L"b2lroot";
+  return Label(Name, Want, sizeof(Want) / sizeof(Want[0]));
+}
+STATIC BOOLEAN ArgsLabel(CONST CHAR16 *Name) {
+  STATIC CONST CHAR16 Want[] = L"b2largs";
+  return Label(Name, Want, sizeof(Want) / sizeof(Want[0]));
+}
+
+// The first 1024 bytes of the card's b2largs partition after a successful
+// B2lFindSdCard. Returns a b2l_card_args.h storage code: 0 with the block
+// filled, or why there is nothing to check. Reads only.
+INTN B2lSdCardArgsBlock(UINT8 Block[B2L_CARD_ARGS_BLOCK]) {
+  if (Block == NULL || mRootDisk == NULL || mArgsCount == 0) return B2L_CARD_ARGS_NO_PARTITION;
+  if (mArgsCount != 1 || mArgsDisk == NULL || mArgsBytes < 4096) return B2L_CARD_ARGS_E_PARTITIONS;
+  if (EFI_ERROR(mArgsDisk->ReadDisk(mArgsDisk, mArgsMedia, 0, B2L_CARD_ARGS_BLOCK, Block))) {
+    ZeroMem(Block, B2L_CARD_ARGS_BLOCK);
+    return B2L_CARD_ARGS_E_READ;
+  }
+  return 0;
 }
 
 EFI_STATUS B2lSdRootDisk(VOID **DiskIo, UINT32 *MediaId, UINT64 *Bytes) {
@@ -58,6 +84,7 @@ EFI_STATUS B2lFindSdCard(UINT64 *Blocks, BOOLEAN *RootIsHfs) {
   if (Blocks == NULL || RootIsHfs == NULL) return EFI_INVALID_PARAMETER;
   *Blocks = 0; *RootIsHfs = FALSE;
   mRootDisk = NULL; mRootMedia = 0; mRootBytes = 0;
+  mArgsDisk = NULL; mArgsMedia = 0; mArgsBytes = 0; mArgsCount = 0;
   Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles);
   if (EFI_ERROR(Status)) return Status;
   for (UINTN Index = 0; Index < Count; Index++) {
@@ -78,7 +105,16 @@ EFI_STATUS B2lFindSdCard(UINT64 *Blocks, BOOLEAN *RootIsHfs) {
     }
     if (!Block->Media->LogicalPartition ||
         EFI_ERROR(gBS->HandleProtocol(Handles[Index], &gEfiPartitionInfoProtocolGuid, (VOID **)&Partition)) ||
-        Partition->Type != PARTITION_TYPE_GPT || !RootLabel(Partition->Info.Gpt.PartitionName) ||
+        Partition->Type != PARTITION_TYPE_GPT) continue;
+    if (ArgsLabel(Partition->Info.Gpt.PartitionName)) {
+      // Counted even when it cannot be read, so two of them are never "one".
+      mArgsCount++;
+      if (EFI_ERROR(gBS->HandleProtocol(Handles[Index], &gEfiDiskIoProtocolGuid, (VOID **)&Disk))) Disk = NULL;
+      mArgsDisk = Disk; mArgsMedia = Block->Media->MediaId;
+      mArgsBytes = (Block->Media->LastBlock + 1) * 512;
+      continue;
+    }
+    if (!RootLabel(Partition->Info.Gpt.PartitionName) ||
         EFI_ERROR(gBS->HandleProtocol(Handles[Index], &gEfiDiskIoProtocolGuid, (VOID **)&Disk))) continue;
     Roots++;
     mRootDisk = Disk; mRootMedia = Block->Media->MediaId;
@@ -91,7 +127,7 @@ EFI_STATUS B2lFindSdCard(UINT64 *Blocks, BOOLEAN *RootIsHfs) {
       mRootBytes < 4096 || mRootBytes > Whole * 512) {
     if (Cards) Print(L"B2L: SD card without a usable b2lroot partition (cards %u, b2lroot %u); card ignored\r\n",
                      (UINT32)Cards, (UINT32)Roots);
-    mRootDisk = NULL;
+    mRootDisk = NULL; mArgsDisk = NULL; mArgsCount = 0;
     return EFI_NOT_FOUND;
   }
   UINT8 Header[4];

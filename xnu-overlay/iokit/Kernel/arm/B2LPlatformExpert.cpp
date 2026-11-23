@@ -13,6 +13,8 @@
 #include <pexpert/pexpert.h>
 #include <uuid/uuid.h>
 #include "b2l_platform_uuid.h"
+#include <arm64/b2l_diag.h>
+#include "b2l_card_args.h"
 
 class B2LPlatformExpert : public IODTPlatformExpert {
 	OSDeclareDefaultStructors(B2LPlatformExpert);
@@ -62,9 +64,28 @@ B2LPlatformExpert::haltRestart(unsigned int type)
 	return b2l_power_halt_restart(type) ? 0 : IODTPlatformExpert::haltRestart(type);
 }
 
+/* What the loader did with the SD card's b2largs partition (b2l_card_args.h).
+ * The loader's own messages are on the screen only; this one is in the log. */
+static void
+b2l_card_args_report(void)
+{
+	const char *text = NULL;
+	unsigned length = 0;
+	int status = b2l_card_args_find(PE_boot_args(), &text, &length);
+
+	if (status < 0) {
+		b2l_diag_record("B2L ARGS: no card arguments (no SD card handed over, or a loader without them)\n");
+	} else if (status == B2L_CARD_ARGS_APPLIED) {
+		b2l_diag_record("B2L ARGS: card arguments applied: %.*s\n", (int)length, text);
+	} else {
+		b2l_diag_record("B2L ARGS: card arguments: %s (status %d)\n", b2l_card_args_status_text(status), status);
+	}
+}
+
 bool
 B2LPlatformExpert::start(IOService *provider)
 {
+	b2l_card_args_report();
 	b2l_power_init();
 	b2l_usb_start();
 	b2l_perf_start();

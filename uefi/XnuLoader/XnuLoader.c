@@ -441,6 +441,19 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 WdtCount, WdtCal, Run.run_seconds, Run.flags);
     Status = AsciiStrCatS(Args->command_line, sizeof(Args->command_line), RunArgs);
     if (EFI_ERROR(Status)) goto Fail;
+    /* Extra arguments from the card's b2largs partition (b2l_card_args.h),
+     * last on the line. Whatever is wrong with them, the boot goes on with
+     * the line above and the kernel log says why they were left out. */
+    if (SdBlocks) {
+        STATIC UINT8 CardBlock[B2L_CARD_ARGS_BLOCK];
+        INTN Storage = B2lSdCardArgsBlock(CardBlock);
+        int Card = b2l_card_args_apply(Args->command_line, sizeof(Args->command_line), (int)Storage, CardBlock);
+        CONST CHAR8 *CardText = NULL; unsigned CardLength = 0;
+        if (Card == B2L_CARD_ARGS_APPLIED) {
+            b2l_card_args_find(Args->command_line, &CardText, &CardLength);
+            Print(L"B2L: card arguments applied: %a\r\n", CardText);
+        } else Print(L"B2L: card arguments: %a\r\n", Card < 0 ? "no room on the command line" : b2l_card_args_status_text(Card));
+    }
     Entry = Base + Mach.entry - Mach.virtual_base;
     if(Kernel){FreePool(Kernel); Kernel = NULL;}
     if (Root) { Root->Close(Root); Root = NULL; }

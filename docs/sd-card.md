@@ -134,7 +134,102 @@ With the root on the card:
   tail). They need the UFS transport, which needs the boot payload to come
   from UFS `BOOT`;
 - the test-plan capture region is UFS `userdata` only and stays off, so
-  `b2l-device.py test` plans do not run from an SD root yet.
+  `b2l-device.py test` plans do not run from an SD root yet. Boot arguments
+  a plan would have set come from the card's `b2largs` partition instead
+  (next section).
+
+### Boot arguments on the card (`b2largs`)
+
+The loader's command line is compiled into the firmware image, and a boot
+from the card runs no test plan, so there was no way to give such a boot one
+more argument without a firmware rebuild. The card can carry extra arguments
+in a third small partition:
+
+| | |
+| --- | --- |
+| Name | `b2largs`, any letter case, exactly one on the card |
+| Size | 4 KiB or more; **1 MiB** recommended (the writer refuses more than 64 MiB) |
+| Type GUID | not examined; Linux "reserved" `8DA63339-0007-60C0-C436-083AC8230908` as for `b2llog` |
+| Contents | the first 1024 bytes: all zero (no arguments) or one block, below. Nothing else is read |
+
+Create it once, from Linux on the phone, in the free space after `b2llog`
+(replace the device as needed; the card must not be mounted):
+
+```sh
+sudo sfdisk --dump /dev/mmcblk0 > card-gpt-before.txt      # keep it
+echo 'size=2048, type=8DA63339-0007-60C0-C436-083AC8230908, name="b2largs"' |
+  sudo sfdisk --append --no-reread /dev/mmcblk0             # 2048 sectors = 1 MiB, after the last partition
+sudo partx --add /dev/mmcblk0 2>/dev/null || sudo partprobe /dev/mmcblk0   # or reboot
+sudo sfdisk --dump /dev/mmcblk0                             # the earlier entries must be unchanged
+sudo dd if=/dev/zero of=/dev/disk/by-partlabel/b2largs bs=1M count=1 conv=fsync
+```
+
+`sfdisk --append` adds an entry and rewrites both GPT copies; it does not
+touch partition contents. With the card laid out as in this document
+(`BOOT`, `b2lroot`, `b2llog`) the new entry becomes partition 4, starting
+where `b2llog` ends.
+
+The block (`common/boot/b2l_card_args.h`, shared by the loader, the kernel
+and the tests): `B2LARGS1`, the text length (1 to 400) and its CRC-32 as
+little-endian words, 16 zero bytes, the text from byte 32, zeros up to 1024.
+The text is one line of arguments separated by single spaces, each `name` or
+`name=value`:
+
+- a name is `b2l_` followed by `a-z`, `0-9`, `_`: none of XNU's own arguments
+  (`debug`, `rd`, `cs_enforcement_disable`, `-v`, ...) can be set from the card;
+- a value is one or more of `A-Z a-z 0-9 _ . , : + -`;
+- refused names: those that decide where the root is, what is written to UFS
+  or how code is trusted, and the loader's own (prefixes `b2l_root`,
+  `b2l_unsealed`, `b2l_native_cache`, `b2l_cache_`, `b2l_ufs_`, `b2l_pacga`,
+  `b2l_arm64e`, `b2l_precompiled`, `b2l_userspace_bootstrap`, `b2l_system_log`,
+  `b2l_sd_log`, `b2l_wdt_`, `b2l_run`, `b2l_card_args`);
+- a name given twice, or one that is already on the loader's line, is refused:
+  XNU takes the first match, so the card could not change it anyway.
+
+One fault rejects the whole block; the boot goes on with the loader's line.
+The loader only reads the partition. It appends ` b2l_card_args=<status>`
+and, for status 0, the text, last on the line, and the kernel says in its log
+what happened (the loader's own line is on the screen only):
+
+```
+B2L ARGS: card arguments applied: b2l_gles=1 b2l_gles_flags=256
+B2L ARGS: card arguments: none set (block is blank) (status 1)
+B2L ARGS: card arguments: the card has no b2largs partition (status 20)
+B2L ARGS: card arguments: rejected: checksum (status 4)
+B2L ARGS: card arguments: rejected: a name is not b2l_* or is reserved (status 8)
+B2L ARGS: card arguments: rejected: a name is already on the loader's line (status 10)
+B2L ARGS: no card arguments (no SD card handed over, or a loader without them)
+```
+
+Status values: 0 applied, 1 blank, 2 no `B2LARGS1`, 3 length, 4 checksum,
+5 non-zero bytes outside the text, 6 character, 7 form, 8 name, 9 name twice,
+10 name on the loader's line, 11 command line full, 20 no partition, 21 more
+than one or under 4 KiB, 22 read error.
+
+The arguments are on the command line from the kernel's first instruction,
+so they also reach the ones marked "loader" in
+[d200p-features.md](d200p-features.md). They apply to every boot until they
+are changed: there is no one-shot. If an argument stops the boot, clear the
+block from Linux (the boot image itself is untouched), or take the card out.
+
+Writer, `scripts/b2l-bootargs.py` (Python 3, standard library only; copy it
+to the phone). It opens the partition read-only unless asked to write,
+writes only the first 1024 bytes, applies the loader's rules first, refuses a
+block device whose GPT name is not `b2largs`, refuses to overwrite data of
+another kind without `--init`, and reads the block back:
+
+```sh
+sudo python3 b2l-bootargs.py --dev /dev/disk/by-partlabel/b2largs                      # show
+sudo python3 b2l-bootargs.py --dev /dev/disk/by-partlabel/b2largs --set "b2l_gles=1 b2l_gles_flags=256"
+sudo python3 b2l-bootargs.py --dev /dev/disk/by-partlabel/b2largs --add b2l_gpu_coherency=31
+sudo python3 b2l-bootargs.py --dev /dev/disk/by-partlabel/b2largs --remove b2l_gles_flags
+sudo python3 b2l-bootargs.py --dev /dev/disk/by-partlabel/b2largs --clear
+python3 b2l-bootargs.py --check "b2l_gles=1"                                            # rules only
+```
+
+Host tests: `tests/card_args_test.c` (run by `scripts/test-loader.sh`) and
+`tests/test_card_args.py`, which checks the writer against the loader's code
+and the loader's real command line. **Not yet run on the phone.**
 
 ### Console log on the card (`b2llog`)
 
