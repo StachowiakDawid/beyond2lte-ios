@@ -44,7 +44,7 @@ static struct hw {
  char log[32768]; size_t log_len;
 } h;
 static uint8_t fw_code[0x4803], fw_nvram[0x1c4];
-static const struct b2l_wifi_fw fw = { fw_code, fw_nvram, sizeof fw_code, sizeof fw_nvram };
+static const struct b2l_wifi_fw fw = { fw_code, fw_nvram, sizeof fw_code, sizeof fw_nvram, NULL, 0 };
 
 static void fault(const char *what, int block, uint32_t off) {
  if (!h.faults++) snprintf(h.fault, sizeof h.fault, "%s (block %d +0x%x at %llu us)", what, block, off, (unsigned long long)h.now_us);
@@ -304,7 +304,7 @@ static void logf_(void *ctx, const char *fmt, ...) {
  assert(n > 0 && fmt[strlen(fmt) - 1] == '\n');
  h.log_len += (size_t)n; assert(h.log_len < sizeof h.log);
 }
-static const struct b2l_pcie_io io = { NULL, rd, wr, delay_us, logf_, random32 };
+static const struct b2l_pcie_io io = { NULL, rd, wr, delay_us, logf_, random32, NULL, NULL };
 
 /* The phone as the bootloader leaves it: PCIe clocks gated, PHY isolated,
  * pins at their reset function (input, pulled down), DWC reset values. */
@@ -441,7 +441,7 @@ int main(void) {
   assert(*R(B2L_PCIE_DBI, DBI_MEMORY_RANGE) == 0x14f01400 && *R(B2L_PCIE_DBI, DBI_ATU_VIEWPORT) == 0);
   assert(strstr(h.log, "memory window: viewport 1 on, base 0x14000000 limit 0x14feffff"));
   assert(strstr(h.log, "bar0 at 0x14800000 (reads 0x14800004), bar2 at 0x14000000 (reads 0x14000004), command 0x0006"));
-  assert(strstr(h.log, "first BAR0 access") && strstr(h.log, "chip id 0x17054375: BCM4375 rev 5 package 0, 7 cores, backplane type 1"));
+  assert(strstr(h.log, "first BAR0 access") && strstr(h.log, "chip id 0x17054375: BCM4375 rev 5 package 0, backplane type 1"));
   assert(strstr(h.log, "core 0: 0x800 chipcommon rev 63 base 0x18000000 wrapper 0x18100000"));
   assert(strstr(h.log, "core 3: 0x83e arm-cr4 rev 12 base 0x18003000 wrapper 0x18103000"));
   assert(strstr(h.log, "core 4: 0x83c pcie2 rev 24 base 0x18004000 wrapper 0x18104000"));
@@ -505,7 +505,7 @@ int main(void) {
  assert(r.fail && !strcmp(r.fail, "the memory window did not enable") && h.bar0_accesses == 0 && h.ep[4] == 4); expect_powered_down();
 
  /* A firmware image too large for the RAM is refused before BAR2. */
- { static uint8_t big[RAM_SIZE]; struct b2l_wifi_fw huge = { big, fw_nvram, sizeof big, sizeof fw_nvram };
+ { static uint8_t big[RAM_SIZE]; struct b2l_wifi_fw huge = { big, fw_nvram, sizeof big, sizeof fw_nvram, NULL, 0 };
    power_on_reset(0); b2l_pcie_run(&io, 5, &huge, &r); NO_FAULT();
    assert(r.fail && !strcmp(r.fail, "firmware and NVRAM do not fit the RAM") && h.bar2_accesses == 0); expect_powered_down(); }
 

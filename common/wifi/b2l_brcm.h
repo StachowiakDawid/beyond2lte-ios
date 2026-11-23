@@ -446,8 +446,8 @@ b2l_brcm_attach(struct b2l_pcie *s)
 	uint32_t id = b2l_brcm_rd(s, BRCM_ENUM_BASE + BRCM_CC_CHIPID);
 	r->chip = id & 0xffff;
 	r->chip_rev = (id >> 16) & 0xf;
-	b2l_pcie_log(s, "chip id 0x%08x: BCM%04x rev %u package %u, %u cores, backplane type %u\n", id, r->chip, r->chip_rev,
-	    (id >> 20) & 0xf, (id >> 24) & 0xf, id >> 28);
+	b2l_pcie_log(s, "chip id 0x%08x: BCM%04x rev %u package %u, backplane type %u\n", id, r->chip, r->chip_rev,
+	    (id >> 20) & 0xf, id >> 28);
 	if (id == 0xffffffffu || id == 0) {
 		return "BAR0 reads no chip id";
 	}
@@ -463,6 +463,8 @@ b2l_brcm_attach(struct b2l_pcie *s)
 	if (cc == NULL || cc->base != BRCM_ENUM_BASE || b2l_brcm_core(s, BRCM_CORE_PCIE2, 0) == NULL) {
 		return "the core table lacks chipcommon or the PCIe core";
 	}
+	r->pcie2_base = b2l_brcm_core(s, BRCM_CORE_PCIE2, 0)->base;
+	r->pcie2_rev = b2l_brcm_core(s, BRCM_CORE_PCIE2, 0)->rev;
 	if (pmu == NULL) {
 		pmu = cc;
 	}

@@ -69,6 +69,10 @@ struct b2l_pcie_io {
 	void (*delay_us)(void *ctx, uint32_t us);
 	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 	uint32_t (*random32)(void *ctx);
+	/* 16-bit accesses, used on BAR2 only: ring indices the firmware updates
+	 * next to each other must not be written as halves of a 32-bit word. */
+	uint16_t (*rd16)(void *ctx, enum b2l_pcie_block block, uint32_t off);
+	void (*wr16)(void *ctx, enum b2l_pcie_block block, uint32_t off, uint16_t value);
 };
 
 struct b2l_brcm_core {
@@ -97,6 +101,8 @@ struct b2l_pcie_result {
 	uint32_t ram_base, ram_size;
 	uint8_t boots;               /* stage 5: power-up attempts made */
 	uint32_t shared, shared_flags; /* the firmware's shared structure */
+	uint32_t pcie2_base;         /* backplane address of the chip's PCIe core */
+	uint8_t pcie2_rev;
 	/* With the link left up: the pins as found, for b2l_pcie_off(). */
 	uint32_t gpf2[4], gpg0[4];
 };
