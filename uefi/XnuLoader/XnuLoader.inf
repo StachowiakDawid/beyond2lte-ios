@@ -26,6 +26,7 @@
   b2l_power.h
   b2l_wdt.h
   b2l_card_args.h
+  b2l_wifi_fw.h
   CacheEfi.c
   SdCard.c
   CacheHfs.c

@@ -354,7 +354,7 @@ b2l_plan_command(const char *line, char *out, size_t cap)
 	static const char help[] =
 	    "commands: help | uptime | log [bytes] | tap X Y | hold X Y MS | swipe X1 Y1 X2 Y2 MS |\n"
 	    "  key power|volup|voldown|home [MS] | sleep MS | settle QUIET TIMEOUT | frames N TIMEOUT\n"
-	    "wifi [0-3]: PCIe link to the Wi-Fi chip; 1 survey, 2 bring-up and power down, 3 bring-up\n"
+	    "wifi [0-5]: Wi-Fi chip; 1 survey, 2 link and power down, 3 link left up, 4 chip and cores, 5 firmware\n"
 	    "adb reboot | adb reboot recovery restart the phone\n";
 	int n;
 

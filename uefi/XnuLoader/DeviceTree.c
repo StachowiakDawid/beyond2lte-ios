@@ -110,6 +110,10 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
         b2l_u64 cache_range[2]={c->native_cache_base,c->native_cache_size};
         prop(&w,&chosen,"b2l,native-cache",cache_range,sizeof(cache_range));
     }
+    if(c->wifi_fw_size){
+        b2l_u64 range[2]={c->wifi_fw_base,c->wifi_fw_size};
+        prop(&w,&chosen,"b2l,wifi-firmware",range,sizeof(range));
+    }
     if(c->secondary_size){
         b2l_u64 range[2]={c->secondary_base,c->secondary_size};
         prop(&w,&chosen,"b2l,secondary-trampoline",range,sizeof(range));

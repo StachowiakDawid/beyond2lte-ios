@@ -94,6 +94,43 @@ class BootTrailerTests(unittest.TestCase):
         self.assertEqual(result["payload_version"], 2)
         self.assertEqual(result["seed_bytes"], 256)
 
+    def test_wifi_nvram_is_what_the_chip_takes(self):
+        text = (b"# a comment\r\n\r\nboardrev=0x1300\r\n  sromrev=11 \n#ccode=XX\nRAW1=80 32 fe\n"
+                b"no equals sign\nbad key=1\nmuxenab=0x10 # trailing\nlast=1")
+        out = pack.wifi_nvram(text)
+        body = b"boardrev=0x1300\0sromrev=11 \0muxenab=0x10 \0last=1\0"
+        padded = body + bytes(-(len(body) + 1) % 4 + 1)
+        words = len(padded) // 4
+        self.assertEqual(out, padded + struct.pack("<HH", words, ~words & 0xffff))
+        self.assertEqual(len(out) % 4, 0)
+        # Already a multiple of four: one more word of NULs, never none.
+        exact = pack.wifi_nvram(b"boardrev=1\nxy=1\n")
+        self.assertEqual(exact, b"boardrev=1\0xy=1\0" + bytes(4) + struct.pack("<HH", 5, 0xfffa))
+        self.assertEqual(pack.wifi_nvram(b"a=1\n")[:18], b"a=1\0boardrev=0xff\0")
+        for bad in (b"# only comments\n", b"devpath0=pcie/1/4/\n0:a=1\n"):
+            with self.assertRaises(ValueError):
+                pack.wifi_nvram(bad)
+
+    def test_wifi_firmware_block_follows_the_kernel(self):
+        header = pack.make_payload_header(4096)
+        code = bytes(range(256)) * 17 + b"xyz"              # not a multiple of four
+        block = pack.wifi_firmware_block(code, pack.wifi_nvram(b"boardrev=0x1300\nccode=0\n"))
+        plain = self.android_prefix() + header + self.kernel()
+        self.assertIsNone(self.verify(plain)["wifi_firmware"])
+        result = self.verify(plain + block)["wifi_firmware"]
+        self.assertEqual(result["firmware_bytes"], len(code))
+        self.assertEqual(result["block_bytes"], len(block))
+        self.assertEqual(result["file_offset"], len(plain))
+        self.assertEqual(block[:8], b"B2LWFW01")
+        self.assertEqual(block[32:32 + len(code)], code)
+        damaged = bytearray(plain + block)
+        damaged[len(plain) + 40] ^= 1
+        for bad in (bytes(damaged), plain + block + b"\0", plain + block[:-4], plain + b"\0" * 16, plain + b"B2LWFW01"):
+            with self.assertRaises(ValueError):
+                self.verify(bad)
+        with self.assertRaises(ValueError):
+            pack.wifi_firmware_block(b"tiny", pack.wifi_nvram(b"a=1\n"))
+
     def test_run_control_is_independent_and_bounded(self):
         mac = bytes([2, 0, 0, 0, 0, 1])  # synthetic local fixture
         header = pack.make_payload_header(4096, mac, 60, 900, pack.RUN_FLAG_WDT_TEST)

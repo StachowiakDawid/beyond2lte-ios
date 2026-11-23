@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Exynos 9820 "GEN2" PCIe root complex (the one wired to the BCM4375 Wi-Fi
  * chip): power the endpoint, train the link, read the endpoint's
- * configuration space. First Wi-Fi milestone; see docs/wifi-notes.md.
+ * configuration space (first Wi-Fi milestone), then bring the chip up
+ * and start its firmware (second milestone, b2l_brcm.h). See
+ * docs/wifi-notes.md.
  *
  * The register order follows what the mainline-style Linux driver of this
  * phone's postmarketOS port does at probe (itself derived from Samsung's
@@ -16,20 +18,28 @@
  *      Writes nothing.
  *   2  bring-up, enumerate, then power the link and the chip off again and
  *      put the three pins back as found.
- *   3  bring-up and enumerate, link left up (for the next milestone).
- * Every wait is bounded; a run takes about half a second, under one second
- * in the worst case.
+ *   3  bring-up and enumerate, link left up.
+ *   4  as 2, and before powering down: memory window, BAR addresses, chip
+ *      identity and core table through BAR0. No core is reset.
+ *   5  as 4, then firmware and NVRAM into the chip's RAM through BAR2, ARM
+ *      released, shared structure read. Left up on success; on any failure
+ *      powered down. A firmware that does not come up within 5 s gets one
+ *      more try from a full power cycle.
+ * Every wait is bounded; stages 2 to 4 take about half a second, stage 5
+ * a few seconds, at most about 15 when the firmware never comes up.
  */
 #ifndef B2L_PCIE_H
 #define B2L_PCIE_H
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include "b2l_wifi_fw.h"   /* struct b2l_wifi_fw: what stage 5 loads */
 
 enum b2l_pcie_block {
 	B2L_PCIE_CMU_TOP, B2L_PCIE_CMU_FSYS1, B2L_PCIE_CMU_PERIC0,
 	B2L_PCIE_SYSREG, B2L_PCIE_GPIO_FSYS1, B2L_PCIE_GPIO_PERIC0, B2L_PCIE_GPIO_ALIVE,
 	B2L_PCIE_PMU, B2L_PCIE_ELBI, B2L_PCIE_DBI, B2L_PCIE_PMA, B2L_PCIE_PCS, B2L_PCIE_IA,
-	B2L_PCIE_CFG, B2L_PCIE_BLOCKS
+	B2L_PCIE_CFG, B2L_PCIE_BAR0, B2L_PCIE_BAR2, B2L_PCIE_BLOCKS
 };
 
 /* Physical address and the length this file touches, in enum order. */
@@ -48,6 +58,8 @@ static const struct { uint64_t base; uint32_t size; } b2l_pcie_map[B2L_PCIE_BLOC
 	{ 0x13EE0000ull, 0x1000 },   /* PCS */
 	{ 0x13EC0000ull, 0x1000 },   /* IA */
 	{ 0x14FFE000ull, 0x2000 },   /* CFG */
+	{ 0x14800000ull, 0x10000 },  /* BAR0: the chip's registers, where b2l_brcm.h puts it */
+	{ 0x14000000ull, 0x800000 }, /* BAR2: the chip's memory */
 };
 
 struct b2l_pcie_io {
@@ -56,7 +68,15 @@ struct b2l_pcie_io {
 	void (*wr)(void *ctx, enum b2l_pcie_block block, uint32_t off, uint32_t value);
 	void (*delay_us)(void *ctx, uint32_t us);
 	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+	uint32_t (*random32)(void *ctx);
 };
+
+struct b2l_brcm_core {
+	uint16_t id;
+	uint8_t rev;
+	uint32_t base, wrap;
+};
+#define B2L_BRCM_MAX_CORES 24u
 
 struct b2l_pcie_result {
 	const char *fail;            /* NULL, or why the run stopped */
@@ -71,6 +91,14 @@ struct b2l_pcie_result {
 	uint32_t bar[6];
 	uint64_t bar_size[6];        /* at the index of a BAR's low half */
 	uint32_t writes;             /* register writes done by the run */
+	/* stage 4 and 5 */
+	uint32_t chip, chip_rev;     /* from ChipCommon */
+	uint8_t cores;               /* in the core table */
+	uint32_t ram_base, ram_size;
+	uint8_t boots;               /* stage 5: power-up attempts made */
+	uint32_t shared, shared_flags; /* the firmware's shared structure */
+	/* With the link left up: the pins as found, for b2l_pcie_off(). */
+	uint32_t gpf2[4], gpg0[4];
 };
 
 /* Clock gates: bit 21 runs the clock while the CMU is in manual mode. */
@@ -147,6 +175,7 @@ struct b2l_pcie_result {
 #define DBI_COMMAND               0x004
 #define DBI_CLASS_REV             0x008
 #define DBI_BUSES                 0x018
+#define DBI_MEMORY_RANGE          0x020
 #define DBI_CAP_PTR               0x034
 #define DBI_PORT_LINK             0x710
 #define DBI_LINK_WIDTH_SPEED      0x80C
@@ -161,6 +190,7 @@ struct b2l_pcie_result {
 #define DBI_ATU_TARGET_HI         0x91C
 #define DBI_AUX_CLK_FREQ          0xB40
 #define DBI_L1_SUBSTATES          0xB44
+#define ATU_TYPE_MEM              0u
 #define ATU_TYPE_CFG0             4u
 #define ATU_ENABLE                (1u << 31)
 #define PCI_CAP_EXPRESS           0x10
@@ -203,6 +233,11 @@ struct b2l_pcie {
 	bool link;                   /* DBI reachable without the idle override */
 	uint32_t gpf2[4], gpg0[4];   /* CON, DAT, PUD, DRV as found */
 	bool pins_saved;
+	/* b2l_brcm.h */
+	uint32_t window;             /* backplane page BAR0 shows; 0: not known */
+	bool window_failed, bars_assigned;
+	unsigned ncores;
+	struct b2l_brcm_core cores[B2L_BRCM_MAX_CORES];
 };
 
 static inline uint32_t
@@ -717,29 +752,24 @@ b2l_pcie_power_down(struct b2l_pcie *s)
 	}
 }
 
-static inline void
-b2l_pcie_run(const struct b2l_pcie_io *io, unsigned stage, struct b2l_pcie_result *r)
-{
-	struct b2l_pcie state, *s = &state;
+#include "b2l_brcm.h"
 
-	__builtin_memset(r, 0, sizeof(*r));
-	state.io = io;
-	state.r = r;
-	state.link = false;
-	state.pins_saved = false;
-	if (stage == 0) {
-		return;
-	}
-	b2l_pcie_survey(s, "as found");
-	if (stage == 1) {
-		return;
-	}
+/* Clocks, power, link, configuration space. False with r->fail set; then
+ * *powered tells whether anything was switched on that needs undoing. */
+static inline bool
+b2l_pcie_bring_up(struct b2l_pcie *s, bool *powered)
+{
+	struct b2l_pcie_result *r = s->r;
+
+	*powered = false;
+	r->link = false;
 	if (!b2l_pcie_clocks(s)) {
 		r->fail = "a clock gate did not turn on";
 		b2l_pcie_survey(s, "clocks failed");
-		return;
+		return false;
 	}
 	b2l_pcie_log(s, "clocks on; power-cycling the chip (WLAN_REG_ON), PERST# asserted\n");
+	*powered = true;
 	b2l_pcie_pins_and_power(s);
 	for (r->tries = 1; r->tries <= B2L_PCIE_TRIES && !r->link; r->tries++) {
 		if (r->tries > 1) {
@@ -754,37 +784,104 @@ b2l_pcie_run(const struct b2l_pcie_io *io, unsigned stage, struct b2l_pcie_resul
 	r->tries--;
 	if (!r->link) {
 		r->fail = "the link did not train";
-	} else {
-		b2l_pcie_wait(s, B2L_PCIE_SETTLE_US);
-		uint32_t now = b2l_pcie_ltssm(s);
-		r->ltssm = (uint8_t)now;
-		/* Over a dead link a configuration read is a bus error and the
-		 * DBI stops answering: look at the link state before either. */
-		if (!b2l_pcie_ltssm_up(now)) {
-			r->link = false;
-			r->fail = "the link dropped after training";
-			b2l_pcie_log(s, "link after 100 ms: ltssm 0x%x (%s)\n", now, b2l_pcie_ltssm_name(now));
-		} else {
-			s->link = true;
-			uint32_t cap = b2l_pcie_find_cap(b2l_pcie_dbi_rd, s, PCI_CAP_EXPRESS);
-			uint32_t status = cap ? b2l_pcie_dbi_rd(s, cap + 0x10) >> 16 : 0;
-			r->speed = status & 0xf;
-			r->width = (status >> 4) & 0x3f;
-			b2l_pcie_log(s, "link after 100 ms: ltssm 0x%x (%s), speed %u, %u lane(s)\n", now,
-			    b2l_pcie_ltssm_name(now), r->speed, r->width);
-			if (!b2l_pcie_config_window(s)) {
-				r->fail = "the configuration window did not enable";
-			} else if (!b2l_pcie_enumerate(s)) {
-				r->fail = "the endpoint did not answer";
-			}
-		}
+		return false;
 	}
-	if (stage >= 3 && r->link && !r->fail) {
+	b2l_pcie_wait(s, B2L_PCIE_SETTLE_US);
+	uint32_t now = b2l_pcie_ltssm(s);
+	r->ltssm = (uint8_t)now;
+	/* Over a dead link a configuration read is a bus error and the DBI
+	 * stops answering: look at the link state before either. */
+	if (!b2l_pcie_ltssm_up(now)) {
+		r->link = false;
+		r->fail = "the link dropped after training";
+		b2l_pcie_log(s, "link after 100 ms: ltssm 0x%x (%s)\n", now, b2l_pcie_ltssm_name(now));
+		return false;
+	}
+	s->link = true;
+	uint32_t cap = b2l_pcie_find_cap(b2l_pcie_dbi_rd, s, PCI_CAP_EXPRESS);
+	uint32_t status = cap ? b2l_pcie_dbi_rd(s, cap + 0x10) >> 16 : 0;
+	r->speed = status & 0xf;
+	r->width = (status >> 4) & 0x3f;
+	b2l_pcie_log(s, "link after 100 ms: ltssm 0x%x (%s), speed %u, %u lane(s)\n", now, b2l_pcie_ltssm_name(now), r->speed,
+	    r->width);
+	if (!b2l_pcie_config_window(s)) {
+		r->fail = "the configuration window did not enable";
+	} else if (!b2l_pcie_enumerate(s)) {
+		r->fail = "the endpoint did not answer";
+	}
+	return r->fail == NULL;
+}
+
+static inline void
+b2l_pcie_run(const struct b2l_pcie_io *io, unsigned stage, const struct b2l_wifi_fw *fw, struct b2l_pcie_result *r)
+{
+	struct b2l_pcie state, *s = &state;
+	bool powered = false, again;
+
+	__builtin_memset(r, 0, sizeof(*r));
+	__builtin_memset(s, 0, sizeof(*s));
+	state.io = io;
+	state.r = r;
+	if (stage == 0) {
+		return;
+	}
+	b2l_pcie_survey(s, "as found");
+	if (stage == 1) {
+		return;
+	}
+	do {
+		again = false;
+		r->fail = NULL;
+		r->boots++;
+		if (b2l_pcie_bring_up(s, &powered) && stage >= 4) {
+			r->fail = b2l_brcm_attach(s);
+			if (r->fail == NULL && stage >= 5) {
+				r->fail = b2l_brcm_boot(s, fw, &again);
+			}
+			/* A link that went down under us is down for the result too. */
+			r->link = r->link && s->link;
+		}
+		if (again && r->boots < B2L_BRCM_BOOT_TRIES) {
+			b2l_pcie_log(s, "boot %u: %s; powering the chip off for one more try\n", r->boots, r->fail);
+			b2l_pcie_power_down(s);
+		} else {
+			again = false;
+		}
+	} while (again);
+	if (!powered) {
+		return;
+	}
+	if ((stage == 3 || stage >= 5) && r->link && !r->fail) {
 		r->link_left_up = true;
-		b2l_pcie_log(s, "link left up\n");
+		for (unsigned i = 0; i < 4; i++) {
+			r->gpf2[i] = s->gpf2[i];
+			r->gpg0[i] = s->gpg0[i];
+		}
+		b2l_pcie_log(s, stage == 3 ? "link left up\n" : "link left up, firmware running\n");
 	} else {
 		b2l_pcie_power_down(s);
 		b2l_pcie_survey(s, "powered down");
 	}
+}
+
+/* After a run that left the link up (`left` is its result): link off, PHY
+ * down, chip off, the three pins as that run found them. */
+static inline void
+b2l_pcie_off(const struct b2l_pcie_io *io, const struct b2l_pcie_result *left, struct b2l_pcie_result *r)
+{
+	struct b2l_pcie state, *s = &state;
+
+	__builtin_memset(s, 0, sizeof(*s));
+	for (unsigned i = 0; i < 4; i++) {
+		state.gpf2[i] = left->gpf2[i];
+		state.gpg0[i] = left->gpg0[i];
+	}
+	state.pins_saved = left->link_left_up;
+	__builtin_memset(r, 0, sizeof(*r));
+	state.io = io;
+	state.r = r;
+	b2l_pcie_log(s, "the link was left up; powering the chip down\n");
+	b2l_pcie_power_down(s);
+	b2l_pcie_survey(s, "powered down");
 }
 #endif

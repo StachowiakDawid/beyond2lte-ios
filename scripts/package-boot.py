@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import uuid
+import zlib
 
 FD_BASE = 0xC9000000
 FD_SIZE = 0x400000
@@ -94,6 +95,86 @@ def check_wifi_metadata(field):
         raise ValueError("invalid optional BOOT WiFi metadata")
     wifi_metadata(field[8:14])
     return True
+
+
+# The Wi-Fi chip's firmware, appended after the kernel (common/boot/b2l_wifi_fw.h).
+WIFI_FW_MAGIC = b"B2LWFW01"
+WIFI_FW_HEADER = 32
+WIFI_FW_ALIGN = 16
+WIFI_FW_CODE_MIN = 4096
+WIFI_FW_CODE_MAX = 8 * 1024 * 1024
+WIFI_NVRAM_MAX = 65536
+
+
+def wifi_nvram(text):
+    """The chip's NVRAM from the settings text file.
+
+    A setting is `name=value`: it starts at the first character of a line
+    that is not white space, the name has no space in it, and the value runs
+    to the first character outside printable ASCII or to a `#`. Everything
+    else (comment lines, blank lines, lines without `=`) is dropped, as are
+    `RAW1` entries. Settings are joined with NULs, padded with NULs to a
+    multiple of four bytes (at least one NUL), and followed by one word: the
+    count of 32-bit words before it, with the complement of that count in
+    the upper half. A file without `boardrev` gets the default revision the
+    chip's Linux driver would add."""
+    def printable(c):
+        return 0x20 <= c < 0x7f and c != 0x23
+    entries = []
+    for line in text.split(b"\n"):
+        line = line.lstrip(b" \t\r\0")
+        while line and not printable(line[0]) and line[0] != 0x23:
+            line = line[1:].lstrip(b" \t\r\0")
+        if not line or line[0] == 0x23:
+            continue
+        equals = line.find(b"=")
+        if equals <= 0 or any(not printable(c) or c == 0x20 for c in line[:equals]):
+            continue
+        if line.startswith(b"RAW1"):
+            continue
+        if line.startswith(b"devpath") or line.startswith(b"pcie/"):
+            raise ValueError("NVRAM files for several devices are not supported")
+        end = equals + 1
+        while end < len(line) and printable(line[end]):
+            end += 1
+        entries.append(line[:end])
+    if not entries:
+        raise ValueError("the NVRAM file holds no settings")
+    if not any(e.startswith(b"boardrev") for e in entries):
+        entries.append(b"boardrev=0xff")
+    body = b"".join(e + b"\0" for e in entries)
+    body += bytes(-(len(body) + 1) % 4 + 1)
+    words = len(body) // 4
+    out = body + struct.pack("<I", ((~words & 0xffff) << 16) | (words & 0xffff))
+    if len(out) > WIFI_NVRAM_MAX or words > 0xffff:
+        raise ValueError("NVRAM too large")
+    return out
+
+
+def wifi_firmware_block(code, nvram):
+    """code: the firmware file as it is; nvram: the output of wifi_nvram()."""
+    if not WIFI_FW_CODE_MIN <= len(code) <= WIFI_FW_CODE_MAX:
+        raise ValueError("Wi-Fi firmware size out of range")
+    if len(nvram) < 8 or len(nvram) % 4 or len(nvram) > WIFI_NVRAM_MAX:
+        raise ValueError("Wi-Fi NVRAM size out of range")
+    body = code + bytes(-len(code) % 4) + nvram
+    return WIFI_FW_MAGIC + struct.pack("<IIIIII", 1, WIFI_FW_HEADER, len(code), len(nvram), zlib.crc32(body), 0) + body
+
+
+def check_wifi_firmware(block):
+    """Sizes of a block that is exactly `block`; ValueError if it is not one."""
+    if len(block) < WIFI_FW_HEADER or block[:8] != WIFI_FW_MAGIC:
+        raise ValueError("invalid Wi-Fi firmware block")
+    version, header, code, nvram, crc, zero = struct.unpack_from("<IIIIII", block, 8)
+    if (version, header, zero) != (1, WIFI_FW_HEADER, 0) or not WIFI_FW_CODE_MIN <= code <= WIFI_FW_CODE_MAX or \
+            nvram < 8 or nvram % 4 or nvram > WIFI_NVRAM_MAX:
+        raise ValueError("invalid Wi-Fi firmware block header")
+    if len(block) != WIFI_FW_HEADER + align(code, 4) + nvram or zlib.crc32(block[WIFI_FW_HEADER:]) != crc:
+        raise ValueError("Wi-Fi firmware block size or CRC mismatch")
+    words = nvram // 4 - 1
+    if struct.unpack_from("<I", block, len(block) - 4)[0] != ((~words & 0xffff) << 16) | (words & 0xffff) or block[-5]:
+        raise ValueError("Wi-Fi NVRAM length word mismatch")
+    return {"firmware_bytes": code, "nvram_bytes": nvram, "block_bytes": len(block)}
 
 
 def make_payload_header(kernel_size, wifi_mac=None, wdt_seconds=0, run_seconds=0, flags=0):
@@ -178,8 +259,17 @@ def check_boot(path):
         raise ValueError("legacy BOOT trailer provides only 64 seed bytes; repackage v2 with 256 seed bytes")
     if (magic, payload_version, header_size, offset) != (MAGIC, PAYLOAD_VERSION, HEADER_SIZE, HEADER_SIZE):
         raise ValueError("invalid BOOT trailer header")
-    if size < 4096 or size > 128 * 1024 * 1024 or trailer + offset + size != len(data):
+    if size < 4096 or size > 128 * 1024 * 1024 or trailer + offset + size > len(data):
         raise ValueError("invalid BOOT trailer size")
+    # Nothing may follow the kernel but the optional Wi-Fi firmware block.
+    end = trailer + offset + size
+    wifi_firmware = None
+    if len(data) != end:
+        block_at = trailer + offset + align(size, WIFI_FW_ALIGN)
+        if block_at > len(data) or any(data[end:block_at]):
+            raise ValueError("invalid BOOT trailer size")
+        wifi_firmware = check_wifi_firmware(data[block_at:])
+        wifi_firmware["file_offset"] = block_at
     wifi_present = check_wifi_metadata(data[trailer + 288:trailer + 320])
     macho = trailer + offset
     if struct.unpack_from("<III", data, macho) != (0xfeedfacf, 0x0100000c, 0):
@@ -188,6 +278,7 @@ def check_boot(path):
             "xnu_bytes": size, "boot_bytes": len(data), "ramdisk_bytes": 0,
             "payload_version": PAYLOAD_VERSION, "seed_bytes": SEED_SIZE,
             "wifi_mac_present": wifi_present,
+            "wifi_firmware": wifi_firmware,
             "run_control_file_offset": trailer + 288 + 16,
             "run_control": check_run_control(data[trailer + 304:trailer + 320])}
 
@@ -200,6 +291,9 @@ def main():
     p.add_argument("--loader", type=Path, help="XnuLoader.efi embedded in that FD")
     p.add_argument("--output-dir", type=Path)
     p.add_argument("--wifi-mac-file", type=Path, help="Private local six-octet WiFi MAC; keep file and personalized image outside Git")
+    p.add_argument("--wifi-firmware", type=Path,
+                   help="Local Broadcom firmware (brcmfmac4375-pcie*.bin) to append for `wifi 5`; never in Git")
+    p.add_argument("--wifi-nvram", type=Path, help="Local NVRAM settings text that goes with --wifi-firmware")
     p.add_argument("--max-image-bytes", type=lambda x: int(x, 0), help="Explicit offline packaging size ceiling")
     p.add_argument("--boot-partition-bytes", type=lambda x: int(x, 0), help="Confirmed target BOOT capacity, if available")
     p.add_argument("--clang", default=shutil.which("clang"))
@@ -259,7 +353,13 @@ def main():
         p.error("unexpected Android BOOT component padding")
     wifi_mac = read_wifi_mac(a.wifi_mac_file) if a.wifi_mac_file else None
     header = make_payload_header(len(kernel), wifi_mac, a.wdt_seconds, a.run_seconds)
-    final_size = len(boot) + len(header) + len(kernel)
+    if bool(a.wifi_firmware) != bool(a.wifi_nvram):
+        p.error("--wifi-firmware and --wifi-nvram go together")
+    wifi_block = b""
+    if a.wifi_firmware:
+        wifi_block = bytes(-len(kernel) % WIFI_FW_ALIGN) + wifi_firmware_block(
+            a.wifi_firmware.read_bytes(), wifi_nvram(a.wifi_nvram.read_bytes()))
+    final_size = len(boot) + len(header) + len(kernel) + len(wifi_block)
     limit = min(a.max_image_bytes, a.boot_partition_bytes or a.max_image_bytes)
     if final_size > limit:
         image.unlink()
@@ -267,6 +367,7 @@ def main():
     with image.open("ab") as out:
         out.write(header)
         out.write(kernel)
+        out.write(wifi_block)
     layout = check_boot(image)
     manifest = {
         "format": "beyond2lte-xnu-boot-v2", "device": "beyond2lte", "model": "SM-G975F",

@@ -12,6 +12,8 @@ struct b2l_dt_config {
     unsigned ram_count;
     b2l_u64 native_cache_base, native_cache_size;
     b2l_u64 secondary_base, secondary_size;
+    /* The Wi-Fi firmware block staged below top_of_kernel_data; size 0: none. */
+    b2l_u64 wifi_fw_base, wifi_fw_size;
     b2l_u64 touch_status[24];
     b2l_u32 counter_frequency;
     b2l_u32 boot_ufs_lun, has_boot_ufs_lun;

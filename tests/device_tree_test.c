@@ -151,6 +151,17 @@ int main(void)
     assert(development_security_properties==4);
     assert(cpu_nodes==8 && cpu_ids==0xff);
     assert(product_nodes==1 && manifest_nodes==1);
+    /* No Wi-Fi firmware staged: no property. With one: physical base and bytes. */
+    assert(!memmem(buf,used,"b2l,wifi-firmware",17));
+    c.wifi_fw_base=c.memory_base+200*1024*1024;c.wifi_fw_size=0x13f000;
+    assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
+    {
+        const unsigned char *at=memmem(small,used,"b2l,wifi-firmware",18);
+        unsigned long long range[2];
+        assert(at);memcpy(range,at+36,16);
+        assert(range[0]==c.wifi_fw_base && range[1]==0x13f000);
+    }
+    c.wifi_fw_size=0;
     /* No card handed over: no property, so the kernel never touches the slot. */
     assert(!memmem(buf,used,"b2l,sd-card",11));
     c.sd_blocks=124735488ULL;

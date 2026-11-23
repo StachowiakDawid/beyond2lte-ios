@@ -3,6 +3,7 @@
 #include "BootPayload.h"
 #include "BootMetadata.h"
 #include "BootDevicePath.h"
+#include "b2l_wifi_fw.h"
 #include <Protocol/BlockIo.h>
 #include <Protocol/DiskIo.h>
 #include <Protocol/PartitionInfo.h>
@@ -16,6 +17,10 @@
 #define PAYLOAD_LIMIT (128U * 1024U * 1024U)
 #define PAYLOAD_HEADER_SIZE 320U
 STATIC UINT32 mBootUfsLun = MAX_UINT32;
+// Where the bytes after the kernel are, for B2lLoadWifiFirmware.
+STATIC EFI_DISK_IO_PROTOCOL *mPayloadDisk;
+STATIC UINT32 mPayloadMedia;
+STATIC UINT64 mAfterKernel, mPayloadCapacity;
 
 EFI_STATUS B2lGetBootUfsLun(UINT32 *Lun) {
   if (Lun == NULL) return EFI_INVALID_PARAMETER;
@@ -42,6 +47,7 @@ EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_B
   *Kernel = NULL;
   *KernelSize = 0;
   mBootUfsLun = MAX_UINT32;
+  mPayloadDisk = NULL;
   Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles);
   if (EFI_ERROR(Status)) return Status;
   Status = EFI_NOT_FOUND;
@@ -109,6 +115,8 @@ EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_B
     *Run = CandidateRun;
     *Kernel = Buffer;
     *KernelSize = (UINTN)Length;
+    mPayloadDisk = Disk; mPayloadMedia = MediaId; mPayloadCapacity = Capacity;
+    mAfterKernel = Offset + KernelOffset + ((Length + B2L_WIFI_FW_ALIGN - 1) & ~(UINT64)(B2L_WIFI_FW_ALIGN - 1));
     EFI_DEVICE_PATH_PROTOCOL *Path;
     if (!EFI_ERROR(gBS->HandleProtocol(Handles[Index], &gEfiDevicePathProtocolGuid, (VOID **)&Path))) {
       UINTN PathSize = GetDevicePathSize(Path);
@@ -121,4 +129,28 @@ EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_B
   }
   FreePool(Handles);
   return Status;
+}
+
+EFI_STATUS B2lLoadWifiFirmware(VOID **Block, UINTN *Size) {
+  UINT8 Header[B2L_WIFI_FW_HEADER];
+  int State = B2L_WIFI_FW_ABSENT;
+  unsigned Total;
+  VOID *Buffer;
+  if (Block == NULL || Size == NULL) return EFI_INVALID_PARAMETER;
+  *Block = NULL; *Size = 0;
+  if (mPayloadDisk == NULL || mAfterKernel > mPayloadCapacity || sizeof(Header) > mPayloadCapacity - mAfterKernel)
+    return EFI_NOT_FOUND;
+  if (EFI_ERROR(mPayloadDisk->ReadDisk(mPayloadDisk, mPayloadMedia, mAfterKernel, sizeof(Header), Header)))
+    return EFI_DEVICE_ERROR;
+  Total = b2l_wifi_fw_total(Header, &State);
+  if (Total == 0) return State == B2L_WIFI_FW_ABSENT ? EFI_NOT_FOUND : EFI_COMPROMISED_DATA;
+  if (Total > mPayloadCapacity - mAfterKernel) return EFI_COMPROMISED_DATA;
+  Buffer = AllocatePool(Total);
+  if (Buffer == NULL) return EFI_OUT_OF_RESOURCES;
+  if (EFI_ERROR(mPayloadDisk->ReadDisk(mPayloadDisk, mPayloadMedia, mAfterKernel, Total, Buffer))) {
+    FreePool(Buffer);
+    return EFI_DEVICE_ERROR;
+  }
+  *Block = Buffer; *Size = Total;
+  return EFI_SUCCESS;
 }

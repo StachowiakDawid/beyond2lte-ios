@@ -10,6 +10,12 @@
 // This path only reads storage. It never opens a device for writing.
 EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_BOOT_SEED_SIZE], UINT8 WifiMac[6],
                                struct b2l_run_control *Run);
+// The Wi-Fi firmware block that package-boot.py may append after the kernel
+// (b2l_wifi_fw.h), as read: an AllocatePool-owned copy. Only after a
+// successful B2lLoadBootPayload. NOT_FOUND: the image carries none. The
+// block's checksum is left to the kernel; a block that cannot be read or
+// whose header is wrong is not handed on, and the boot goes on without it.
+EFI_STATUS B2lLoadWifiFirmware(VOID **Block, UINTN *Size);
 // Public LUN identity from the actual loaded BOOT partition's parent path.
 // Returns NOT_FOUND for filesystem fallback or an unrecognized controller.
 EFI_STATUS B2lGetBootUfsLun(UINT32 *Lun);
