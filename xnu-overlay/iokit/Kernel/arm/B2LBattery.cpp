@@ -4,7 +4,12 @@
  * publish an AppleSmartBattery IOPMPowerSource, which powerd matches.
  *
  * Only reads go to the MAX77705: no charger, regulator or fuel-gauge model
- * register is ever written. The bus itself is brought up exactly like the
+ * register is written, with one opt-in exception. With b2l_charge_keepalive=1
+ * each poll restarts the charger's watchdog and, if the charger has already
+ * switched itself off on that watchdog while an input is present, selects
+ * charger + buck again (b2l_charger_upkeep_plan in b2l_battery_model.h).
+ * Without it the charger stops some time after boot and a plugged-in phone
+ * discharges. The bus itself is brought up exactly like the
  * platform UEFI HsI2cDxe does (pins GPM12-0/GPM13-0 function 2, USI mode I2C,
  * reset, 400 kHz timing from the 200 MHz input clock) unless the boot chain
  * already left it configured. Boot argument b2l_battery=0 disables the driver.
@@ -107,6 +112,9 @@ class B2LBattery : public IOService {
 	bool message(uint8_t addr, uint8_t *buf, unsigned n, bool read);
 	bool readRegs(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned n);
 	bool readFG(uint8_t reg, uint16_t *out);
+	bool writeReg(uint8_t addr, uint8_t reg, uint8_t value);
+	void chargerUpkeep(const struct b2l_battery_raw *raw);
+	unsigned upkeepLogs, upkeepKicks, upkeepRestarts, upkeepFailures;
 	const char *bringUpBus();
 	void sample();
 	static void poll(OSObject *owner, IOTimerEventSource *sender);
@@ -181,6 +189,48 @@ B2LBattery::readFG(uint8_t reg, uint16_t *out)
 	return true;
 }
 
+bool
+B2LBattery::writeReg(uint8_t addr, uint8_t reg, uint8_t value)
+{
+	uint8_t b[2] = { reg, value };
+	return message(addr, b, 2, false);
+}
+
+/* Opt-in (b2l_charge_keepalive=1, read at every poll so a test plan can set
+ * it): the writes b2l_charger_upkeep_plan() allows; the restart is read back. */
+void
+B2LBattery::chargerUpkeep(const struct b2l_battery_raw *raw)
+{
+	int enabled = 0;
+	PE_parse_boot_argn("b2l_charge_keepalive", &enabled, sizeof(enabled));
+	if (enabled != 1 || !raw->charger_ok) return;
+	uint8_t cnfg00 = 0, cnfg06 = 0, after = 0;
+	if (!readRegs(B2L_CHG_ADDR, B2L_CHG_CNFG_00, &cnfg00, 1) ||
+	    !readRegs(B2L_CHG_ADDR, B2L_CHG_CNFG_06, &cnfg06, 1)) {
+		if (upkeepFailures++ < 8) b2l_diag_record("B2L BATTERY KEEPALIVE: charger configuration unreadable\n");
+		return;
+	}
+	struct b2l_charger_upkeep plan;
+	b2l_charger_upkeep_plan(raw, cnfg00, cnfg06, &plan);
+	bool kicked = plan.kick && writeReg(B2L_CHG_ADDR, B2L_CHG_CNFG_06, plan.cnfg06);
+	if (kicked) upkeepKicks++;
+	bool restarted = false;
+	if (plan.restart) {
+		restarted = writeReg(B2L_CHG_ADDR, B2L_CHG_CNFG_00, plan.cnfg00_off) &&
+		    writeReg(B2L_CHG_ADDR, B2L_CHG_CNFG_00, plan.cnfg00) &&
+		    readRegs(B2L_CHG_ADDR, B2L_CHG_CNFG_00, &after, 1) && after == plan.cnfg00;
+		if (restarted) upkeepRestarts++;
+	}
+	if ((plan.kick && !kicked) || (plan.restart && !restarted)) upkeepFailures++;
+	/* The first polls, every restart attempt and every failure, bounded. */
+	if (upkeepLogs < 100 && (upkeepKicks <= 3 || plan.restart || (plan.kick && !kicked))) {
+		upkeepLogs++;
+		b2l_diag_record("B2L BATTERY KEEPALIVE: cnfg00=0x%x cnfg06=0x%x d01=0x%x kick=%d restart=%d/%d now=0x%x kicks=%u restarts=%u failures=%u\n",
+		    cnfg00, cnfg06, raw->details01, kicked, plan.restart, restarted, after, upkeepKicks, upkeepRestarts,
+		    upkeepFailures);
+	}
+}
+
 /* Returns "reused" or "configured", or the failing stage. */
 const char *
 B2LBattery::bringUpBus()
@@ -239,6 +289,7 @@ B2LBattery::sample()
 			raw.charger_ok = true;
 			raw.int_ok = c[0]; raw.details00 = c[1]; raw.details01 = c[2];
 		}
+		chargerUpkeep(&raw);
 	}
 	struct b2l_battery_state s;
 	b2l_battery_decode(&raw, &s);

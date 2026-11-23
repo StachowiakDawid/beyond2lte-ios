@@ -62,7 +62,27 @@ int main(void){
  r.temp=-2560;s=run(r);assert(s.temp_valid&&s.temp_centi_c==-1000);
  r.current=(int16_t)0x8000;s=run(r);assert(s.milliamps==-10240);
  assert(b2l_fg_minutes(0)==-1&&b2l_fg_minutes(0xFFFF)==-1&&b2l_fg_minutes(0xFFFE)==6143);
- puts("Battery model: UEFI fast-mode timing, MAX77705 units/rounding, charger states, fallback and plausibility PASS");
+ /* Charger upkeep: every (cnfg00, cnfg06, state) is checked against the rule
+  * written out again here. */
+ assert(B2L_CHG_CNFG_00==0xB7&&B2L_CHG_CNFG_06==0xBD&&B2L_CHG_ADDR==0x69);
+ struct b2l_battery_raw u={0};struct b2l_charger_upkeep k;
+ b2l_charger_upkeep_plan(&u,0x15,0x0c,&k);              /* no charger reading: nothing */
+ assert(!k.kick&&!k.restart&&k.cnfg00==0x15&&k.cnfg00_off==0x15&&k.cnfg06==0x0c);
+ u.charger_ok=true;unsigned restarts=0;
+ for(unsigned c0=0;c0<256;c0++)for(unsigned c6=0;c6<256;c6+=5)for(unsigned d1=0;d1<16;d1++)for(unsigned in=0;in<5;in++){
+  u.details01=(uint8_t)(0xA0|d1);u.int_ok=in==1?0x40:in==2?0x20:0;u.details00=in==3?0x60:in==4?0x18:0;
+  b2l_charger_upkeep_plan(&u,(uint8_t)c0,(uint8_t)c6,&k);
+  assert(k.kick&&(k.cnfg06&3)==1&&(k.cnfg06&0xFC)==(c6&0xFC));            /* only WDTCLR changes */
+  int want=d1==0xB&&in!=0&&!(c0&0x0A);
+  assert(k.restart==want);restarts+=k.restart;
+  if(want)assert((k.cnfg00&0x0F)==5&&(k.cnfg00&0xF0)==(c0&0xF0)&&k.cnfg00_off==((c0&0xF0)|4)); /* only MODE: off, then on */
+  else assert(k.cnfg00==c0&&k.cnfg00_off==c0);
+ }
+ assert(restarts);
+ /* A charging or finished charger is only kicked. */
+ u.int_ok=0x40;u.details00=0x60;
+ for(unsigned d1=0;d1<16;d1++)if(d1!=0xB){u.details01=(uint8_t)d1;b2l_charger_upkeep_plan(&u,0x05,0x00,&k);assert(k.kick&&!k.restart&&k.cnfg06==0x01);}
+ puts("Battery model: UEFI fast-mode timing, MAX77705 units/rounding, charger states, fallback, plausibility and charger upkeep PASS");
  return 0;
 }
 '''

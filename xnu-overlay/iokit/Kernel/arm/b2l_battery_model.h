@@ -3,14 +3,18 @@
  *
  * Register meanings follow the MAX77705 (ModelGauge m5) register map used by
  * the S10+ (stock device tree: max77705-fuelgauge, fuelgauge,fg_resistor = 2,
- * i.e. a 5 mOhm sense resistor). Only reads are ever performed.
+ * i.e. a 5 mOhm sense resistor). Only reads are performed, except for the
+ * optional charger upkeep described at b2l_charger_upkeep_plan().
  *   fuel gauge (I2C 0x36): RepCap 0x05, RepSOC 0x06, Temp 0x08, VCell 0x09,
  *     Current 0x0A, AvgCurrent 0x0B, FullCapRep 0x10, TTE 0x11, Cycles 0x17,
  *     DesignCap 0x18, TTF 0x20; 16-bit little endian.
  *   charger (I2C 0x69): CHG_INT_OK 0xB2 (CHGIN_OK bit 6, WCIN_OK bit 5),
  *     CHG_DETAILS_00 0xB3 (CHGIN_DTLS [6:5], WCIN_DTLS [4:3], 3 = valid),
  *     CHG_DETAILS_01 0xB4 (CHG_DTLS [3:0]: 0 prequal, 1 fast CC, 2 fast CV,
- *     3 top-off, 4 done, other values not charging).
+ *     3 top-off, 4 done, 0xB watchdog expired, other values not charging),
+ *     CHG_CNFG_00 0xB7 (MODE [3:0]: bit 0 charger, bit 1 OTG, bit 2 buck,
+ *     bit 3 boost), CHG_CNFG_06 0xBD (WDTCLR [1:0], write 1 to restart the
+ *     watchdog; CHGPROT [3:2]).
  * Kernel and host tests share this header.
  */
 #ifndef B2L_BATTERY_MODEL_H
@@ -34,6 +38,8 @@
 #define B2L_CHG_INT_OK       0xB2
 #define B2L_CHG_DETAILS_00   0xB3
 #define B2L_CHG_DETAILS_01   0xB4
+#define B2L_CHG_CNFG_00      0xB7
+#define B2L_CHG_CNFG_06      0xBD
 #define B2L_FG_RESISTOR      2      /* stock fuelgauge,fg_resistor */
 
 struct b2l_battery_raw {
@@ -111,6 +117,49 @@ b2l_battery_decode(const struct b2l_battery_raw *r, struct b2l_battery_state *s)
     }
     if (s->charging) s->minutes_to_full = b2l_fg_minutes(r->ttf);
     else if (!s->external) s->minutes_to_empty = b2l_fg_minutes(r->tte);
+}
+
+/*
+ * Charger upkeep. The MAX77705 charger has a watchdog that the boot chain
+ * leaves running: when nothing restarts it in time the charger switches
+ * itself off and reports CHG_DTLS 0xB, and a plugged-in phone then
+ * discharges. Android restarts it from its battery monitor on every poll and
+ * puts MODE back to buck + charger when it finds the charger in that state.
+ *
+ * Given one poll's readings this decides the register writes:
+ *   kick     always: CNFG_06 with WDTCLR = 1, every other bit as read;
+ *   restart  only when the watchdog state is reported, an input is valid and
+ *            neither OTG nor boost is selected: CNFG_00 with MODE = 4 (buck
+ *            only), then MODE = 5 (charger + buck), the upper bits as read.
+ *            Off-then-on is the order the vendor driver uses; a MODE that
+ *            already reads 5 would otherwise not change.
+ * Nothing else is ever written: no currents, voltages or protection bits.
+ */
+struct b2l_charger_upkeep {
+    bool kick, restart;
+    uint8_t cnfg06;                    /* written when kick is set */
+    uint8_t cnfg00_off, cnfg00;        /* written in this order when restart is set */
+};
+
+static inline void
+b2l_charger_upkeep_plan(const struct b2l_battery_raw *r, uint8_t cnfg00, uint8_t cnfg06,
+    struct b2l_charger_upkeep *plan)
+{
+    plan->kick = plan->restart = false;
+    plan->cnfg06 = cnfg06;
+    plan->cnfg00 = plan->cnfg00_off = cnfg00;
+    if (!r->charger_ok) return;
+    plan->kick = true;
+    plan->cnfg06 = (uint8_t)((cnfg06 & 0xFCu) | 0x01u);
+    bool input = (r->int_ok & 0x60u) != 0 || ((r->details00 >> 5) & 3u) == 3u ||
+        ((r->details00 >> 3) & 3u) == 3u;
+    bool expired = (r->details01 & 0x0Fu) == 0x0Bu;
+    bool reverse = (cnfg00 & 0x0Au) != 0;              /* OTG or boost: leave alone */
+    if (expired && input && !reverse) {
+        plan->restart = true;
+        plan->cnfg00_off = (uint8_t)((cnfg00 & 0xF0u) | 0x04u);
+        plan->cnfg00 = (uint8_t)((cnfg00 & 0xF0u) | 0x05u);
+    }
 }
 
 /* Exynos HSI2C fast-mode (400 kHz) timing for a given input clock, exactly as
