@@ -10,3 +10,4 @@ clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread -DB2L
 python3 "$root/scripts/b2l-log-region.py" decode "$tmp/region" --text "$tmp/text"
 clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -DB2L_UFS_HOST_TEST -I"$root/xnu-overlay/bsd/dev" "$root/tests/test-ufs-aux.c" "$root/xnu-overlay/bsd/dev/b2l_ufs_aux.c" "$root/xnu-overlay/bsd/dev/b2l_ufs_core.c" -o "$tmp/aux"
 "$tmp/aux"
+python3 "$root/tests/test_sd_log.py"

@@ -32,30 +32,22 @@ def parse_record(q,epoch):
     present=[bool(q[64+i//8]&(1<<(i%8))) for i in range(SPAN)]
     if sum(present[:span])!=valid or any(present[span:]) or first+span>((1<<56)-1):raise ValueError('record bitmap/sequence')
     return {'index':index,'first':first,'span':span,'valid':valid,'drops':drops,'present':present,'payload':q[512:]}
-def main():
-    ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest='cmd',required=True)
-    ini=sub.add_parser('init');ini.add_argument('output',type=Path)
-    dec=sub.add_parser('decode');dec.add_argument('input',type=Path);dec.add_argument('--offset',type=lambda x:int(x,0),default=0);dec.add_argument('--text',type=Path)
-    a=ap.parse_args()
-    if a.cmd=='init':
-        with a.output.open('xb') as f:
-            f.truncate(REGION);f.seek(0);f.write(header());f.write(header());f.flush()
-        print(json.dumps({'size':REGION,'headers':[0,PAGE],'record_offset':DATA_OFFSET,'record_count':(REGION-DATA_OFFSET)//PAGE,'page_bytes':PAGE}));return
-    with a.input.open('rb') as f:
-        hs=[]
-        for i in range(2):
-            f.seek(a.offset+i*PAGE)
-            try:hs.append((parse_header(f.read(PAGE)),i))
-            except ValueError:pass
-        if not hs:raise SystemExit('no valid region header')
-        h,slot=max(hs,key=lambda x:(x[0]['epoch'],-x[1]));records=[];bad=0
-        for i in range(h['count']):
-            f.seek(a.offset+DATA_OFFSET+i*PAGE);q=f.read(PAGE)
-            try:
-                r=parse_record(q,h['epoch'])
-                if r['index']%h['count']!=i:raise ValueError('misplaced record')
-                records.append(r)
-            except ValueError:bad+=1
+def decode_region(f,offset=0):
+    """Decode the region at offset of an open binary file: (summary, text) or None without a valid header."""
+    hs=[]
+    for i in range(2):
+        f.seek(offset+i*PAGE)
+        try:hs.append((parse_header(f.read(PAGE)),i))
+        except ValueError:pass
+    if not hs:return None
+    h,slot=max(hs,key=lambda x:(x[0]['epoch'],-x[1]));records=[];bad=0
+    for i in range(h['count']):
+        f.seek(offset+DATA_OFFSET+i*PAGE);q=f.read(PAGE)
+        try:
+            r=parse_record(q,h['epoch'])
+            if r['index']%h['count']!=i:raise ValueError('misplaced record')
+            records.append(r)
+        except ValueError:bad+=1
     records.sort(key=lambda r:r['index']);text=bytearray();last=None;missing=0
     for r in records:
         if last is None and r['first']:
@@ -69,6 +61,19 @@ def main():
             else:missing+=1;hole+=1
         if hole:text.extend(('\n[B2L LOG: %d missing byte positions]\n'%hole).encode())
         last=r['first']+r['span']
+    return {'epoch':h['epoch'],'header_slot':slot,'valid_records':len(records),'ignored_pages':bad,'missing_positions':missing,'first_sequence':records[0]['first'] if records else None,'end_sequence':last,'producer_drops':records[-1]['drops'] if records else None,'text_bytes':len(text)},bytes(text)
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest='cmd',required=True)
+    ini=sub.add_parser('init');ini.add_argument('output',type=Path)
+    dec=sub.add_parser('decode');dec.add_argument('input',type=Path);dec.add_argument('--offset',type=lambda x:int(x,0),default=0);dec.add_argument('--text',type=Path)
+    a=ap.parse_args()
+    if a.cmd=='init':
+        with a.output.open('xb') as f:
+            f.truncate(REGION);f.seek(0);f.write(header());f.write(header());f.flush()
+        print(json.dumps({'size':REGION,'headers':[0,PAGE],'record_offset':DATA_OFFSET,'record_count':(REGION-DATA_OFFSET)//PAGE,'page_bytes':PAGE}));return
+    with a.input.open('rb') as f:decoded=decode_region(f,a.offset)
+    if decoded is None:raise SystemExit('no valid region header')
+    summary,text=decoded
     if a.text:a.text.write_bytes(text)
-    print(json.dumps({'epoch':h['epoch'],'header_slot':slot,'valid_records':len(records),'ignored_pages':bad,'missing_positions':missing,'first_sequence':records[0]['first'] if records else None,'end_sequence':last,'producer_drops':records[-1]['drops'] if records else None,'text_bytes':len(text)}))
+    print(json.dumps(summary))
 if __name__=='__main__':main()

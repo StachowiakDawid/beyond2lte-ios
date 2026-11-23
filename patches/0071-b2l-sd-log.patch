@@ -1,0 +1,20 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -107,6 +107,7 @@
+ bsd/dev/b2l_ufs_disk.c			optional b2l
+ bsd/dev/b2l_ufs_transport.c		optional b2l
+ bsd/dev/b2l_sd_transport.c		optional b2l
++bsd/dev/b2l_sd_log.c			optional b2l
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/bsd/conf/Makefile.template
++++ b/bsd/conf/Makefile.template
+@@ -665,6 +665,7 @@
+ b2l_amfi_metadata.o_CFLAGS_ADD += -mgeneral-regs-only
+ 
+ b2l_ufs_aux.o_CFLAGS_ADD += -mgeneral-regs-only
++b2l_sd_log.o_CFLAGS_ADD += -mgeneral-regs-only
+ 
+ # Called from the B2L EL0 exception path through a narrow BSD-side bridge.
+ $(foreach o,b2l_pacga_siphash.o siphash.o,$(eval $(o)_CFLAGS_ADD += -mgeneral-regs-only))

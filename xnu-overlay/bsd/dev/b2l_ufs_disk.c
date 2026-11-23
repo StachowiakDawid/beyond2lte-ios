@@ -22,6 +22,7 @@
 #include "b2l_ufs_transport.h"
 #include "b2l_sd_transport.h"
 #include "b2l_ufs_aux.h"
+#include "b2l_sd_log.h"
 #include <arm64/b2l_persistent_log.h>
 #include "../kern/b2l_native_cache.h"
 #include "../kern/b2l_cache_core.h"
@@ -511,10 +512,12 @@ static int b2l_aux_layout(struct b2l_ufs_aux_layout *layout)
  if(b2l_root_on_card())return b2l_ufs_aux_layout_detached(&d->partitions,d->reader.block_size,capacity,layout);
  return b2l_ufs_aux_layout(&d->partitions,d->root_index,d->reader.block_size,capacity,layout);
 }
-static void b2l_start_system_log(void)
+/* elsewhere: the console is already being written to the card's b2llog. The
+ * SYSTEM layout is still checked so that its node keeps hiding the tail. */
+static int b2l_start_system_log(int elsewhere)
 {
  int enabled=0;
- if(!PE_parse_boot_argn("b2l_system_log",&enabled,sizeof(enabled))||enabled!=1)return;
+ if(!PE_parse_boot_argn("b2l_system_log",&enabled,sizeof(enabled))||enabled!=1)return 0;
  struct b2l_disk *d=&b2l_disks[B2L_DISK_UFS];
  struct b2l_ufs_aux_layout layout;unsigned char first[512],last[512];size_t done=0;
  int error=b2l_aux_layout(&layout);
@@ -527,7 +530,12 @@ static void b2l_start_system_log(void)
   lck_mtx_unlock(&b2l_ufs_disk_lock);
  }
  if(!error)error=b2l_ufs_aux_hfs(first,last,layout.hfs_size);
- if(error){printf("B2L LOG: SYSTEM auxiliary layout rejected error=%d\n",error);return;}
+ if(error){printf("B2L LOG: SYSTEM auxiliary layout rejected error=%d\n",error);return 0;}
+ if(elsewhere){
+  d->aux_cache_index=layout.index;d->aux_cache_size=layout.hfs_size;
+  printf("B2L LOG: SYSTEM p%u log tail left alone, the console is on the card; HFS cache bytes=%llu\n",layout.index,layout.hfs_size);
+  return 0;
+ }
  b2l_aux_log_reader=d->reader;
  b2l_aux_log_reader.writable_base=layout.log_base;
  b2l_aux_log_reader.writable_size=layout.log_size;
@@ -538,6 +546,59 @@ static void b2l_start_system_log(void)
   d->aux_cache_index=layout.index;d->aux_cache_size=layout.hfs_size;
   printf("B2L LOG: SYSTEM p%u persistent console enabled; HFS cache bytes=%llu; log bytes=%llu\n",layout.index,layout.hfs_size,layout.log_size);
  }
+ return !error;
+}
+
+/* The console on the card: its own partition b2llog, nothing else on the card
+ * (b2l_sd_log.h). The private reader's write window is the whole partition
+ * while it is validated and this boot's slot is taken, then exactly that
+ * 16 MiB slot. No BSD node of the card becomes writable by this. */
+static struct b2l_ufs_reader b2l_sd_log_reader;
+static uint8_t b2l_sd_log_scratch[B2L_UFS_MAX_IO_BYTES];
+static int b2l_sd_log_sync(void *context __unused)
+{
+ lck_mtx_lock(&b2l_ufs_disk_lock);int error=b2l_sd_transport_sync();
+ lck_mtx_unlock(&b2l_ufs_disk_lock);return error;
+}
+static int b2l_start_sd_log(void)
+{
+ int enabled=0,card=1;
+ if(!PE_parse_boot_argn("b2l_system_log",&enabled,sizeof(enabled))||enabled!=1)return 0;
+ if(PE_parse_boot_argn("b2l_sd_log",&card,sizeof(card))&&card!=1)return 0;
+ struct b2l_disk *d=&b2l_disks[B2L_DISK_SD];
+ struct b2l_sd_log_layout layout;struct b2l_sd_log_state state;uint64_t capacity;
+ if(!d->reader.read||!d->reader.write||b2l_ufs_capacity(&d->reader,&capacity))return 0;
+ int error=b2l_sd_log_partition(&d->partitions,d->reader.block_size,capacity,&layout);
+ if(error==ENOENT){printf("B2L LOG: the card has no b2llog partition\n");return 0;}
+ if(error){printf("B2L LOG: SD b2llog partition rejected error=%d (%s)\n",error,
+  error==EEXIST?"more than one":"size, alignment or overlap");return 0;}
+ /* Never the extent the root was authorized for. */
+ if(d->reader.writable_size&&layout.base<d->reader.writable_base+d->reader.writable_size&&
+  d->reader.writable_base<layout.base+layout.size){
+  printf("B2L LOG: SD b2llog p%u overlaps the root; refused\n",layout.index);return 0;
+ }
+ b2l_sd_log_reader=d->reader;
+ b2l_sd_log_reader.writable_base=layout.base;b2l_sd_log_reader.writable_size=layout.size;
+ struct b2l_log_sink sink={b2l_aux_log_read,b2l_aux_log_write,b2l_sd_log_sync,&b2l_sd_log_reader,layout.size};
+ error=b2l_sd_log_open(&sink,b2l_sd_log_scratch,sizeof(b2l_sd_log_scratch),&state);
+ if(error){
+  b2l_sd_log_reader.writable_base=b2l_sd_log_reader.writable_size=0;
+  printf("B2L LOG: SD b2llog p%u rejected error=%d (%s)\n",layout.index,error,
+   error==ENOTEMPTY?"holds foreign data, nothing written; zero it to use it":"I/O error, not used");
+  return 0;
+ }
+ b2l_sd_log_reader.writable_base=layout.base+state.slot_offset;
+ b2l_sd_log_reader.writable_size=B2L_SD_LOG_SLOT_BYTES;
+ sink.region_bytes=B2L_SD_LOG_SLOT_BYTES;
+ error=b2l_log_start(&sink);
+ if(error){
+  b2l_sd_log_reader.writable_base=b2l_sd_log_reader.writable_size=0;
+  printf("B2L LOG: SD b2llog p%u slot %u rejected error=%d\n",layout.index,state.slot,error);
+  return 0;
+ }
+ printf("B2L LOG: SD b2llog p%u persistent console enabled; boot %llu slot %u of %u%s; log bytes=%llu\n",
+  layout.index,state.boot,state.slot,state.slots,state.formatted?" (blank partition initialized)":"",B2L_SD_LOG_SLOT_BYTES);
+ return 1;
 }
 
 /* Private cache writer: only the validated, fully allocated data fork of the
@@ -741,8 +802,14 @@ b2l_ufs_disk_init(void)
 		sd->sync = b2l_sd_transport_sync;
 		sd_ready = !b2l_disk_start(sd, card.block_count, card.block_size);
 	}
+	/* One console log a boot. With the root on the card it goes to the card's
+	 * b2llog when that is usable; a UFS root keeps the SYSTEM tail. Either
+	 * falls back to the other. */
+	int card_first = sd_ready && b2l_root_on_card();
+	int log_on_card = card_first && b2l_start_sd_log();
+	int log_started = log_on_card;
 	if (ufs_ready) {
-		b2l_start_system_log();
+		log_started |= b2l_start_system_log(log_on_card);
 		b2l_start_native_cache();
 		b2l_start_capture();
 		if (b2l_capture_ready) {
@@ -750,6 +817,9 @@ b2l_ufs_disk_init(void)
 		}
 		b2l_disk_partitions(ufs);
 		printf("B2L UFS: native BSD devices ready; only the selected validated HFS partition can be a writable root\n");
+	}
+	if (sd_ready && !card_first && !log_started) {
+		(void)b2l_start_sd_log();
 	}
 	if (sd_ready) {
 		b2l_disk_partitions(sd);
