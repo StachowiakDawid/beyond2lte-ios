@@ -22,6 +22,7 @@ static struct model {
     int auto_stop, half_word;
     unsigned busy;              /* status reads the card stays busy */
     unsigned busy_after_write;
+    unsigned settling;          /* status reads that still show the programming state */
     /* Faults. */
     int trickle, gone, stuck_busy, short_data;
     unsigned crc_at;            /* raise DCRC once this many items have moved */
@@ -36,6 +37,7 @@ static uint32_t card_status(void)
 {
     uint32_t state = m.state == IDLE_TRAN ? 4 : m.state == SENDING ? 5 : m.state == RECEIVING ? 6 : 3;
     uint32_t r1 = m.sticky | state << 9 | (m.state == IDLE_TRAN ? B2L_SD_R1_READY : 0);
+    if (m.state == IDLE_TRAN && m.settling) { m.settling--; r1 = m.sticky | 7U << 9; }
     m.sticky = 0;
     return r1;
 }
@@ -279,6 +281,12 @@ static void write_tests(unsigned item, int trickle)
     assert(!memcmp(m.image + 228 * 512, before + 228 * 512, sizeof(before) - 228 * 512));
     assert(b2l_sd_write_blocks(&io, BLOCKS, 1, in) == B2L_SD_CARD_ERROR);
     assert(b2l_sd_write_blocks(&io, 0, 0, in) == B2L_SD_BAD_ARGUMENT);
+    /* Busy released before the card is back in the transfer state. */
+    /* (The write command's own response shows the first of the three.) */
+    m.settling = 3; queries = m.status_queries;
+    assert(!b2l_sd_write_blocks(&io, 11, 1, in) && m.status_queries == queries + 3);
+    m.settling = 1U << 30;
+    assert(b2l_sd_write_blocks(&io, 11, 1, in) == B2L_SD_TIMEOUT); m.settling = 0;
     /* A programming failure the card reports only afterwards. */
     m.program_error_times = 1;
     assert(b2l_sd_write_blocks(&io, 3, 2, in) == B2L_SD_CARD_ERROR);

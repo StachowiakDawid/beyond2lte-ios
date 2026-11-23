@@ -11,7 +11,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 patch = ROOT / 'patches/0069-b2l-rtc-wait.patch'
 text = patch.read_text()
 listed = re.findall(r'patches/(\d{4}-[0-9a-z.-]+\.patch)', (ROOT / 'scripts/prepare-xnu.sh').read_text())
-assert listed[-1] == patch.name and listed == sorted(listed) and len(set(listed)) == len(listed)
+assert patch.name in listed and listed == sorted(listed) and len(set(listed)) == len(listed)
 added = [l[1:] for l in text.splitlines() if l.startswith('+') and not l.startswith('+++')]
 body = '\n'.join(added)
 a = body.index('\tuint32_t b2l_rtc_wait = 30;'); b = body.index('\tuint64_t b2l_rtc_begin')

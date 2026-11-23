@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT
- * Minimal native BSD view over the inherited Samsung UFS transport.
- * Only the selected, validated HFS root view is writable; whole-LU and other views
- * remain read-only even when they overlap the authorized physical range.
+ * Minimal native BSD view over the inherited Samsung storage transports: UFS
+ * (unit 0, /dev/b2lufs0*) and the microSD card (unit 1, /dev/b2lsd0*).
+ * Only the selected, validated HFS root view is writable; whole-disk and other
+ * views remain read-only even when they overlap the authorized physical range.
  */
 #include <sys/param.h>
 #include <sys/buf.h>
@@ -19,6 +20,7 @@
 #include "b2l_ufs_disk.h"
 #include "b2l_ufs_core.h"
 #include "b2l_ufs_transport.h"
+#include "b2l_sd_transport.h"
 #include "b2l_ufs_aux.h"
 #include <arm64/b2l_persistent_log.h>
 #include "../kern/b2l_native_cache.h"
@@ -35,22 +37,55 @@ struct b2l_ufs_view {
 	void *block_node, *char_node;
 };
 
+/* One disk per transport. Both share the device switch entries; the unit is
+ * the minor number above the low nine bits, so every UFS minor is unchanged. */
+#define B2L_DISK_UFS 0U
+#define B2L_DISK_SD 1U
+#define B2L_DISK_UNITS 2U
+#define B2L_DISK_MINOR_BITS 9U
+#define B2L_DISK_MINOR_MASK ((1U << B2L_DISK_MINOR_BITS) - 1U)
+
+struct b2l_disk {
+	const char *node, *tag;
+	int (*sync)(void);
+	struct b2l_ufs_reader reader;
+	struct b2l_gpt partitions;
+	struct b2l_ufs_view views[B2L_GPT_MAX_ENTRIES + 1];
+	unsigned root_index, aux_cache_index;
+	uint64_t aux_cache_size;
+};
+
 static LCK_GRP_DECLARE(b2l_ufs_disk_group, "b2l-ufs-disk");
 static LCK_MTX_DECLARE(b2l_ufs_disk_lock, &b2l_ufs_disk_group);
-static struct b2l_ufs_reader b2l_reader;
-static unsigned char b2l_read_scratch[B2L_UFS_MAX_BLOCK_SIZE];
+static struct b2l_disk b2l_disks[B2L_DISK_UNITS] = {
+	[B2L_DISK_UFS] = { .node = "b2lufs0", .tag = "B2L UFS" },
+	[B2L_DISK_SD] = { .node = "b2lsd0", .tag = "B2L SD" },
+};
+static unsigned char b2l_read_scratch[B2L_DISK_UNITS][B2L_UFS_MAX_BLOCK_SIZE];
 static unsigned char b2l_batch_probe[B2L_UFS_MAX_IO_BYTES];
-static struct b2l_gpt b2l_partitions;
-static struct b2l_ufs_view b2l_views[B2L_GPT_MAX_ENTRIES + 1];
 static int b2l_block_major = -1, b2l_char_major = -1;
-static unsigned b2l_root_index, b2l_aux_cache_index;
-static uint64_t b2l_aux_cache_size;
+_Static_assert(B2L_SD_MAX_TRANSFER_BYTES == B2L_UFS_MAX_IO_BYTES &&
+    B2L_UFS_MAX_READ_BYTES == B2L_UFS_MAX_IO_BYTES, "one transfer ceiling for every disk");
+
+static struct b2l_disk *
+b2l_disk_of(dev_t dev)
+{
+	unsigned unit = (unsigned)minor(dev) >> B2L_DISK_MINOR_BITS;
+	return unit < B2L_DISK_UNITS ? &b2l_disks[unit] : NULL;
+}
 
 static struct b2l_ufs_view *
 b2l_view(dev_t dev)
 {
-	unsigned n = (unsigned)minor(dev);
-	return n <= B2L_GPT_MAX_ENTRIES && b2l_views[n].ready ? &b2l_views[n] : NULL;
+	struct b2l_disk *d = b2l_disk_of(dev);
+	unsigned n = (unsigned)minor(dev) & B2L_DISK_MINOR_MASK;
+	return d && n <= B2L_GPT_MAX_ENTRIES && d->views[n].ready ? &d->views[n] : NULL;
+}
+
+static unsigned
+b2l_minor(const struct b2l_disk *d, unsigned index)
+{
+	return (unsigned)(d - b2l_disks) << B2L_DISK_MINOR_BITS | index;
 }
 
 static int
@@ -70,6 +105,7 @@ b2l_close(__unused dev_t dev, __unused int flags, __unused int type,
 static void
 b2l_strategy(struct buf *bp)
 {
+	struct b2l_disk *d = b2l_disk_of(buf_device(bp));
 	struct b2l_ufs_view *v = b2l_view(buf_device(bp));
 	uint32_t count = buf_count(bp);
 	size_t done = 0;
@@ -89,10 +125,10 @@ b2l_strategy(struct buf *bp)
 			error = EINVAL;
 		} else if ((error = buf_map(bp, &data)) == 0) {
 			if (buf_flags(bp) & B_READ)
-				error = b2l_ufs_read_view(&b2l_reader, v->base, v->size,
+				error = b2l_ufs_read_view(&d->reader, v->base, v->size,
 				    block * v->sector_size, count, 0, data, &done);
 			else
-				error = b2l_ufs_write_view(&b2l_reader, v->base, v->size,
+				error = b2l_ufs_write_view(&d->reader, v->base, v->size,
 				    block * v->sector_size, count, data, &done);
 			buf_unmap(bp);
 		}
@@ -106,6 +142,7 @@ b2l_strategy(struct buf *bp)
 static int
 b2l_read(dev_t dev, struct uio *uio, __unused int flags)
 {
+	struct b2l_disk *d = b2l_disk_of(dev);
 	struct b2l_ufs_view *v = b2l_view(dev);
 	if (!v) return ENXIO;
 	if (uio_rw(uio) != UIO_READ) return EROFS;
@@ -117,7 +154,7 @@ b2l_read(dev_t dev, struct uio *uio, __unused int flags)
 		    sizeof(scratch) : (size_t)uio_resid(uio);
 		size_t done = 0;
 		lck_mtx_lock(&b2l_ufs_disk_lock);
-		error = b2l_ufs_read_view(&b2l_reader, v->base, v->size,
+		error = b2l_ufs_read_view(&d->reader, v->base, v->size,
 		    (uint64_t)uio_offset(uio), n, 0, scratch, &done);
 		lck_mtx_unlock(&b2l_ufs_disk_lock);
 		/* Preserve completed bytes even if the next physical read failed. */
@@ -134,13 +171,14 @@ b2l_read(dev_t dev, struct uio *uio, __unused int flags)
 static int
 b2l_write(dev_t dev, struct uio *uio, __unused int flags)
 {
+	struct b2l_disk *d = b2l_disk_of(dev);
 	struct b2l_ufs_view *v = b2l_view(dev);
 	if (!v) return ENXIO;
 	if (!v->writable) return EROFS;
 	if (!uio || uio_rw(uio) != UIO_WRITE || uio_offset(uio) < 0 ||
 	    uio_resid(uio) < 0) return EINVAL;
 	lck_mtx_lock(&b2l_ufs_disk_lock);
-	int error = b2l_ufs_write_bounds(&b2l_reader, v->base, v->size,
+	int error = b2l_ufs_write_bounds(&d->reader, v->base, v->size,
 	    (uint64_t)uio_offset(uio), (size_t)uio_resid(uio));
 	lck_mtx_unlock(&b2l_ufs_disk_lock);
 	if (error || !uio_resid(uio)) return error;
@@ -159,7 +197,7 @@ b2l_write(dev_t dev, struct uio *uio, __unused int flags)
 		error = uiomove((caddr_t)scratch, (int)n, copy);
 		if (error) break;
 		lck_mtx_lock(&b2l_ufs_disk_lock);
-		error = b2l_ufs_write_view(&b2l_reader, v->base, v->size,
+		error = b2l_ufs_write_view(&d->reader, v->base, v->size,
 		    (uint64_t)uio_offset(uio), n, scratch, &done);
 		lck_mtx_unlock(&b2l_ufs_disk_lock);
 		if (done) uio_update(uio, done);
@@ -172,13 +210,14 @@ b2l_write(dev_t dev, struct uio *uio, __unused int flags)
 static int
 b2l_ioctl_common(dev_t dev, u_long cmd, caddr_t data, int is_char)
 {
+	struct b2l_disk *d = b2l_disk_of(dev);
 	struct b2l_ufs_view *v = b2l_view(dev);
 	if (!v) return ENXIO;
 	int error = 0;
 	lck_mtx_lock(&b2l_ufs_disk_lock);
 	/* The no-argument SYNCHRONIZECACHE form legitimately passes NULL. */
 	if (cmd == DKIOCSYNCHRONIZE || cmd == DKIOCSYNCHRONIZECACHE) {
-		error = v->writable ? b2l_ufs_transport_sync() : EROFS;
+		error = v->writable ? d->sync() : EROFS;
 		lck_mtx_unlock(&b2l_ufs_disk_lock);
 		return error;
 	}
@@ -190,13 +229,13 @@ b2l_ioctl_common(dev_t dev, u_long cmd, caddr_t data, int is_char)
 	case DKIOCGETBLOCKSIZE:
 		*(uint32_t *)data = v->sector_size; break;
 	case DKIOCGETPHYSICALBLOCKSIZE:
-		/* Minimum native UFS I/O granule, not the NAND erase-page geometry. */
-		*(uint32_t *)data = b2l_reader.block_size; break;
+		/* Minimum native I/O granule, not the NAND erase-page geometry. */
+		*(uint32_t *)data = d->reader.block_size; break;
 	case DKIOCGETBLOCKCOUNT:
 		*(uint64_t *)data = v->size / v->sector_size; break;
 	case DKIOCSETBLOCKSIZE:
 		if (is_char) error = ENODEV;
-		else if (*(uint32_t *)data != 512 && *(uint32_t *)data != b2l_reader.block_size)
+		else if (*(uint32_t *)data != 512 && *(uint32_t *)data != d->reader.block_size)
 			error = EINVAL;
 		else v->sector_size = *(uint32_t *)data;
 		break;
@@ -256,22 +295,23 @@ static const struct cdevsw b2l_cdevsw = {
 };
 
 static int
-b2l_publish(unsigned index, uint64_t base, uint64_t size)
+b2l_publish(struct b2l_disk *d, unsigned index, uint64_t base, uint64_t size)
 {
-	struct b2l_ufs_view *v = &b2l_views[index];
-	if (index && index == b2l_aux_cache_index) size = b2l_aux_cache_size;
+	struct b2l_ufs_view *v = &d->views[index];
+	unsigned unit_minor = b2l_minor(d, index);
+	if (index && index == d->aux_cache_index) size = d->aux_cache_size;
 	v->base = base; v->size = size; v->sector_size = 512;
-	v->writable = index && index == b2l_root_index;
+	v->writable = index && index == d->root_index;
 	if (!index) {
-		v->block_node = devfs_make_node(makedev(b2l_block_major, index), DEVFS_BLOCK,
-		    UID_ROOT, GID_OPERATOR, 0400, "b2lufs0");
-		v->char_node = devfs_make_node(makedev(b2l_char_major, index), DEVFS_CHAR,
-		    UID_ROOT, GID_OPERATOR, 0400, "rb2lufs0");
+		v->block_node = devfs_make_node(makedev(b2l_block_major, unit_minor), DEVFS_BLOCK,
+		    UID_ROOT, GID_OPERATOR, 0400, "%s", d->node);
+		v->char_node = devfs_make_node(makedev(b2l_char_major, unit_minor), DEVFS_CHAR,
+		    UID_ROOT, GID_OPERATOR, 0400, "r%s", d->node);
 	} else {
-		v->block_node = devfs_make_node(makedev(b2l_block_major, index), DEVFS_BLOCK,
-		    UID_ROOT, GID_OPERATOR, v->writable ? 0600 : 0400, "b2lufs0p%u", index);
-		v->char_node = devfs_make_node(makedev(b2l_char_major, index), DEVFS_CHAR,
-		    UID_ROOT, GID_OPERATOR, v->writable ? 0600 : 0400, "rb2lufs0p%u", index);
+		v->block_node = devfs_make_node(makedev(b2l_block_major, unit_minor), DEVFS_BLOCK,
+		    UID_ROOT, GID_OPERATOR, v->writable ? 0600 : 0400, "%sp%u", d->node, index);
+		v->char_node = devfs_make_node(makedev(b2l_char_major, unit_minor), DEVFS_CHAR,
+		    UID_ROOT, GID_OPERATOR, v->writable ? 0600 : 0400, "r%sp%u", d->node, index);
 	}
 	if (!v->block_node || !v->char_node) {
 		if (v->block_node) devfs_remove(v->block_node);
@@ -283,41 +323,59 @@ b2l_publish(unsigned index, uint64_t base, uint64_t size)
 	return 0;
 }
 
+/* The root argument names exactly one disk. "b2l-sd" and "b2lsd0pN" put the
+ * root on the card and leave every UFS partition read-only; anything else
+ * keeps the UFS policy and leaves the whole card read-only. */
+static int
+b2l_root_on_sd(const char *root_arg)
+{
+	return !strcmp(root_arg, "b2l-sd") ||
+	       !strncmp(root_arg, "b2lsd0p", sizeof("b2lsd0p") - 1);
+}
+
 static void
-b2l_probe_selected(void)
+b2l_probe_selected(struct b2l_disk *d)
 {
 	const struct b2l_gpt_partition *selected = NULL;
 	unsigned matches = 0;
 	int container = 0;
-	b2l_root_index = 0;
-	b2l_reader.writable_base = b2l_reader.writable_size = 0;
+	d->root_index = 0;
+	d->reader.writable_base = d->reader.writable_size = 0;
 	char root_arg[64] = { 0 };
 	(void)PE_parse_boot_argn("rd", root_arg, sizeof(root_arg));
 	root_arg[sizeof(root_arg) - 1] = '\0';
-	const int userdata = !strcmp(root_arg, "b2l-userdata");
-	const char *root_label = userdata ? "USERDATA" : "SYSTEM";
-	/* USERDATA is explicit and never falls back to SYSTEM or super. */
-	for (unsigned pass = 0; pass < (userdata ? 1U : 2U) && !matches; pass++) {
-		for (unsigned i = 0; i < b2l_partitions.partition_count; i++) {
-			const struct b2l_gpt_partition *p = &b2l_partitions.partitions[i];
-			if (b2l_gpt_label_equal(p->name, userdata ? "userdata" : (pass ? "super" : "SYSTEM"))) {
+	const int sd = d == &b2l_disks[B2L_DISK_SD];
+	if (sd != b2l_root_on_sd(root_arg)) {
+		printf("%s: rd=%s keeps the root off this disk; every partition stays read-only\n",
+		    d->tag, root_arg[0] ? root_arg : "(none)");
+		return;
+	}
+	const int userdata = !sd && !strcmp(root_arg, "b2l-userdata");
+	const char *root_label = sd ? "b2lroot" : userdata ? "USERDATA" : "SYSTEM";
+	const int single = sd || userdata;
+	/* USERDATA and the card's b2lroot are explicit and never fall back. */
+	for (unsigned pass = 0; pass < (single ? 1U : 2U) && !matches; pass++) {
+		for (unsigned i = 0; i < d->partitions.partition_count; i++) {
+			const struct b2l_gpt_partition *p = &d->partitions.partitions[i];
+			if (b2l_gpt_label_equal(p->name, sd ? "b2lroot" :
+			    userdata ? "userdata" : (pass ? "super" : "SYSTEM"))) {
 				selected = p; matches++;
 			}
 		}
 	}
 	if (matches != 1) {
-		printf("B2L UFS: %s%s probe unavailable (matches=%u)\n",
-		    root_label, userdata ? "" : "/super", matches);
+		printf("%s: %s%s probe unavailable (matches=%u)\n",
+		    d->tag, root_label, single ? "" : "/super", matches);
 		return;
 	}
 	unsigned char signature[4096];
 	size_t done = 0;
-	uint64_t base = selected->first_lba * b2l_reader.block_size;
-	uint64_t size = selected->block_count * b2l_reader.block_size;
-	int error = b2l_ufs_read_view(&b2l_reader, base, size, 0,
+	uint64_t base = selected->first_lba * d->reader.block_size;
+	uint64_t size = selected->block_count * d->reader.block_size;
+	int error = b2l_ufs_read_view(&d->reader, base, size, 0,
 	    sizeof(signature), 0, signature, &done);
 	if (error || done != sizeof(signature)) {
-		printf("B2L UFS: partition probe read failed error=%d\n", error ? error : EIO);
+		printf("%s: partition probe read failed error=%d\n", d->tag, error ? error : EIO);
 		return;
 	}
 	const char *kind = "unrecognized";
@@ -333,27 +391,58 @@ b2l_probe_selected(void)
 		    (uint32_t)vh[50] << 8 | vh[51];
 		if (((vh[1] == '+' && version == 4) || (vh[1] == 'X' && version == 5)) &&
 		    block_size >= 512 && !(block_size & (block_size - 1)) && blocks >= 2 &&
-		    blocks <= size / block_size && free_blocks <= blocks && b2l_reader.write) {
-			b2l_root_index = selected->index;
-			b2l_reader.writable_base = base;
-			b2l_reader.writable_size = size;
+		    blocks <= size / block_size && free_blocks <= blocks && d->reader.write) {
+			d->root_index = selected->index;
+			d->reader.writable_base = base;
+			d->reader.writable_size = size;
 		} else {
-			printf("B2L UFS: HFS %s write authorization denied: invalid volume geometry\n", root_label);
+			printf("%s: HFS %s write authorization denied: invalid volume geometry\n",
+			    d->tag, root_label);
 		}
 	} else if (signature[1080] == 0x53 && signature[1081] == 0xef) kind = "ext4-family";
 	else {
 		unsigned char magic[4];
-		error = b2l_ufs_read_view(&b2l_reader, base, size, 4096, 4, 0, magic, &done);
+		error = b2l_ufs_read_view(&d->reader, base, size, 4096, 4, 0, magic, &done);
 		if (!error && done == 4 && magic[0] == 0x67 && magic[1] == 0x44 &&
 		    magic[2] == 0x6c && magic[3] == 0x61) {
 			kind = "Android LP geometry";
 			container = 1;
 		}
 	}
-	printf("B2L UFS: GPT %s p%u first=%llu blocks=%llu %s signature=%s %s\n",
+	printf("%s: GPT %s p%u first=%llu blocks=%llu %s signature=%s %s\n", d->tag,
 	    selected->name, selected->index, selected->first_lba, selected->block_count,
 	    container ? "container" : "partition", kind,
-	    b2l_root_index ? (userdata ? "USERDATA read-write authorized" : "SYSTEM read-write authorized") : "read-only");
+	    !d->root_index ? "read-only" : sd ? "b2lroot read-write authorized" :
+	    userdata ? "USERDATA read-write authorized" : "SYSTEM read-write authorized");
+}
+
+/* At most one disk holds the selected root; see b2l_probe_selected. The
+ * holder is known after the probe, the device only once its node exists. */
+static struct b2l_disk *
+b2l_root_holder(void)
+{
+	for (unsigned unit = 0; unit < B2L_DISK_UNITS; unit++) {
+		struct b2l_disk *d = &b2l_disks[unit];
+		if (d->root_index && d->reader.writable_size) return d;
+	}
+	return NULL;
+}
+
+static int
+b2l_root_on_card(void)
+{
+	return b2l_root_holder() == &b2l_disks[B2L_DISK_SD];
+}
+
+static struct b2l_disk *
+b2l_root_disk(void)
+{
+	for (unsigned unit = 0; unit < B2L_DISK_UNITS; unit++) {
+		struct b2l_disk *d = &b2l_disks[unit];
+		if (d->root_index && d->views[d->root_index].ready &&
+		    d->views[d->root_index].writable) return d;
+	}
+	return NULL;
 }
 
 int
@@ -362,17 +451,29 @@ b2l_ufs_root_device(dev_t *dev)
 	if (!dev) return EINVAL;
 	int error = ENXIO;
 	lck_mtx_lock(&b2l_ufs_disk_lock);
-	if (b2l_block_major >= 0 && b2l_root_index &&
-	    b2l_views[b2l_root_index].ready && b2l_views[b2l_root_index].writable) {
-		*dev = makedev(b2l_block_major, b2l_root_index);
+	struct b2l_disk *d = b2l_block_major >= 0 ? b2l_root_disk() : NULL;
+	if (d) {
+		*dev = makedev(b2l_block_major, b2l_minor(d, d->root_index));
 		error = 0;
 	}
 	lck_mtx_unlock(&b2l_ufs_disk_lock);
 	return error;
 }
 
+int
+b2l_ufs_root_name(dev_t dev, char *name, size_t size)
+{
+	struct b2l_disk *d = b2l_disk_of(dev);
+	unsigned index = (unsigned)minor(dev) & B2L_DISK_MINOR_MASK;
+	if (!name || !size || !d || !index || index > B2L_GPT_MAX_ENTRIES) return EINVAL;
+	snprintf(name, size, "%sp%u", d->node, index);
+	return 0;
+}
+
 /* The auxiliary logger has its own exact tail view. It never changes the BSD
- * root/whole-disk write authorization or exposes a writable raw-tail node. */
+ * root/whole-disk write authorization or exposes a writable raw-tail node.
+ * SYSTEM, its log tail and the cache file always live on UFS, also when the
+ * root is on the card. */
 static struct b2l_ufs_reader b2l_aux_log_reader;
 static int b2l_aux_log_read(void *context,uint64_t off,void*out,size_t count)
 {
@@ -396,31 +497,42 @@ static int b2l_aux_log_sync(void *context __unused)
  lck_mtx_lock(&b2l_ufs_disk_lock);int error=b2l_ufs_transport_sync();
  lck_mtx_unlock(&b2l_ufs_disk_lock);return error;
 }
+/* With the root on the card there is no USERDATA volume to anchor SYSTEM to;
+ * the unique SYSTEM partition and its two HFS headers are checked instead. */
+static int b2l_aux_layout(struct b2l_ufs_aux_layout *layout)
+{
+ struct b2l_disk *d=&b2l_disks[B2L_DISK_UFS];uint64_t capacity;
+ if(!d->reader.read)return ENXIO;
+ int error=b2l_ufs_capacity(&d->reader,&capacity);
+ if(error)return error;
+ if(b2l_root_on_card())return b2l_ufs_aux_layout_detached(&d->partitions,d->reader.block_size,capacity,layout);
+ return b2l_ufs_aux_layout(&d->partitions,d->root_index,d->reader.block_size,capacity,layout);
+}
 static void b2l_start_system_log(void)
 {
  int enabled=0;
  if(!PE_parse_boot_argn("b2l_system_log",&enabled,sizeof(enabled))||enabled!=1)return;
- struct b2l_ufs_aux_layout layout;uint64_t capacity;unsigned char first[512],last[512];size_t done=0;
- int error=b2l_ufs_capacity(&b2l_reader,&capacity);
- if(!error)error=b2l_ufs_aux_layout(&b2l_partitions,b2l_root_index,b2l_reader.block_size,capacity,&layout);
+ struct b2l_disk *d=&b2l_disks[B2L_DISK_UFS];
+ struct b2l_ufs_aux_layout layout;unsigned char first[512],last[512];size_t done=0;
+ int error=b2l_aux_layout(&layout);
  if(!error){
   lck_mtx_lock(&b2l_ufs_disk_lock);
-  error=b2l_ufs_read_view(&b2l_reader,layout.partition_base,layout.hfs_size,1024,sizeof(first),0,first,&done);
+  error=b2l_ufs_read_view(&d->reader,layout.partition_base,layout.hfs_size,1024,sizeof(first),0,first,&done);
   if(!error&&done!=sizeof(first))error=EIO;
-  if(!error)error=b2l_ufs_read_view(&b2l_reader,layout.partition_base,layout.hfs_size,layout.hfs_size-1024,sizeof(last),0,last,&done);
+  if(!error)error=b2l_ufs_read_view(&d->reader,layout.partition_base,layout.hfs_size,layout.hfs_size-1024,sizeof(last),0,last,&done);
   if(!error&&done!=sizeof(last))error=EIO;
   lck_mtx_unlock(&b2l_ufs_disk_lock);
  }
  if(!error)error=b2l_ufs_aux_hfs(first,last,layout.hfs_size);
  if(error){printf("B2L LOG: SYSTEM auxiliary layout rejected error=%d\n",error);return;}
- b2l_aux_log_reader=b2l_reader;
+ b2l_aux_log_reader=d->reader;
  b2l_aux_log_reader.writable_base=layout.log_base;
  b2l_aux_log_reader.writable_size=layout.log_size;
  const struct b2l_log_sink sink={b2l_aux_log_read,b2l_aux_log_write,b2l_aux_log_sync,&b2l_aux_log_reader,layout.log_size};
  error=b2l_log_start(&sink);
  if(error)printf("B2L LOG: provisioned region rejected error=%d\n",error);
  else {
-  b2l_aux_cache_index=layout.index;b2l_aux_cache_size=layout.hfs_size;
+  d->aux_cache_index=layout.index;d->aux_cache_size=layout.hfs_size;
   printf("B2L LOG: SYSTEM p%u persistent console enabled; HFS cache bytes=%llu; log bytes=%llu\n",layout.index,layout.hfs_size,layout.log_size);
  }
 }
@@ -433,19 +545,20 @@ static struct b2l_cache_fork b2l_cache_fork;
 static void b2l_start_native_cache(void)
 {
  int enabled=0;if(!PE_parse_boot_argn("b2l_native_cache",&enabled,sizeof(enabled))||enabled!=1)return;
- struct b2l_ufs_aux_layout layout;uint64_t capacity;int error=b2l_ufs_capacity(&b2l_reader,&capacity);
- if(!error)error=b2l_ufs_aux_layout(&b2l_partitions,b2l_root_index,b2l_reader.block_size,capacity,&layout);
- if(error)return;
- b2l_cache_reader=b2l_reader;b2l_cache_reader.writable_base=layout.partition_base;b2l_cache_reader.writable_size=layout.hfs_size;
+ struct b2l_disk *d=&b2l_disks[B2L_DISK_UFS],*root=b2l_root_holder();
+ struct b2l_ufs_aux_layout layout;
+ if(!root||b2l_aux_layout(&layout))return;
+ b2l_cache_reader=d->reader;b2l_cache_reader.writable_base=layout.partition_base;b2l_cache_reader.writable_size=layout.hfs_size;
  struct b2l_io disk={b2l_aux_log_read,b2l_aux_log_write,b2l_aux_log_sync,&b2l_cache_reader,layout.hfs_size},sink;
  struct b2l_hfs_file file;
- error=b2l_hfs_open(&b2l_cache_hfs,&disk);
+ int error=b2l_hfs_open(&b2l_cache_hfs,&disk);
  if(!error&&b2l_cache_hfs.bytes!=layout.hfs_size)error=EINVAL;
  if(!error)error=b2l_hfs_find(&b2l_cache_hfs,"b2l-cache.bin",&file);
  if(!error)error=b2l_hfs_cache_view(&b2l_cache_hfs,&file,&b2l_cache_fork,&sink);
  uint8_t vh[512],id[12];size_t done=0;
+ /* The cache is keyed to the root volume, whichever disk holds it. */
  if(!error){lck_mtx_lock(&b2l_ufs_disk_lock);
-  error=b2l_ufs_read_view(&b2l_reader,b2l_reader.writable_base,b2l_reader.writable_size,1024,sizeof(vh),0,vh,&done);
+  error=b2l_ufs_read_view(&root->reader,root->reader.writable_base,root->reader.writable_size,1024,sizeof(vh),0,vh,&done);
   lck_mtx_unlock(&b2l_ufs_disk_lock);if(!error&&done!=sizeof(vh))error=EIO;
  }
  if(error){printf("B2L NCACHE: provisioned file unavailable error=%d; emulation retained\n",error);return;}
@@ -456,26 +569,28 @@ static void b2l_start_native_cache(void)
 
 /* Test-plan capture region: raw USERDATA space after the HFS volume, never
  * inside it (b2l_plan.h). The volume's own header bounds it on every boot, so
- * a grown volume makes the region move or disappear rather than overlap. */
+ * a grown volume makes the region move or disappear rather than overlap.
+ * UFS USERDATA only: a root on the card has no capture region. */
 static struct b2l_ufs_reader b2l_capture_reader;
 static int b2l_capture_ready;
 static void b2l_start_capture(void)
 {
+ struct b2l_disk *d=&b2l_disks[B2L_DISK_UFS];
  const struct b2l_gpt_partition *user=NULL;
- for(unsigned i=0;i<b2l_partitions.partition_count;i++)
-  if(b2l_partitions.partitions[i].index==b2l_root_index)user=&b2l_partitions.partitions[i];
- if(!b2l_root_index||!user||!b2l_gpt_label_equal(user->name,"userdata"))return;
- uint64_t bs=b2l_reader.block_size,base=user->first_lba*bs,size=user->block_count*bs;
+ for(unsigned i=0;i<d->partitions.partition_count;i++)
+  if(d->partitions.partitions[i].index==d->root_index)user=&d->partitions.partitions[i];
+ if(!d->root_index||!user||!b2l_gpt_label_equal(user->name,"userdata"))return;
+ uint64_t bs=d->reader.block_size,base=user->first_lba*bs,size=user->block_count*bs;
  unsigned char vh[512];size_t done=0;
  lck_mtx_lock(&b2l_ufs_disk_lock);
- int error=b2l_ufs_read_view(&b2l_reader,base,size,1024,sizeof(vh),0,vh,&done);
+ int error=b2l_ufs_read_view(&d->reader,base,size,1024,sizeof(vh),0,vh,&done);
  lck_mtx_unlock(&b2l_ufs_disk_lock);
  if(error||done!=sizeof(vh)||vh[0]!='H'||(vh[1]!='+'&&vh[1]!='X')){printf("B2L CAPTURE: USERDATA volume header unreadable\n");return;}
  uint64_t hfs=(uint64_t)((uint32_t)vh[40]<<24|(uint32_t)vh[41]<<16|(uint32_t)vh[42]<<8|vh[43])*
   ((uint32_t)vh[44]<<24|(uint32_t)vh[45]<<16|(uint32_t)vh[46]<<8|vh[47]);
  uint64_t off=b2l_capture_offset(hfs,size);
  if(!off||hfs>size){printf("B2L CAPTURE: no room after the %llu-byte volume\n",hfs);return;}
- b2l_capture_reader=b2l_reader;
+ b2l_capture_reader=d->reader;
  b2l_capture_reader.writable_base=base+off;b2l_capture_reader.writable_size=B2L_CAP_BYTES;
  b2l_capture_ready=1;
  printf("B2L CAPTURE: USERDATA +%llu, %llu MiB after a %llu-byte volume\n",off,B2L_CAP_BYTES>>20,hfs);
@@ -502,92 +617,138 @@ int b2l_capture_sync(void){return b2l_capture_ready?b2l_aux_log_sync(NULL):ENXIO
  * every read stays one block per command. With it, the start of each
  * partition is read both ways until one populated region agrees; only then
  * are whole-block reads sent as up to 64 KiB commands. Any difference or
- * read error leaves batching off for the boot. Called with the disk lock.
+ * read error leaves batching off for the boot. Called with the disk lock, for UFS only.
  */
 static void
-b2l_enable_read_batch(void)
+b2l_enable_read_batch(struct b2l_disk *d)
 {
 	int enabled = 0;
 	if (!PE_parse_boot_argn("b2l_ufs_read_batch", &enabled, sizeof(enabled)) || enabled != 1) {
 		return;
 	}
-	uint32_t blocks = B2L_UFS_MAX_IO_BYTES / b2l_reader.block_size;
+	uint32_t blocks = B2L_UFS_MAX_IO_BYTES / d->reader.block_size;
 	unsigned tried = 0;
 	int error = EAGAIN;
-	for (unsigned i = 0; i < b2l_partitions.partition_count && tried < 24 && error == EAGAIN; i++) {
-		const struct b2l_gpt_partition *p = &b2l_partitions.partitions[i];
+	for (unsigned i = 0; i < d->partitions.partition_count && tried < 24 && error == EAGAIN; i++) {
+		const struct b2l_gpt_partition *p = &d->partitions.partitions[i];
 		if (p->block_count < blocks) continue;
 		tried++;
-		error = b2l_ufs_read_batch_check(&b2l_reader, p->first_lba, blocks, b2l_batch_probe);
+		error = b2l_ufs_read_batch_check(&d->reader, p->first_lba, blocks, b2l_batch_probe);
 		if (error != EAGAIN) {
 			printf("B2L UFS: batched read check p%u blocks=%u error=%d\n", p->index, blocks, error);
 		}
 	}
 	if (!error) {
-		b2l_reader.read_batch_bytes = B2L_UFS_MAX_IO_BYTES;
+		d->reader.read_batch_bytes = B2L_UFS_MAX_IO_BYTES;
 	}
 	printf("B2L UFS: batched reads %s (regions tried=%u, result=%d)\n", error ? "off" : "on, 64 KiB", tried, error);
+}
+
+/* Whole-disk node, GPT and root probe for one transport that is already up. */
+static int
+b2l_disk_start(struct b2l_disk *d, uint64_t block_count, uint32_t block_size)
+{
+	uint64_t capacity;
+	int error;
+	d->reader.block_count = block_count;
+	d->reader.block_size = block_size;
+	if ((error = b2l_ufs_capacity(&d->reader, &capacity))) {
+		printf("%s: invalid geometry error=%d\n", d->tag, error);
+		d->reader.read = NULL; return error;
+	}
+	printf("%s: geometry blocks=%llu block-size=%u; read-only\n",
+	    d->tag, block_count, block_size);
+	if (b2l_block_major < 0) {
+		b2l_block_major = bdevsw_add(-1, &b2l_bdevsw);
+		if (b2l_block_major < 0) {
+			printf("%s: no block device slot\n", d->tag);
+			d->reader.read = NULL; return ENXIO;
+		}
+		b2l_char_major = cdevsw_add_with_bdev(-1, &b2l_cdevsw, b2l_block_major);
+		if (b2l_char_major < 0) {
+			bdevsw_remove(b2l_block_major, &b2l_bdevsw);
+			b2l_block_major = -1;
+			printf("%s: no character device slot\n", d->tag);
+			d->reader.read = NULL; return ENXIO;
+		}
+	}
+	if ((error = b2l_publish(d, 0, 0, capacity))) {
+		/* The switch entries stay: the other disk may already use them. */
+		printf("%s: device node failed error=%d\n", d->tag, error);
+		d->reader.read = NULL; return error;
+	}
+	printf("%s: /dev/%s and /dev/r%s ready (read-only)\n", d->tag, d->node, d->node);
+	lck_mtx_lock(&b2l_ufs_disk_lock);
+	error = b2l_gpt_read(&d->reader, &d->partitions);
+	lck_mtx_unlock(&b2l_ufs_disk_lock);
+	if (error) {
+		printf("%s: GPT validation failed error=%d; no partition nodes\n", d->tag, error);
+		d->partitions.partition_count = 0;
+		return error;
+	}
+	printf("%s: primary+backup GPT CRC verified entries=%u partitions=%u\n",
+	    d->tag, d->partitions.entry_count, d->partitions.partition_count);
+	lck_mtx_lock(&b2l_ufs_disk_lock);
+	if (d == &b2l_disks[B2L_DISK_UFS]) {
+		b2l_enable_read_batch(d);
+	}
+	b2l_probe_selected(d);
+	lck_mtx_unlock(&b2l_ufs_disk_lock);
+	return 0;
+}
+
+static void
+b2l_disk_partitions(struct b2l_disk *d)
+{
+	for (unsigned i = 0; i < d->partitions.partition_count; i++) {
+		const struct b2l_gpt_partition *p = &d->partitions.partitions[i];
+		int error = b2l_publish(d, p->index, p->first_lba * d->reader.block_size,
+		    p->block_count * d->reader.block_size);
+		if (error) printf("%s: partition node p%u failed error=%d\n", d->tag, p->index, error);
+	}
 }
 
 void
 b2l_ufs_disk_init(void)
 {
+	struct b2l_disk *ufs = &b2l_disks[B2L_DISK_UFS], *sd = &b2l_disks[B2L_DISK_SD];
 	struct b2l_ufs_geometry geometry;
+	struct b2l_sd_geometry card;
+	int ufs_ready = 0, sd_ready = 0;
 	int error = b2l_ufs_transport_init(&geometry);
 	if (error) {
 		printf("B2L UFS: transport unavailable error=%d; root search unchanged\n", error);
-		return;
+	} else {
+		ufs->reader.read = b2l_ufs_transport_read;
+		ufs->reader.scratch = b2l_read_scratch[B2L_DISK_UFS];
+		ufs->reader.write = b2l_ufs_transport_write;
+		ufs->sync = b2l_ufs_transport_sync;
+		ufs_ready = !b2l_disk_start(ufs, geometry.block_count, geometry.block_size);
 	}
-	b2l_reader.block_count = geometry.block_count;
-	b2l_reader.block_size = geometry.block_size;
-	b2l_reader.read = b2l_ufs_transport_read;
-	b2l_reader.scratch = b2l_read_scratch;
-	b2l_reader.write = b2l_ufs_transport_write;
-	uint64_t capacity;
-	if ((error = b2l_ufs_capacity(&b2l_reader, &capacity))) {
-		printf("B2L UFS: invalid geometry error=%d\n", error); return;
-	}
-	printf("B2L UFS: geometry blocks=%llu block-size=%u; read-only\n",
-	    geometry.block_count, geometry.block_size);
-	b2l_block_major = bdevsw_add(-1, &b2l_bdevsw);
-	if (b2l_block_major < 0) {
-		printf("B2L UFS: no block device slot\n"); return;
-	}
-	b2l_char_major = cdevsw_add_with_bdev(-1, &b2l_cdevsw, b2l_block_major);
-	if (b2l_char_major < 0) {
-		bdevsw_remove(b2l_block_major, &b2l_bdevsw);
-		printf("B2L UFS: no character device slot\n"); return;
-	}
-	if ((error = b2l_publish(0, 0, capacity))) {
-		cdevsw_remove(b2l_char_major, &b2l_cdevsw);
-		bdevsw_remove(b2l_block_major, &b2l_bdevsw);
-		printf("B2L UFS: device node failed error=%d\n", error); return;
-	}
-	printf("B2L UFS: /dev/b2lufs0 and /dev/rb2lufs0 ready (read-only)\n");
-	lck_mtx_lock(&b2l_ufs_disk_lock);
-	error = b2l_gpt_read(&b2l_reader, &b2l_partitions);
-	lck_mtx_unlock(&b2l_ufs_disk_lock);
+	/* ENOENT: the loader handed no card over. Nothing to say, nothing changes. */
+	error = b2l_sd_transport_init(&card);
 	if (error) {
-		printf("B2L UFS: GPT validation failed error=%d; no partition nodes\n", error);
-		return;
+		if (error != ENOENT) printf("B2L SD: transport unavailable error=%d; card ignored\n", error);
+	} else {
+		sd->reader.read = b2l_sd_transport_read;
+		sd->reader.scratch = b2l_read_scratch[B2L_DISK_SD];
+		sd->reader.write = b2l_sd_transport_write;
+		sd->reader.read_batch_bytes = B2L_SD_MAX_TRANSFER_BYTES;
+		sd->sync = b2l_sd_transport_sync;
+		sd_ready = !b2l_disk_start(sd, card.block_count, card.block_size);
 	}
-	printf("B2L UFS: primary+backup GPT CRC verified entries=%u partitions=%u\n",
-	    b2l_partitions.entry_count, b2l_partitions.partition_count);
-	lck_mtx_lock(&b2l_ufs_disk_lock);
-	b2l_enable_read_batch();
-	b2l_probe_selected();
-	lck_mtx_unlock(&b2l_ufs_disk_lock);
-	b2l_start_system_log();
-	b2l_start_native_cache();
-	b2l_start_capture();
-	if (b2l_capture_ready) {
-		b2l_plan_start();
+	if (ufs_ready) {
+		b2l_start_system_log();
+		b2l_start_native_cache();
+		b2l_start_capture();
+		if (b2l_capture_ready) {
+			b2l_plan_start();
+		}
+		b2l_disk_partitions(ufs);
+		printf("B2L UFS: native BSD devices ready; only the selected validated HFS partition can be a writable root\n");
 	}
-	for (unsigned i = 0; i < b2l_partitions.partition_count; i++) {
-		const struct b2l_gpt_partition *p = &b2l_partitions.partitions[i];
-		error = b2l_publish(p->index, p->first_lba * geometry.block_size,
-		    p->block_count * geometry.block_size);
-		if (error) printf("B2L UFS: partition node p%u failed error=%d\n", p->index, error);
+	if (sd_ready) {
+		b2l_disk_partitions(sd);
+		printf("B2L SD: native BSD devices ready; only a validated HFS b2lroot partition can be a writable root\n");
 	}
-	printf("B2L UFS: native BSD devices ready; only the selected validated HFS partition can be a writable root\n");
 }

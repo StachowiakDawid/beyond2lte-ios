@@ -18,5 +18,16 @@ int main(void){
   memset(&out,0xa5,sizeof(out));assert(b2l_ufs_aux_layout(&q,31,4096,capacity,&out)==EINVAL&&!out.log_size);
  }
  assert(b2l_ufs_aux_layout(NULL,31,4096,capacity,&out)==EINVAL);assert(b2l_ufs_aux_layout(&g,31,768,capacity,&out)==EINVAL);assert(b2l_ufs_aux_layout(&g,31,4096,capacity,NULL)==EINVAL);
+ /* Root on the SD card: SYSTEM stands alone on UFS. Same extent, same refusals. */
+ struct b2l_ufs_aux_layout with_root;assert(!b2l_ufs_aux_layout(&g,31,4096,capacity,&with_root));
+ assert(!b2l_ufs_aux_layout_detached(&g,4096,capacity,&out)&&!memcmp(&out,&with_root,sizeof(out)));
+ struct b2l_gpt lone={.partition_count=1};lone.partitions[0]=g.partitions[0];
+ assert(!b2l_ufs_aux_layout_detached(&lone,4096,capacity,&out)&&out.index==25&&out.log_size==16777216);
+ for(unsigned mode=0;mode<6;mode++){
+  struct b2l_gpt q=g;
+  switch(mode){case 0:strcpy(q.partitions[0].name,"super");break;case 1:strcpy(q.partitions[1].name,"SYSTEM");break;case 2:q.partitions[0].first_lba=UINT64_MAX;break;case 3:q.partitions[0].block_count=16;break;case 4:q.partitions[0].first_lba=400000;break;case 5:q.partitions[0].index=0;break;}
+  memset(&out,0xa5,sizeof(out));assert(b2l_ufs_aux_layout_detached(&q,4096,capacity,&out)==EINVAL&&!out.log_size);
+ }
+ assert(b2l_ufs_aux_layout_detached(NULL,4096,capacity,&out)==EINVAL&&b2l_ufs_aux_layout_detached(&g,768,capacity,&out)==EINVAL&&b2l_ufs_aux_layout_detached(&g,4096,capacity,NULL)==EINVAL);
  return 0;
 }

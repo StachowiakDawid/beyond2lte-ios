@@ -1,0 +1,46 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -106,6 +106,7 @@
+ bsd/dev/b2l_ufs_core.c			optional b2l
+ bsd/dev/b2l_ufs_disk.c			optional b2l
+ bsd/dev/b2l_ufs_transport.c		optional b2l
++bsd/dev/b2l_sd_transport.c		optional b2l
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -67,6 +67,7 @@
+ extern dev_t mdevlookup(int devid);
+ #if defined(ARM64_BOARD_CONFIG_B2L)
+ extern "C" int b2l_ufs_root_device(dev_t *);
++extern "C" int b2l_ufs_root_name(dev_t, char *, size_t);
+ #endif
+ extern void mdevremoveall(void);
+ extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
+@@ -804,14 +805,21 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_B2L)
+ 	if (!strcmp(rdBootVar, "b2l-system") || !strcmp(rdBootVar, "b2l-userdata") ||
+-	    !strncmp(rdBootVar, "b2lufs0p", sizeof("b2lufs0p") - 1)) {
++	    !strcmp(rdBootVar, "b2l-sd") ||
++	    !strncmp(rdBootVar, "b2lufs0p", sizeof("b2lufs0p") - 1) ||
++	    !strncmp(rdBootVar, "b2lsd0p", sizeof("b2lsd0p") - 1)) {
+ 		dev_t nativeRoot;
+ 		int error = b2l_ufs_root_device(&nativeRoot);
+ 		if (error) panic("B2L UFS: requested HFS root unavailable: %d", error);
+ 		char nativeName[32];
+-		snprintf(nativeName, sizeof(nativeName), "b2lufs0p%u", minor(nativeRoot));
+-		if (strcmp(rdBootVar, "b2l-system") && strcmp(rdBootVar, "b2l-userdata") &&
+-		    strcmp(rdBootVar, nativeName)) {
++		if (b2l_ufs_root_name(nativeRoot, nativeName, sizeof(nativeName))) {
++			panic("B2L UFS: selected root has no device name");
++		}
++		/* An alias must land on its own disk; a device name must match exactly. */
++		const bool onCard = !strncmp(nativeName, "b2lsd0p", sizeof("b2lsd0p") - 1);
++		if (!strcmp(rdBootVar, "b2l-sd") ? !onCard :
++		    (!strcmp(rdBootVar, "b2l-system") || !strcmp(rdBootVar, "b2l-userdata")) ? onCard :
++		    strcmp(rdBootVar, nativeName) != 0) {
+ 			panic("B2L UFS: rd names a device other than the selected validated root");
+ 		}
+ 		OSSafeReleaseNULL(matching);

@@ -190,16 +190,25 @@ static inline int b2l_sd_status(struct b2l_sd_io *io, uint32_t *status)
         B2L_SD_BLOCK_SIZE, status);
 }
 
-/* Clean, selected, idle and ready for the next data command. */
+/* Clean, selected, idle and ready for the next data command. A card may
+ * release the busy line a moment before it reports the transfer state again,
+ * so a card that is still finishing (data, receive or programming state, or
+ * not yet ready) is asked again until the busy deadline. An error bit, or any
+ * other state, is final. */
 static inline int b2l_sd_check(struct b2l_sd_io *io)
 {
-    uint32_t status = 0;
-    int error = b2l_sd_idle(io);
-    if (!error) error = b2l_sd_status(io, &status);
-    if (error) return error;
-    if ((status & B2L_SD_R1_ERRORS) || B2L_SD_R1_STATE(status) != B2L_SD_STATE_TRAN ||
-        !(status & B2L_SD_R1_READY)) return B2L_SD_CARD_ERROR;
-    return B2L_SD_OK;
+    uint64_t start = io->clock(io->context);
+    for (;;) {
+        uint32_t status = 0, state;
+        int error = b2l_sd_idle(io);
+        if (!error) error = b2l_sd_status(io, &status);
+        if (error) return error;
+        state = B2L_SD_R1_STATE(status);
+        if ((status & B2L_SD_R1_ERRORS) || state < B2L_SD_STATE_TRAN || state > 7U) return B2L_SD_CARD_ERROR;
+        if (state == B2L_SD_STATE_TRAN && (status & B2L_SD_R1_READY)) return B2L_SD_OK;
+        if (io->clock(io->context) - start >= io->busy_ticks) return B2L_SD_TIMEOUT;
+        io->pause(io->context);
+    }
 }
 
 /* Take the controller over exactly as firmware left it. Nothing is

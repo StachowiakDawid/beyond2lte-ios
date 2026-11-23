@@ -22,7 +22,8 @@ struct b2l_ufs_reader {
 	/* 0: every read is one block through scratch, as it always was.
 	 * Otherwise whole blocks at a block boundary are read straight into the
 	 * caller's buffer, at most this many bytes (and B2L_UFS_MAX_IO_BYTES) by
-	 * one command. Set only after b2l_ufs_read_batch_check() agreed. */
+	 * one command. Set for UFS only after b2l_ufs_read_batch_check() agreed; the SD
+	 * card sets it at start (512-byte blocks, one command each otherwise). */
 	uint32_t read_batch_bytes;
 };
 

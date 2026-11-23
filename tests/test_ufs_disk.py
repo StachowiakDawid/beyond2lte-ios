@@ -33,6 +33,11 @@ def main():
     dev_root = (Path(__file__).resolve().parent.parent / "xnu-overlay/bsd/dev"
                 if "--overlay" in sys.argv[2:] else xnu / "bsd/dev")
     source = (dev_root / "b2l_ufs_disk.c").read_text()
+    # The per-disk state is taken from the driver itself, not restated here.
+    begin = source.index("#define B2L_DISK_UFS 0U")
+    disk_types = source[begin:source.index("static LCK_GRP_DECLARE", begin)]
+    begin = source.index("static struct b2l_disk b2l_disks[B2L_DISK_UNITS] = {")
+    disk_table = source[begin:source.index("};", begin) + 3]
     pre = r'''
 #include <assert.h>
 #include <errno.h>
@@ -45,6 +50,7 @@ def main():
 #include <sys/fcntl.h>
 #include "b2l_ufs_core.h"
 #include "b2l_ufs_transport.h"
+#include "b2l_sd_transport.h"
 #ifndef FWRITE
 #define FWRITE 2
 #endif
@@ -79,12 +85,20 @@ struct uio { int64_t offset, resid; int rw; unsigned char *data; size_t cursor; 
 struct buf { dev_t dev; uint32_t count,resid; int flags,error,completed,mapped; int64_t blkno; unsigned char *data; };
 static unsigned held, read_calls, write_calls, sync_calls, map_calls, fault_call, fault_write_call;
 static int map_error, sync_error, move_error, move_calls, fault_move_call, b2l_ufs_disk_lock;
-static unsigned char image[256*4096], scratch[4096];
+static unsigned char image[256*4096], scratch[4096], sd_scratch[4096];
 static uint32_t bs=4096;
-static struct b2l_ufs_reader b2l_reader;
-static struct b2l_gpt b2l_partitions;
-static unsigned b2l_root_index, b2l_aux_cache_index;
-static uint64_t b2l_aux_cache_size;
+struct b2l_ufs_view { uint64_t base,size; uint32_t sector_size; int ready,writable; void *block_node,*char_node; };
+DISK_TYPES
+DISK_TABLE
+/* Every existing assertion below addresses the UFS disk, unit 0. */
+#define b2l_reader b2l_disks[B2L_DISK_UFS].reader
+#define b2l_partitions b2l_disks[B2L_DISK_UFS].partitions
+#define b2l_views b2l_disks[B2L_DISK_UFS].views
+#define b2l_root_index b2l_disks[B2L_DISK_UFS].root_index
+#define b2l_aux_cache_index b2l_disks[B2L_DISK_UFS].aux_cache_index
+#define b2l_aux_cache_size b2l_disks[B2L_DISK_UFS].aux_cache_size
+#define UFS (&b2l_disks[B2L_DISK_UFS])
+#define SD (&b2l_disks[B2L_DISK_SD])
 static int b2l_block_major = 42, b2l_char_major = 43;
 static const char *boot_rd;
 static int PE_parse_boot_argn(const char*name,void*out,size_t n){assert(!strcmp(name,"rd"));if(!boot_rd)return 0;assert(n);size_t len=strlen(boot_rd);if(len>=n)len=n-1;memcpy(out,boot_rd,len);((char*)out)[len]=0;return 1;}
@@ -92,14 +106,13 @@ static int PE_parse_boot_argn(const char*name,void*out,size_t n){assert(!strcmp(
 #define DEVFS_CHAR 2
 #define UID_ROOT 0
 #define GID_OPERATOR 5
-static unsigned published_mode[2][B2L_GPT_MAX_ENTRIES+1];
-static void*devfs_make_node(dev_t dev,int type,int uid,int gid,unsigned mode,const char*fmt,...){(void)fmt;assert(uid==UID_ROOT&&gid==GID_OPERATOR);assert(type==DEVFS_BLOCK||type==DEVFS_CHAR);published_mode[type-1][minor(dev)]=mode;return (void*)(uintptr_t)(minor(dev)+1);}
+static unsigned published_mode[2][1024];
+static char published_name[2][1024][24];
+static void*devfs_make_node(dev_t dev,int type,int uid,int gid,unsigned mode,const char*fmt,...){assert(uid==UID_ROOT&&gid==GID_OPERATOR);assert(type==DEVFS_BLOCK||type==DEVFS_CHAR);assert(minor(dev)<1024);published_mode[type-1][minor(dev)]=mode;va_list ap;va_start(ap,fmt);vsnprintf(published_name[type-1][minor(dev)],24,fmt,ap);va_end(ap);return (void*)(uintptr_t)(minor(dev)+1);}
 static void devfs_remove(void*node){assert(node);}
 static char last_log[512];
 static int host_printf(const char *fmt,...){va_list ap;va_start(ap,fmt);int n=vsnprintf(last_log,sizeof(last_log),fmt,ap);va_end(ap);return n;}
 #define printf host_printf
-struct b2l_ufs_view { uint64_t base,size; uint32_t sector_size; int ready,writable; void *block_node,*char_node; };
-static struct b2l_ufs_view b2l_views[B2L_GPT_MAX_ENTRIES+1];
 static void lck_mtx_lock(int *l){(void)l; assert(!held);held=1;}
 static void lck_mtx_unlock(int *l){(void)l;assert(held);held=0;}
 static dev_t buf_device(struct buf*b){return b->dev;}
@@ -149,9 +162,22 @@ static int media_write(uint64_t lba,uint32_t count,const void*in){
  memcpy(image+lba*bs,in,count*bs);return 0;
 }
 int b2l_ufs_transport_sync(void){assert(held);sync_calls++;return sync_error;}
-'''
+/* The card: 512-byte blocks over the same image, whole runs per call. */
+static unsigned sd_read_calls,sd_write_calls,sd_sync_calls,sd_last_count;
+static int sd_read(uint64_t lba,uint32_t count,void*out){
+ sd_read_calls++;sd_last_count=count;assert(count&&count<=128&&lba<2048&&count<=2048-lba);memcpy(out,image+lba*512,count*512);return 0;
+}
+static int sd_write(uint64_t lba,uint32_t count,const void*in){
+ sd_write_calls++;assert(count&&count<=128&&lba<2048&&count<=2048-lba);
+ assert(lba*512>=SD->reader.writable_base&&(lba+count)*512<=SD->reader.writable_base+SD->reader.writable_size);
+ memcpy(image+lba*512,in,count*512);return 0;
+}
+static int sd_sync(void){assert(held);sd_sync_calls++;return 0;}
+'''.replace("DISK_TYPES", disk_types).replace("DISK_TABLE", disk_table)
     bodies = "\n".join(function(source, name) for name in
-                         ("b2l_view", "b2l_open", "b2l_strategy", "b2l_write", "b2l_ioctl_common", "b2l_probe_selected", "b2l_ufs_root_device", "b2l_publish"))
+                         ("b2l_disk_of", "b2l_view", "b2l_minor", "b2l_open", "b2l_strategy", "b2l_write", "b2l_ioctl_common",
+                          "b2l_root_on_sd", "b2l_probe_selected", "b2l_root_holder", "b2l_root_disk", "b2l_ufs_root_device",
+                          "b2l_ufs_root_name", "b2l_publish"))
     post = r'''
 static void w32(unsigned char*p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(unsigned char)(n>>(8*i));}
 static void w64(unsigned char*p,uint64_t n){w32(p,(uint32_t)n);w32(p+4,(uint32_t)(n>>32));}
@@ -167,6 +193,7 @@ static void retable(void){
 static void fixture(uint32_t block_size){
  bs=block_size;read_calls=write_calls=sync_calls=fault_call=fault_write_call=map_calls=map_error=sync_error=move_error=move_calls=fault_move_call=held=0;memset(image,0,sizeof(image));
  b2l_reader=(struct b2l_ufs_reader){.block_count=256,.block_size=bs,.read=media_read,.scratch=scratch,.write=media_write};
+ UFS->sync=b2l_ufs_transport_sync;memset(&SD->reader,0,sizeof(SD->reader));SD->root_index=0;memset(SD->views,0,sizeof(SD->views));
  b2l_root_index=0;boot_rd=NULL;
  for(unsigned k=0;k<2;k++){
   unsigned char*h=image+(k?255:1)*bs;memcpy(h,"EFI PART",8);w32(h+8,0x10000);w32(h+12,92);
@@ -328,41 +355,41 @@ static void signature_tests(void){
  fixture(4096);assert(!b2l_gpt_read(&b2l_reader,&b2l_partitions));
  /* A partition named SYSTEM can really be the Android dynamic container. */
  unsigned char *magic=image+16*bs+4096;magic[0]=0x67;magic[1]=0x44;magic[2]=0x6c;magic[3]=0x61;
- b2l_probe_selected();assert(strstr(last_log,"SYSTEM p1")&&strstr(last_log,"container signature=Android LP geometry"));
+ b2l_probe_selected(UFS);assert(strstr(last_log,"SYSTEM p1")&&strstr(last_log,"container signature=Android LP geometry"));
  memset(magic,0,4);image[16*bs+1024]='H';image[16*bs+1025]='+';
- b2l_probe_selected();assert(strstr(last_log,"partition signature=HFS+/HFSX"));
+ b2l_probe_selected(UFS);assert(strstr(last_log,"partition signature=HFS+/HFSX"));
  image[16*bs+1024]=0;image[16*bs+1025]=0;image[16*bs+1080]=0x53;image[16*bs+1081]=0xef;
- b2l_probe_selected();assert(strstr(last_log,"signature=ext4-family"));
+ b2l_probe_selected(UFS);assert(strstr(last_log,"signature=ext4-family"));
  strcpy(b2l_partitions.partitions[1].name,"system");unsigned before=read_calls;
- b2l_probe_selected();assert(strstr(last_log,"matches=2")&&read_calls==before);
+ b2l_probe_selected(UFS);assert(strstr(last_log,"matches=2")&&read_calls==before);
  assert(!b2l_root_index&&!b2l_reader.writable_size);
  fixture(4096);assert(!b2l_gpt_read(&b2l_reader,&b2l_partitions));hfs_header(16,4);
- b2l_probe_selected();assert(b2l_root_index==1&&b2l_reader.writable_base==16*bs&&b2l_reader.writable_size==8*bs);
+ b2l_probe_selected(UFS);assert(b2l_root_index==1&&b2l_reader.writable_base==16*bs&&b2l_reader.writable_size==8*bs);
  /* SYSTEM is selected, not a separate super or the containing whole-LU alias. */
  assert(strstr(last_log,"SYSTEM read-write authorized"));
  memset(b2l_views,0,sizeof(b2l_views));b2l_views[1]=(struct b2l_ufs_view){.ready=1,.writable=1};
  dev_t dev=0;assert(!b2l_ufs_root_device(&dev)&&dev==makedev(42,1));
  b2l_views[1].writable=0;assert(b2l_ufs_root_device(&dev)==ENXIO);assert(b2l_ufs_root_device(NULL)==EINVAL);
  /* Invalid geometry and wrong HFS version do not grant any writes. */
- be32(image+16*bs+1024+44,UINT32_MAX);b2l_probe_selected();assert(!b2l_root_index&&!b2l_reader.writable_size);
- hfs_header(16,4);image[16*bs+1024+3]=5;b2l_probe_selected();assert(!b2l_root_index);
+ be32(image+16*bs+1024+44,UINT32_MAX);b2l_probe_selected(UFS);assert(!b2l_root_index&&!b2l_reader.writable_size);
+ hfs_header(16,4);image[16*bs+1024+3]=5;b2l_probe_selected(UFS);assert(!b2l_root_index);
  /* A uniquely named super is allowed only as the absence-of-SYSTEM fallback. */
  fixture(4096);assert(!b2l_gpt_read(&b2l_reader,&b2l_partitions));strcpy(b2l_partitions.partitions[0].name,"VENDOR");hfs_header(32,5);
- b2l_probe_selected();assert(b2l_root_index==2&&b2l_reader.writable_base==32*bs);
- strcpy(b2l_partitions.partitions[0].name,"super");before=read_calls;b2l_probe_selected();
+ b2l_probe_selected(UFS);assert(b2l_root_index==2&&b2l_reader.writable_base==32*bs);
+ strcpy(b2l_partitions.partitions[0].name,"super");before=read_calls;b2l_probe_selected(UFS);
  assert(!b2l_root_index&&!b2l_reader.writable_size&&read_calls==before);
 }
 static void userdata_selector_tests(void){
  fixture(4096);assert(!b2l_gpt_read(&b2l_reader,&b2l_partitions));
  strcpy(b2l_partitions.partitions[1].name,"UsErDaTa");hfs_header(16,4);hfs_header(32,5);
  /* Without an explicit USERDATA alias, the existing SYSTEM choice remains. */
- b2l_probe_selected();assert(b2l_root_index==1&&b2l_reader.writable_base==16*bs);
- boot_rd="b2l-system";b2l_probe_selected();assert(b2l_root_index==1);
+ b2l_probe_selected(UFS);assert(b2l_root_index==1&&b2l_reader.writable_base==16*bs);
+ boot_rd="b2l-system";b2l_probe_selected(UFS);assert(b2l_root_index==1);
  /* Both volumes are valid HFS. Only the explicitly selected USERDATA is writable. */
- boot_rd="b2l-userdata";b2l_probe_selected();assert(b2l_root_index==2&&b2l_reader.writable_base==32*bs&&b2l_reader.writable_size==16*bs);
+ boot_rd="b2l-userdata";b2l_probe_selected(UFS);assert(b2l_root_index==2&&b2l_reader.writable_base==32*bs&&b2l_reader.writable_size==16*bs);
  assert(strstr(last_log,"USERDATA read-write authorized"));
- memset(b2l_views,0,sizeof(b2l_views));assert(!b2l_publish(0,0,sizeof(image)));
- assert(!b2l_publish(1,16*bs,8*bs)&&!b2l_publish(2,32*bs,16*bs));
+ memset(b2l_views,0,sizeof(b2l_views));assert(!b2l_publish(UFS,0,0,sizeof(image)));
+ assert(!b2l_publish(UFS,1,16*bs,8*bs)&&!b2l_publish(UFS,2,32*bs,16*bs));
  assert(!b2l_views[0].writable&&!b2l_views[1].writable&&b2l_views[2].writable);
  assert(published_mode[0][0]==0400&&published_mode[1][0]==0400&&published_mode[0][1]==0400&&published_mode[1][1]==0400&&published_mode[0][2]==0600&&published_mode[1][2]==0600);
  dev_t root=0;assert(!b2l_ufs_root_device(&root)&&root==makedev(42,2));
@@ -374,18 +401,105 @@ static void userdata_selector_tests(void){
  before=write_calls;reads=read_calls;b=(struct buf){.dev=2,.count=512,.blkno=16*bs/512,.data=data};b2l_strategy(&b);assert(b.error==EINVAL&&b.resid==512&&write_calls==before&&read_calls==reads);
  size_t done=99;assert(b2l_ufs_write_view(&b2l_reader,16*bs,8*bs,0,sizeof(data),data,&done)==EROFS&&done==0&&write_calls==before&&read_calls==reads);
  /* USERDATA absence or ambiguity never falls back to the valid SYSTEM volume. */
- strcpy(b2l_partitions.partitions[1].name,"VENDOR");before=read_calls;b2l_probe_selected();assert(!b2l_root_index&&!b2l_reader.writable_size&&read_calls==before);
- strcpy(b2l_partitions.partitions[1].name,"userdata");strcpy(b2l_partitions.partitions[0].name,"USERDATA");before=read_calls;b2l_probe_selected();assert(!b2l_root_index&&!b2l_reader.writable_size&&read_calls==before);
- strcpy(b2l_partitions.partitions[0].name,"SYSTEM");image[32*bs+1024]='x';b2l_probe_selected();assert(!b2l_root_index&&!b2l_reader.writable_size);
- hfs_header(32,5);be32(image+32*bs+1024+44,UINT32_MAX);b2l_probe_selected();assert(!b2l_root_index&&!b2l_reader.writable_size);
+ strcpy(b2l_partitions.partitions[1].name,"VENDOR");before=read_calls;b2l_probe_selected(UFS);assert(!b2l_root_index&&!b2l_reader.writable_size&&read_calls==before);
+ strcpy(b2l_partitions.partitions[1].name,"userdata");strcpy(b2l_partitions.partitions[0].name,"USERDATA");before=read_calls;b2l_probe_selected(UFS);assert(!b2l_root_index&&!b2l_reader.writable_size&&read_calls==before);
+ strcpy(b2l_partitions.partitions[0].name,"SYSTEM");image[32*bs+1024]='x';b2l_probe_selected(UFS);assert(!b2l_root_index&&!b2l_reader.writable_size);
+ hfs_header(32,5);be32(image+32*bs+1024+44,UINT32_MAX);b2l_probe_selected(UFS);assert(!b2l_root_index&&!b2l_reader.writable_size);
 }
 static void auxiliary_view_test(void){
  fixture(4096);b2l_root_index=2;b2l_aux_cache_index=1;b2l_aux_cache_size=4096;
- assert(!b2l_publish(1,16*bs,8*bs));assert(b2l_views[1].size==4096&&!b2l_views[1].writable);
+ assert(!b2l_publish(UFS,1,16*bs,8*bs));assert(b2l_views[1].size==4096&&!b2l_views[1].writable);
  unsigned before=write_calls;unsigned char data[512]={0};struct buf b={.dev=1,.count=512,.data=data};
  b2l_strategy(&b);assert(b.error==EROFS&&before==write_calls);b2l_aux_cache_index=0;b2l_aux_cache_size=0;
 }
-int main(void){auxiliary_view_test();gpt_tests();read_tests();write_view_tests();strategy_tests();write_adapter_tests();signature_tests();userdata_selector_tests();puts("UFS GPT/SYSTEM/USERDATA selection, write boundaries, RMW, strategy and flush tests passed");return 0;}
+/* The card as a second disk: 512-byte blocks, same image, its own nodes. */
+static void sd_fixture(void){
+ fixture(512);SD->reader=(struct b2l_ufs_reader){.block_count=256,.block_size=512,.read=sd_read,.scratch=sd_scratch,.write=sd_write,.read_batch_bytes=65536};
+ SD->sync=sd_sync;sd_read_calls=sd_write_calls=sd_sync_calls=0;
+ assert(!b2l_gpt_read(&b2l_reader,&b2l_partitions));assert(!b2l_gpt_read(&SD->reader,&SD->partitions));
+ assert(SD->partitions.partition_count==2);strcpy(SD->partitions.partitions[1].name,"B2LRoot");
+ /* p1 SYSTEM at block 16 (8 blocks), p2 at block 32 (16 blocks); both valid HFS. */
+ hfs_header(16,4);be32(image+16*512+1024+44,8);hfs_header(32,5);be32(image+32*512+1024+44,16);
+}
+static void sd_disk_tests(void){
+ dev_t dev=0;char name[32];
+ /* Without an SD root argument the card is read-only and UFS is unchanged. */
+ sd_fixture();b2l_probe_selected(SD);
+ assert(!SD->root_index&&!SD->reader.writable_size&&strstr(last_log,"B2L SD: rd=(none) keeps the root off this disk"));
+ b2l_probe_selected(UFS);assert(b2l_root_index==1&&strstr(last_log,"B2L UFS: GPT SYSTEM p1")&&strstr(last_log,"SYSTEM read-write authorized"));
+ boot_rd="b2l-userdata";b2l_probe_selected(SD);assert(!SD->root_index&&!sd_write_calls);
+ boot_rd="b2lufs0p1";b2l_probe_selected(SD);assert(!SD->root_index);
+ /* rd=b2l-sd: the card's b2lroot is the only writable view anywhere. */
+ for(unsigned alias=0;alias<2;alias++){
+  sd_fixture();boot_rd=alias?"b2lsd0p2":"b2l-sd";
+  b2l_probe_selected(UFS);assert(!b2l_root_index&&!b2l_reader.writable_size&&strstr(last_log,"B2L UFS: rd=b2l")&&strstr(last_log,"keeps the root off this disk"));
+  b2l_probe_selected(SD);assert(SD->root_index==2&&SD->reader.writable_base==32*512&&SD->reader.writable_size==16*512);
+  assert(strstr(last_log,"B2L SD: GPT B2LRoot p2")&&strstr(last_log,"b2lroot read-write authorized"));
+  assert(b2l_root_holder()==SD&&b2l_ufs_root_device(&dev)==ENXIO);
+  memset(b2l_views,0,sizeof(b2l_views));
+  assert(!b2l_publish(UFS,0,0,256*512)&&!b2l_publish(UFS,1,16*512,8*512)&&!b2l_publish(UFS,2,32*512,16*512));
+  assert(!b2l_publish(SD,0,0,256*512)&&!b2l_publish(SD,1,16*512,8*512)&&!b2l_publish(SD,2,32*512,16*512));
+  assert(!strcmp(published_name[0][0],"b2lufs0")&&!strcmp(published_name[1][0],"rb2lufs0")&&!strcmp(published_name[0][2],"b2lufs0p2"));
+  assert(!strcmp(published_name[0][512],"b2lsd0")&&!strcmp(published_name[1][512],"rb2lsd0")&&!strcmp(published_name[0][514],"b2lsd0p2")&&!strcmp(published_name[1][513],"rb2lsd0p1"));
+  assert(published_mode[0][512]==0400&&published_mode[0][513]==0400&&published_mode[0][514]==0600&&published_mode[1][514]==0600&&published_mode[0][2]==0400);
+  assert(!b2l_ufs_root_device(&dev)&&dev==makedev(42,514));
+  assert(!b2l_ufs_root_name(dev,name,sizeof(name))&&!strcmp(name,"b2lsd0p2"));
+  assert(!b2l_ufs_root_name(makedev(42,25),name,sizeof(name))&&!strcmp(name,"b2lufs0p25"));
+  assert(b2l_ufs_root_name(makedev(42,512),name,sizeof(name))==EINVAL&&b2l_ufs_root_name(makedev(42,1024+1),name,sizeof(name))==EINVAL&&b2l_ufs_root_name(dev,NULL,0)==EINVAL);
+  /* Opens and writes: card root only. */
+  assert(!b2l_open(514,FWRITE,0,NULL)&&b2l_open(513,FWRITE,0,NULL)==EROFS&&b2l_open(512,FWRITE,0,NULL)==EROFS);
+  assert(b2l_open(0,FWRITE,0,NULL)==EROFS&&b2l_open(1,FWRITE,0,NULL)==EROFS&&b2l_open(2,FWRITE,0,NULL)==EROFS&&b2l_open(515,0,0,NULL)==ENXIO);
+  unsigned char data[1024];memset(data,0x5c,sizeof(data));unsigned ufs_writes=write_calls;
+  struct buf b={.dev=514,.count=1024,.blkno=2,.data=data};b2l_strategy(&b);
+  assert(b.completed&&!b.error&&!b.resid&&!memcmp(image+34*512,data,1024)&&sd_write_calls==1&&write_calls==ufs_writes);
+  b=(struct buf){.dev=514,.count=512,.blkno=16,.data=data};b2l_strategy(&b);assert(b.error==EINVAL&&sd_write_calls==1);
+  b=(struct buf){.dev=512,.count=512,.blkno=34,.data=data};b2l_strategy(&b);assert(b.error==EROFS&&sd_write_calls==1);
+  b=(struct buf){.dev=513,.count=512,.blkno=0,.data=data};b2l_strategy(&b);assert(b.error==EROFS&&sd_write_calls==1);
+  b=(struct buf){.dev=2,.count=512,.blkno=2,.data=data};b2l_strategy(&b);assert(b.error==EROFS&&write_calls==ufs_writes&&sd_write_calls==1);
+  /* Aligned reads reach the card as one run; UFS still reads block by block. */
+  unsigned char out[8192+2];memset(out,0xa5,sizeof(out));sd_read_calls=0;
+  b=(struct buf){.dev=512,.count=8192,.flags=B_READ,.blkno=4,.data=out+1};b2l_strategy(&b);
+  assert(!b.error&&!b.resid&&sd_read_calls==1&&sd_last_count==16&&!memcmp(out+1,image+4*512,8192)&&out[0]==0xa5&&out[8193]==0xa5);
+  unsigned before=read_calls;b=(struct buf){.dev=0,.count=8192,.flags=B_READ,.blkno=4,.data=out+1};b2l_strategy(&b);
+  assert(!b.error&&read_calls==before+16&&sd_read_calls==1);
+  /* Flush goes to the disk that owns the node. */
+  uint64_t value=0;assert(!b2l_ioctl_common(514,DKIOCSYNCHRONIZECACHE,NULL,0)&&sd_sync_calls==1&&!sync_calls);
+  assert(b2l_ioctl_common(513,DKIOCSYNCHRONIZECACHE,NULL,0)==EROFS&&b2l_ioctl_common(2,DKIOCSYNCHRONIZE,NULL,0)==EROFS&&sd_sync_calls==1&&!sync_calls);
+  assert(!b2l_ioctl_common(514,DKIOCGETPHYSICALBLOCKSIZE,(void*)&value,0)&&value==512);
+  value=0;assert(!b2l_ioctl_common(514,DKIOCGETBLOCKCOUNT,(void*)&value,0)&&value==16);
+  value=0;assert(!b2l_ioctl_common(514,DKIOCISWRITABLE,(void*)&value,0)&&value==1);
+  value=9;assert(!b2l_ioctl_common(512,DKIOCISWRITABLE,(void*)&value,0)&&value==0);
+  /* Character writes use the same authorization. */
+  struct uio u=make_uio(1,700,data);assert(!b2l_write(514,&u,0)&&!u.resid&&!memcmp(image+32*512+1,data,700));
+  u=make_uio(0,512,data);assert(b2l_write(513,&u,0)==EROFS&&b2l_write(1,&u,0)==EROFS);
+ }
+ /* No b2lroot, two of them, or a non-HFS one: nothing becomes writable, and
+  * the card never falls back to a partition called SYSTEM or userdata. */
+ sd_fixture();boot_rd="b2l-sd";strcpy(SD->partitions.partitions[1].name,"userdata");b2l_probe_selected(SD);
+ assert(!SD->root_index&&strstr(last_log,"B2L SD: b2lroot probe unavailable (matches=0)"));
+ sd_fixture();boot_rd="b2l-sd";strcpy(SD->partitions.partitions[0].name,"b2lroot");b2l_probe_selected(SD);
+ assert(!SD->root_index&&strstr(last_log,"matches=2"));
+ sd_fixture();boot_rd="b2l-sd";image[32*512+1024]='x';b2l_probe_selected(SD);assert(!SD->root_index&&!SD->reader.writable_size);
+ sd_fixture();boot_rd="b2l-sd";be32(image+32*512+1024+44,17);b2l_probe_selected(SD);assert(!SD->root_index&&strstr(last_log,"read-only"));
+ sd_fixture();boot_rd="b2l-sd";SD->reader.write=NULL;b2l_probe_selected(SD);assert(!SD->root_index);
+ b2l_probe_selected(UFS);assert(!b2l_root_index&&!b2l_root_holder()&&b2l_ufs_root_device(&dev)==ENXIO);
+}
+static void run_read_tests(void){
+ /* Opt-in whole-block runs: unaligned head and tail still go through scratch. */
+ sd_fixture();for(size_t i=0;i<sizeof(image);i++)image[i]=(unsigned char)(i*29+i/512);
+ unsigned char *out=malloc(70000+2);assert(out);memset(out,0xa5,70002);size_t done=0;
+ sd_read_calls=0;
+ assert(!b2l_ufs_read_bytes(&SD->reader,100,70000,out+1,&done)&&done==70000);
+ assert(!memcmp(out+1,image+100,70000)&&out[0]==0xa5&&out[70001]==0xa5);
+ /* 412-byte head, one full 128-block run, a 7-block run, 468-byte tail. */
+ assert(sd_read_calls==4);
+ sd_read_calls=0;assert(!b2l_ufs_read_bytes(&SD->reader,512,512,out,&done)&&done==512&&sd_read_calls==1&&sd_last_count==1);
+ SD->reader.read_batch_bytes=3*512;sd_read_calls=0;
+ assert(!b2l_ufs_read_bytes(&SD->reader,0,4096,out,&done)&&done==4096&&sd_read_calls==3&&!memcmp(out,image,4096));
+ assert(b2l_ufs_read_bytes(&SD->reader,255*512,1024,out,&done)==EINVAL&&done==0);
+ free(out);
+}
+int main(void){sd_disk_tests();run_read_tests();auxiliary_view_test();gpt_tests();read_tests();write_view_tests();strategy_tests();write_adapter_tests();signature_tests();userdata_selector_tests();puts("UFS and SD GPT/root selection, write boundaries, RMW, strategy and flush tests passed");return 0;}
 '''
     with tempfile.TemporaryDirectory(prefix="b2l-ufs-test-") as td:
         path = Path(td)

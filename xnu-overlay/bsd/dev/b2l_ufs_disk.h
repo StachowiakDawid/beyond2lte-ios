@@ -7,8 +7,11 @@ extern "C" {
 #endif
 /* Called once after BSD pseudo devices and before root discovery. */
 void b2l_ufs_disk_init(void);
-/* Only the selected unique HFS SYSTEM/USERDATA node can become a native root. */
+/* Only the selected unique HFS node can become a native root: SYSTEM or
+ * USERDATA on UFS, or b2lroot on the SD card when rd= names the card. */
 int b2l_ufs_root_device(dev_t *dev);
+/* "b2lufs0pN" or "b2lsd0pN" for a partition device of this driver. */
+int b2l_ufs_root_name(dev_t dev, char *name, size_t size);
 #ifdef __cplusplus
 }
 #endif

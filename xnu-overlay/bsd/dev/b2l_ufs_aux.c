@@ -31,6 +31,19 @@ int b2l_ufs_aux_layout(const struct b2l_gpt*g,unsigned root,uint32_t bs,uint64_t
  out->partition_base=base;out->partition_size=size;out->hfs_size=size-B2L_SYSTEM_LOG_BYTES;
  out->log_base=base+out->hfs_size;out->log_size=B2L_SYSTEM_LOG_BYTES;out->index=system->index;return 0;
 }
+int b2l_ufs_aux_layout_detached(const struct b2l_gpt*g,uint32_t bs,uint64_t capacity,struct b2l_ufs_aux_layout*out)
+{
+ if(out)memset(out,0,sizeof(*out));
+ if(!g||!out||bs<512||bs>4096||(bs&(bs-1))||g->partition_count>B2L_GPT_MAX_ENTRIES)return EINVAL;
+ const struct b2l_gpt_partition *system=NULL;unsigned found=0;
+ for(unsigned i=0;i<g->partition_count;i++)
+  if(b2l_gpt_label_equal(g->partitions[i].name,"system")){system=&g->partitions[i];found++;}
+ if(found!=1||!system->index||system->first_lba>UINT64_MAX/bs||system->block_count>UINT64_MAX/bs)return EINVAL;
+ uint64_t base=system->first_lba*bs,size=system->block_count*bs;
+ if(base>capacity||size>capacity-base||size<=B2L_SYSTEM_LOG_BYTES+1024*1024||size%4096)return EINVAL;
+ out->partition_base=base;out->partition_size=size;out->hfs_size=size-B2L_SYSTEM_LOG_BYTES;
+ out->log_base=base+out->hfs_size;out->log_size=B2L_SYSTEM_LOG_BYTES;out->index=system->index;return 0;
+}
 static int aux_hfs_one(const unsigned char*h,uint64_t expected)
 {
  if(!h||h[0]!='H'||!((h[1]=='+'&&h[2]==0&&h[3]==4)||(h[1]=='X'&&h[2]==0&&h[3]==5)))return EINVAL;

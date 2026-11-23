@@ -135,6 +135,7 @@ int main(void){
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
+#include <initializer_list>
 typedef int dev_t;
 #define minor(x) ((x)&0xffffff)
 #define major(x) (((x)>>24)&0xff)
@@ -144,6 +145,8 @@ typedef int dev_t;
 static int releases, helper_error;
 static dev_t chosen=(9<<24)|25;
 static int b2l_ufs_root_device(dev_t*out){if(helper_error)return helper_error;*out=chosen;return 0;}
+/* Same minor layout as the driver: unit above nine partition-index bits. */
+static int b2l_ufs_root_name(dev_t dev,char*out,size_t n){unsigned unit=minor(dev)>>9,index=minor(dev)&511;if(unit>1||!index)return EINVAL;std::snprintf(out,n,"%sp%u",unit?"b2lsd0":"b2lufs0",index);return 0;}
 static void strlcpy(char*out,const char*in,unsigned n){if(n){std::snprintf(out,n,"%s",in);}}
 static int select(const char *rdBootVar,char *rootName,unsigned rootNameSize,dev_t*root,unsigned*oflags){
 void *matching=(void*)1;
@@ -161,7 +164,15 @@ int main(){
  bool failed=false;try{select("b2lufs0p24",name,sizeof(name),&root,&flags);}catch(int){failed=true;}assert(failed);
  failed=false;helper_error=ENXIO;try{select("b2l-system",name,sizeof(name),&root,&flags);}catch(int){failed=true;}assert(failed);
  failed=false;try{select("b2l-userdata",name,sizeof(name),&root,&flags);}catch(int){failed=true;}assert(failed);
- std::puts("Actual native SYSTEM/USERDATA alias selection passed");
+ /* The card: its alias and its device name select it, nothing else does. */
+ helper_error=0;chosen=(9<<24)|(512+2);releases=0;
+ assert(select("b2l-sd",name,sizeof(name),&root,&flags)==1&&root==chosen&&flags==0&&!std::strcmp(name,"b2lsd0p2")&&releases==1);
+ assert(select("b2lsd0p2",name,sizeof(name),&root,&flags)==1&&!std::strcmp(name,"b2lsd0p2"));
+ for(const char*bad:{"b2lsd0p3","b2lufs0p2","b2l-system","b2l-userdata"}){failed=false;try{select(bad,name,sizeof(name),&root,&flags);}catch(int){failed=true;}assert(failed);}
+ chosen=(9<<24)|25;failed=false;try{select("b2l-sd",name,sizeof(name),&root,&flags);}catch(int){failed=true;}assert(failed);
+ failed=false;try{select("b2lsd0p25",name,sizeof(name),&root,&flags);}catch(int){failed=true;}assert(failed);
+ failed=false;helper_error=ENXIO;try{select("b2l-sd",name,sizeof(name),&root,&flags);}catch(int){failed=true;}assert(failed);
+ std::puts("Actual native SYSTEM/USERDATA/SD alias selection passed");
 }
 '''
             (path / 'native.cpp').write_text(cpp)

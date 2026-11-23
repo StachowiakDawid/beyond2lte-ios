@@ -6,11 +6,11 @@ import subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DEV = ROOT / 'xnu-overlay/bsd/dev'
 disk = (DEV / 'b2l_ufs_disk.c').read_text()
-enable = disk[disk.index('static void\nb2l_enable_read_batch(void)'):disk.index('void\nb2l_ufs_disk_init(void)')]
+enable = disk[disk.index('static void\nb2l_enable_read_batch(struct b2l_disk *d)'):disk.index('/* Whole-disk node, GPT and root probe')]
 # Off unless asked for, and switched on only by a clean check.
-assert 'enabled != 1' in enable and enable.count('b2l_reader.read_batch_bytes = ') == 1
-assert enable.index('if (!error) {') < enable.index('b2l_reader.read_batch_bytes = B2L_UFS_MAX_IO_BYTES;')
-assert disk.index('b2l_enable_read_batch();') < disk.index('b2l_probe_selected();\n\tlck_mtx_unlock')
+assert 'enabled != 1' in enable and enable.count('d->reader.read_batch_bytes = ') == 1
+assert enable.index('if (!error) {') < enable.index('d->reader.read_batch_bytes = B2L_UFS_MAX_IO_BYTES;')
+assert disk.index('b2l_enable_read_batch(d);') < disk.index('b2l_probe_selected(d);\n\tlck_mtx_unlock')
 TEST = r'''
 #include <assert.h>
 #include <errno.h>
