@@ -14,7 +14,12 @@ REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts/import-sd-firmware.py"
 DRIVER = "Silicon/Samsung/SamsungPkg/Drivers/MshcDxe"
 FILES = {
-    f"{DRIVER}/MshcDxe.c": "void Entry(void){\n    Instance->Signature              = MSHC_INSTANCE_SIGNATURE;\n}\n",
+    f"{DRIVER}/MshcDxe.c": ('#include "MshcDxe.h"\n'
+                           "UINT32 Tune(void){\n  if (Passed == 0) {\n    return 0;\n  }\n}\n"
+                           "EFI_STATUS Configure(void){\n  Status = MshcSetTiming (&Instance->Controller, "
+                           "Host->ClkSelTimingSdr104, MSHC_CLK_200M);\n}\n"
+                           "EFI_STATUS Detect(void){\n  return MshcConfigureCard (Instance);\n}\n"
+                           "void Entry(void){\n    Instance->Signature              = MSHC_INSTANCE_SIGNATURE;\n}\n"),
     f"{DRIVER}/MshcHost.c": ("VOID\nMshcInitDma (IN OUT MSHC_CONTROLLER *Ctrl)\n{\n"
                             "  UINT32     Security = MmioRead32 (Host->BaseAddress + MSHCI_MPSECURITY);\n\n"
                             "  Ctrl->DmaUsable = FALSE;\n\n  Probe ();\n}\n"
@@ -76,7 +81,14 @@ def main():
         assert ok.returncode == 0, ok.stderr
         after = snapshot(root)
         dxe = after[f"{DRIVER}/MshcDxe.c"]
-        assert dxe.count("Instance->SkipUhs                = TRUE;") == 1
+        assert dxe.count("Instance->SkipUhs                = TRUE;") == 1 and "SkipUhs                = FALSE" not in dxe
+        # The board library hears about every tuning run and the final mode.
+        assert dxe.index("VOID B2lSdNoteCard (") < dxe.index("UINT32 Tune(void)")
+        assert dxe.index("B2lSdNoteTuning (&Instance->Controller.Host, Passed);") < dxe.index("  if (Passed == 0) {")
+        assert ("  Status = MshcConfigureCard (Instance);\n  B2lSdNoteCard (&Instance->Controller.Host, Status, "
+                "Instance->CardInfo.SupportsUhs, Instance->CardInfo.BusAt1V8);\n  return Status;\n") in dxe
+        # High speed build: the SDR104 request is upstream's (never reached).
+        assert "Host->ClkSelTimingSdr104, MSHC_CLK_200M);" in dxe
         host = after[f"{DRIVER}/MshcHost.c"]
         assert "MmioRead32 (Host->BaseAddress + MSHCI_MPSECURITY)" not in host
         # Only the allocation routine returns early, before it probes anything.
@@ -96,6 +108,7 @@ def main():
             if source.name != "B2lSdPolicy.h":
                 assert after[f"{board}/{source.name}"] == source.read_text()
         assert "#define B2L_SD_PROBE_ONLY  0" in after[f"{board}/B2lSdPolicy.h"]
+        assert "#define B2L_SD_ENABLE_UHS  0" in after[f"{board}/B2lSdPolicy.h"]
         # Idempotent, and the probe switch goes both ways.
         assert run(root, upstream).returncode == 0 and snapshot(root) == after
         assert run(root, upstream, "--probe-only").returncode == 0
@@ -103,6 +116,18 @@ def main():
         assert "#define B2L_SD_PROBE_ONLY  1" in probe[f"{board}/B2lSdPolicy.h"]
         assert {k: v for k, v in probe.items() if not k.endswith("B2lSdPolicy.h")} == \
                {k: v for k, v in after.items() if not k.endswith("B2lSdPolicy.h")}
+        assert run(root, upstream).returncode == 0 and snapshot(root) == after
+        # UHS-I build: the voltage switch is allowed, SDR104 asks for 208 MHz,
+        # the board offers 1.8 V; nothing else differs, and it switches back.
+        assert run(root, upstream, "--uhs").returncode == 0
+        uhs = snapshot(root)
+        udxe = uhs[f"{DRIVER}/MshcDxe.c"]
+        assert "Instance->SkipUhs                = FALSE;" in udxe and "SkipUhs                = TRUE" not in udxe
+        assert "Host->ClkSelTimingSdr104, 208000000);" in udxe and "MSHC_CLK_200M" not in udxe
+        assert udxe.count("B2lSdNoteCard (&Instance") == 1 and udxe.count("B2lSdNoteTuning (&Instance") == 1
+        assert "#define B2L_SD_ENABLE_UHS  1" in uhs[f"{board}/B2lSdPolicy.h"]
+        assert {k for k in uhs if uhs[k] != after[k]} == {f"{DRIVER}/MshcDxe.c", f"{board}/B2lSdPolicy.h"}
+        assert run(root, upstream, "--uhs").returncode == 0 and snapshot(root) == uhs
         assert run(root, upstream).returncode == 0 and snapshot(root) == after
         # A changed anchor is refused before anything is written.
         target = root / "Platforms/Samsung/beyond2ltePkg/Include/APRIORI.inc"

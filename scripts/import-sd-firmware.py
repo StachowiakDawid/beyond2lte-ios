@@ -9,11 +9,16 @@ into the work tree's object store; scripts/setup-firmware-tree.sh does that),
 installs this repository's Exynos 9820 board library next to it and wires both
 into the beyond2lte platform. No upstream driver source is stored here.
 
-Two upstream lines are changed for the first bring-up, each at an exact
-anchor: the card is kept at 3.3 V class signalling (no UHS voltage switch),
-and the firmware driver uses programmed I/O (no DMA, and no read of the
-controller's security block). Run it again to switch --probe-only on or off;
-every edit is applied once. No device is accessed.
+Upstream lines are changed at exact anchors: the firmware driver uses
+programmed I/O (no DMA, and no read of the controller's security block); it
+reports its tuning runs and the bus mode it reached to the board library
+(B2lSdNoteTuning, B2lSdNoteCard: the record XnuLoader prints and hands to the
+kernel); and, unless --uhs is given, the card is kept at 3.3 V class
+signalling (no UHS voltage switch). With --uhs the voltage switch is allowed,
+the board library supplies 1.8 V, and SDR104 asks for its 208 MHz limit so
+that the board's divider lands on 201.5 MHz instead of half of it. Run it
+again to switch --probe-only or --uhs on or off; every edit is applied once.
+No device is accessed.
 """
 import argparse
 from pathlib import Path
@@ -51,12 +56,36 @@ def upstream(root, commit, path):
     return result.stdout.decode()
 
 
-def driver_policy(name, text):
+def driver_policy(name, text, uhs=False):
     if name == "MshcDxe.c":
         anchor = "    Instance->Signature              = MSHC_INSTANCE_SIGNATURE;\n"
+        if uhs:
+            text = once(text, anchor, anchor +
+                        f"    // {MARK}: UHS-I allowed; the board library supplies 1.8 V.\n"
+                        "    Instance->SkipUhs                = FALSE;\n", "UHS policy")
+            anchor = "Host->ClkSelTimingSdr104, MSHC_CLK_200M);"
+            text = once(text, anchor, "Host->ClkSelTimingSdr104, 208000000); "
+                        f"// {MARK}: SDR104 limit; the board divider gives 201.5 MHz", "SDR104 rate")
+        else:
+            text = once(text, anchor, anchor +
+                        f"    // {MARK}: 3.3 V class signalling only; no UHS voltage switch is attempted.\n"
+                        "    Instance->SkipUhs                = TRUE;\n", "UHS policy")
+        anchor = '#include "MshcDxe.h"\n'
         text = once(text, anchor, anchor +
-                    f"    // {MARK}: 3.3 V class signalling only; no UHS voltage switch is attempted.\n"
-                    "    Instance->SkipUhs                = TRUE;\n", "UHS policy")
+                    f"\n// {MARK}: outcome records kept by the board library (PlatformMshcLib).\n"
+                    "VOID B2lSdNoteTuning (IN MSHC_HOST *Host, IN UINT32 Passed);\n"
+                    "VOID B2lSdNoteCard (IN MSHC_HOST *Host, IN EFI_STATUS Status, IN BOOLEAN Offered, IN BOOLEAN At1V8);\n",
+                    "note prototypes")
+        anchor = "  if (Passed == 0) {\n"
+        text = once(text, anchor, f"  B2lSdNoteTuning (&Instance->Controller.Host, Passed); // {MARK}\n\n" + anchor,
+                    "tuning note")
+        anchor = "  return MshcConfigureCard (Instance);\n"
+        text = once(text, anchor,
+                    f"  // {MARK}: the board library records the mode and clock reached.\n"
+                    "  Status = MshcConfigureCard (Instance);\n"
+                    "  B2lSdNoteCard (&Instance->Controller.Host, Status, Instance->CardInfo.SupportsUhs, "
+                    "Instance->CardInfo.BusAt1V8);\n"
+                    "  return Status;\n", "card note")
     if name == "MshcHost.c":
         text = once(text, "  UINT32     Security = MmioRead32 (Host->BaseAddress + MSHCI_MPSECURITY);\n",
                     f"  UINT32     Security = 0; // {MARK}: the security block is not read.\n", "security block read")
@@ -76,6 +105,8 @@ def main():
     parser.add_argument("--upstream-commit", default=UPSTREAM_COMMIT)
     parser.add_argument("--probe-only", action="store_true",
                         help="Board library only prints clock, pin and regulator state; the slot is left untouched")
+    parser.add_argument("--uhs", action="store_true",
+                        help="Allow the UHS-I voltage switch (SDR104/SDR50 at 1.8 V); default: high speed at 3.3 V")
     args = parser.parse_args()
     root = args.mu.resolve()
     repo = Path(__file__).resolve().parents[1]
@@ -97,7 +128,8 @@ def main():
         # Compute every result before the first write.
         writes = {}
         for name in DRIVER_FILES:
-            writes[root / DRIVER / name] = driver_policy(name, upstream(root, args.upstream_commit, f"{DRIVER}/{name}"))
+            writes[root / DRIVER / name] = driver_policy(name, upstream(root, args.upstream_commit, f"{DRIVER}/{name}"),
+                                                         args.uhs)
         writes[root / BRIDGE] = upstream(root, args.upstream_commit, BRIDGE)
         for source in sorted(board_source.iterdir()):
             if source.is_file():
@@ -105,6 +137,8 @@ def main():
         policy = root / BOARD / "B2lSdPolicy.h"
         writes[policy] = once(writes[policy], "#define B2L_SD_PROBE_ONLY  0",
                               f"#define B2L_SD_PROBE_ONLY  {int(args.probe_only)}", "probe policy")
+        writes[policy] = once(writes[policy], "#define B2L_SD_ENABLE_UHS  0",
+                              f"#define B2L_SD_ENABLE_UHS  {int(args.uhs)}", "UHS policy")
         inf = "  SamsungPkg/Drivers/MshcDxe/MshcDxe.inf\n"
         anchor = "  SamsungPkg/Drivers/UfsDxe/UfsDxe.inf\n"
         writes[paths["samsung"]] = once(paths["samsung"].read_text(), anchor, anchor + inf, "SamsungPkg components")
@@ -132,7 +166,7 @@ def main():
         if not path.is_file() or path.read_text() != text:
             path.write_text(text)
     print(f"SD firmware support installed from Mu-Silicium {args.upstream_commit[:12]}"
-          f"{' (probe only)' if args.probe_only else ''}: {root}")
+          f"{' (probe only)' if args.probe_only else ''}{' (UHS-I)' if args.uhs else ' (high speed)'}: {root}")
     return 0
 
 

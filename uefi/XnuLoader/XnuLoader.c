@@ -318,6 +318,13 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
               R[2], R[3], R[4], R[5], R[6], R[7], R[8]);
         Print(L"B2L: SD supplies LDO15 %02x->%02x LDO2 %02x->%02x (2.8 V on is e8), power cycles %u\r\n",
               Dt.sd_report[40], Dt.sd_report[42], Dt.sd_report[41], Dt.sd_report[43], R[11]);
+        {
+            STATIC CONST CHAR16 *CONST Modes[] = { L"none", L"default-speed", L"high-speed", L"SDR50", L"SDR104" };
+            UINT8 Mode = Dt.sd_report[48];
+            Print(L"B2L: SD mode %s card clock %u Hz CLKSEL 0x%x UHS_REG 0x%x tuning pass 0x%02x runs %u LDO2-1.8V %02x (c0 = on at 1.8 V)\r\n",
+                  Mode < 5 ? Modes[Mode] : L"?", R[13], R[14], R[15], Dt.sd_report[49], Dt.sd_report[50],
+                  Dt.sd_report[51]);
+        }
         /* The probe build exists to be read off the screen: it changed
          * nothing and brought up no card, so there is nothing to boot. */
         if (R[4] & 1U) {

@@ -5,9 +5,12 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 : "${WORKSPACE:?Set WORKSPACE to the disposable prepared Mu-Silicium tree}"
 # B2L_ENABLE_SD=1 adds the microSD driver and the 9820 board library to the
 # firmware; B2L_ENABLE_SD=probe builds the read-only probe variant instead.
+# B2L_ENABLE_SD_UHS=1 lets the driver switch a UHS-I card to 1.8 V and SDR104
+# (fallback SDR50, then high speed); without it the card stays in high speed.
 if [[ "${B2L_ENABLE_SD:-0}" != 0 ]]; then
   sd_options=()
   if [[ "$B2L_ENABLE_SD" == probe ]]; then sd_options+=(--probe-only); fi
+  if [[ "${B2L_ENABLE_SD_UHS:-0}" == 1 ]]; then sd_options+=(--uhs); fi
   "${PYTHON_COMMAND:-python3}" "$repo_root/scripts/import-sd-firmware.py" \
     --mu "$WORKSPACE" ${sd_options[@]+"${sd_options[@]}"}
 fi

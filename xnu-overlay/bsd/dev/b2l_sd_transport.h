@@ -24,13 +24,23 @@ struct b2l_sd_handoff {
 };
 #define B2L_SD_HANDOFF_VERSION 1U
 /* /chosen "b2l,sd-firmware": the firmware board library's record of the slot
- * bring-up (uefi/S5E9820PlatformMshcLib/B2lSdReport.h), logged as is. */
+ * bring-up (uefi/S5E9820PlatformMshcLib/B2lSdReport.h, layout version 2),
+ * logged as is. */
 struct b2l_sd_firmware_report {
     uint32_t magic, version, stage, status, flags, pll_con0, mux, div, gpa1_dat, gpf1_con;
     uint8_t ldo15_before, ldo2_before, ldo15_after, ldo2_after;
     uint32_t power_cycles;
+    uint8_t mode, tuning_pass, tuning_runs, ldo2_uhs;
+    uint32_t card_clock_hz, clksel, uhs_reg;
 };
-_Static_assert(sizeof(struct b2l_sd_firmware_report) == 48, "firmware SD report layout");
+_Static_assert(sizeof(struct b2l_sd_firmware_report) == 64, "firmware SD report layout");
+#define B2L_SD_REPORT_VERSION 2U
+#define B2L_SD_MODE_SDR104 4U
+static inline const char *b2l_sd_mode_name(unsigned mode)
+{
+    static const char *const names[] = { "none", "default-speed", "high-speed", "SDR50", "SDR104" };
+    return mode < sizeof(names) / sizeof(names[0]) ? names[mode] : "unknown";
+}
 static inline int b2l_sd_handoff_valid(const struct b2l_sd_handoff *h)
 {
     return h && h->version == B2L_SD_HANDOFF_VERSION && h->block_size == 512U &&

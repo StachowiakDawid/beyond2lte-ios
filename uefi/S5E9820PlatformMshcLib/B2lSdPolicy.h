@@ -15,4 +15,11 @@
 //
 #define B2L_SD_PROBE_ONLY  0
 
+//
+// 1: offer 1.8 V signalling, so that MshcDxe may switch a UHS-I card to
+// SDR104 (tuned, 201.5 MHz) or SDR50 (67 MHz) instead of high speed.
+// 0: the bus supply stays at 2.8 V and a request for 1.8 V is refused.
+//
+#define B2L_SD_ENABLE_UHS  0
+
 #endif /* _B2L_SD_POLICY_H_ */

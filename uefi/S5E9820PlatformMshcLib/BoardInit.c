@@ -17,8 +17,11 @@
      GPIO and regulator protocols cannot set a drive strength, a 4-bit pull
      value or an LDO voltage.
 
-  First bring-up policy: 3.3 V class signalling only (the bus supply stays at
-  2.8 V; a request for 1.8 V is refused), no hardware clock gating change.
+  Signalling: 3.3 V class from the 2.8 V bus supply. With B2L_SD_ENABLE_UHS
+  the bus supply (LDO2) also goes to 1.8 V when MshcDxe switches a UHS-I card
+  (CMD11), so the card can run SDR104 or SDR50; without it a request for
+  1.8 V is refused and the card stays in high speed. No hardware clock gating
+  change either way.
 **/
 
 #include <Uefi.h>
@@ -72,9 +75,11 @@ MshcReportCreate (VOID)
 
   mReport->Magic       = B2L_SD_REPORT_MAGIC;
   mReport->Version     = B2L_SD_REPORT_VERSION;
-  mReport->Flags       = B2L_SD_PROBE_ONLY ? B2L_SD_FLAG_PROBE_ONLY : 0;
+  mReport->Flags       = (B2L_SD_PROBE_ONLY ? B2L_SD_FLAG_PROBE_ONLY : 0) |
+                         (B2L_SD_ENABLE_UHS ? B2L_SD_FLAG_UHS_BUILD : 0);
   mReport->Ldo15Before = mReport->Ldo2Before = 0xFF;
   mReport->Ldo15After  = mReport->Ldo2After  = 0xFF;
+  mReport->Ldo2Uhs     = 0xFF;
 }
 
 STATIC
@@ -114,21 +119,28 @@ MshcLdoRead (
 }
 
 /**
-  Sets one LDO to 2.8 V and switches it on or off, then reads it back.
+  Sets one LDO to a Voltage Selector and switches it on or off, then reads it
+  back. Value receives what was read, 0xFF if nothing could be read.
 **/
 STATIC
 EFI_STATUS
-MshcLdoSet (
-  IN UINT8   Ldo,
-  IN BOOLEAN Enable)
+MshcLdoSetTo (
+  IN  UINT8   Ldo,
+  IN  UINT8   Selector,
+  IN  BOOLEAN Enable,
+  OUT UINT8  *ReadBack OPTIONAL)
 {
   EFI_STATUS Status;
-  UINT8      Wanted = S2MPS19_LDO_VSEL_2V8 | (Enable ? S2MPS19_LDO_ON : 0);
-  UINT8      Value  = 0;
+  UINT8      Wanted = (Selector & S2MPS19_LDO_VSEL_MASK) | (Enable ? S2MPS19_LDO_ON : 0);
+  UINT8      Value  = 0xFF;
 
   Status = mSpeedyProtocol->Write (S2MPS19_SPEEDY_BUS, S2MPS19_PM_SLAVE, S2MPS19_LDO_CTRL (Ldo), Wanted);
   if (!EFI_ERROR (Status)) {
     Status = MshcLdoRead (Ldo, &Value);
+  }
+
+  if (ReadBack != NULL) {
+    *ReadBack = EFI_ERROR (Status) ? 0xFF : Value;
   }
 
   if (EFI_ERROR (Status)) {
@@ -142,6 +154,18 @@ MshcLdoSet (
   }
 
   return EFI_SUCCESS;
+}
+
+/**
+  Sets one LDO to 2.8 V and switches it on or off, then reads it back.
+**/
+STATIC
+EFI_STATUS
+MshcLdoSet (
+  IN UINT8   Ldo,
+  IN BOOLEAN Enable)
+{
+  return MshcLdoSetTo (Ldo, S2MPS19_LDO_VSEL_2V8, Enable, NULL);
 }
 
 STATIC
@@ -231,7 +255,10 @@ MshcBoardSetCiuClock (
 
   //
   // The Ratio is Rounded up so that the Card Clock never Exceeds the Request:
-  // 806 MHz gives 40.3 MHz for High Speed and 22.4 MHz for Default Speed.
+  // 806 MHz gives 40.3 MHz for High Speed, 22.4 MHz for Default Speed and
+  // 67.2 MHz for SDR50 (100 MHz asked). For SDR104 the importer makes MshcDxe
+  // ask for the mode's 208 MHz limit, which gives 806 MHz / 4 = 201.5 MHz,
+  // the rate Linux runs (it asks for 202 MHz for the same reason).
   //
   Wanted = (Frequency < MSHC_CCLKIN_MIN) ? MSHC_CCLKIN_MIN : Frequency;
   Step   = Wanted * (Host->ClkSelDivider + 1);
@@ -347,7 +374,34 @@ MshcBoardSetVoltage (
     return MshcLdoSet (SD_LDO_VQMMC, TRUE);
   }
 
-  DEBUG ((EFI_D_ERROR, "%a: %u mV is not Offered in this Bring-Up.\n", __FUNCTION__, Millivolts));
+  if (Millivolts == 1800 && B2L_SD_ENABLE_UHS) {
+    UINT8      Value = 0xFF;
+    EFI_STATUS Status;
+
+    //
+    // Only the Bus Supply moves; the Card Supply (LDO15) stays at 2.8 V. The
+    // Caller has stopped the Card Clock and Waits 10 ms before it Restarts
+    // it; the LDO slews at 12 mV/us (Linux regulator-ramp-delay), so 1 V
+    // takes under 0.1 ms.
+    //
+    Status = MshcLdoSetTo (SD_LDO_VQMMC, S2MPS19_LDO_VSEL_1V8, TRUE, &Value);
+
+    if (mReport != NULL) {
+      mReport->Ldo2Uhs = Value;
+
+      if (EFI_ERROR (Status)) {
+        mReport->Flags |= B2L_SD_FLAG_1V8_REFUSED;
+      }
+    }
+
+    return Status;
+  }
+
+  DEBUG ((EFI_D_ERROR, "%a: %u mV is not Offered in this Build.\n", __FUNCTION__, Millivolts));
+
+  if (mReport != NULL && Millivolts == 1800) {
+    mReport->Flags |= B2L_SD_FLAG_1V8_REFUSED;
+  }
 
   return EFI_UNSUPPORTED;
 }
@@ -367,12 +421,94 @@ MshcBoardPowerCycle (IN OUT MSHC_HOST *Host)
     mReport->PowerCycles++;
   }
 
+  // Off at 2.8 V: a Bus Supply left at 1.8 V by a Failed Switch goes back
+  // to the 3.3 V Class Setting before anything is Powered again.
   MshcLdoSet (SD_LDO_VQMMC, FALSE);
   MshcLdoSet (SD_LDO_VMMC, FALSE);
 
   gBS->Stall (50000);
 
   return MshcPowerOn ();
+}
+
+/**
+  Called by MshcDxe (import-sd-firmware.py adds the Calls) after every CMD19
+  Tuning Run with one Bit per Sample Phase that Read the Pattern Correctly.
+**/
+VOID
+B2lSdNoteTuning (
+  IN MSHC_HOST *Host,
+  IN UINT32     Passed)
+{
+  (VOID)Host;
+
+  if (mReport != NULL) {
+    mReport->TuningPass = (UINT8)Passed;
+    mReport->TuningRuns++;
+  }
+}
+
+/**
+  Called by MshcDxe when it has Finished Configuring a Card, with the Outcome.
+  Records the Bus Mode and the Card Clock; at SDR104 also sets the Card Read
+  Threshold to one Block, as Linux does for every SDR104 Read.
+**/
+VOID
+B2lSdNoteCard (
+  IN MSHC_HOST  *Host,
+  IN EFI_STATUS  Status,
+  IN BOOLEAN     Offered,
+  IN BOOLEAN     At1V8)
+{
+  UINT32 ClkDiv;
+  UINT32 Clock;
+
+  if (mReport == NULL || Host == NULL) {
+    return;
+  }
+
+  ClkDiv = MmioRead32 (Host->BaseAddress + MSHC_REG_CLKDIV) & 0xFF;
+  Clock  = (UINT32)(Host->CiuClockHz / (Host->ClkSelDivider + 1));
+
+  if (ClkDiv != 0) {
+    Clock /= 2 * ClkDiv;
+  }
+
+  mReport->CardClockHz = Clock;
+  mReport->ClkSel      = MmioRead32 (Host->BaseAddress + Host->ClkSelOffset);
+  mReport->UhsReg      = MmioRead32 (Host->BaseAddress + MSHC_REG_UHS);
+
+  if (Offered) {
+    mReport->Flags |= B2L_SD_FLAG_S18A;
+  }
+
+  if (EFI_ERROR (Status)) {
+    mReport->Mode = B2L_SD_MODE_NONE;
+    if (mReport->Status == 0) {
+      mReport->Status = (UINT32)Status;
+    }
+    return;
+  }
+
+  if (At1V8) {
+    mReport->Flags |= B2L_SD_FLAG_BUS_1V8;
+    mReport->Mode   = (Clock > 110000000) ? B2L_SD_MODE_SDR104 : B2L_SD_MODE_SDR50;
+  } else {
+    mReport->Mode   = (Clock > 26000000) ? B2L_SD_MODE_HS : B2L_SD_MODE_DS;
+  }
+
+  if ((MmioRead32 (Host->BaseAddress + MSHC_REG_VERID) & 0xFFFF) < MSHC_VERID_240A) {
+    return;
+  }
+
+  if (mReport->Mode == B2L_SD_MODE_SDR104) {
+    MmioWrite32 (Host->BaseAddress + MSHC_REG_CDTHRCTL, MSHC_CDTHRCTL_READ_512);
+    mReport->Flags |= B2L_SD_FLAG_READ_THRESHOLD;
+  } else if (mReport->Flags & B2L_SD_FLAG_READ_THRESHOLD) {
+    // A later Identification (after a Power Cycle) ended below SDR104.
+    MmioWrite32 (Host->BaseAddress + MSHC_REG_CDTHRCTL, 0);
+    mReport->Flags &= ~(UINT32)B2L_SD_FLAG_READ_THRESHOLD;
+  }
 }
 
 UINTN

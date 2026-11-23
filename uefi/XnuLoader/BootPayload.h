@@ -17,11 +17,13 @@ EFI_STATUS B2lGetBootUfsLun(UINT32 *Lun);
 // RootIsHfs tells whether that partition starts with an HFS+/HFSX volume.
 // Read-only; NOT_FOUND leaves the card alone for the rest of the boot.
 EFI_STATUS B2lFindSdCard(UINT64 *Blocks, BOOLEAN *RootIsHfs);
-// The 48-byte record the SD board library leaves in a configuration table
-// (B2lSdReport.h in uefi/S5E9820PlatformMshcLib). NOT_FOUND: firmware built
-// without SD support. Words: magic, version, stage, status, flags, PLL_CON0,
-// mux, divider, GPA1 DAT, GPF1 CON; then four LDO bytes and a power-cycle count.
-#define B2L_SD_REPORT_BYTES 48U
+// The 64-byte record (layout version 2) the SD board library leaves in a
+// configuration table (B2lSdReport.h in uefi/S5E9820PlatformMshcLib).
+// NOT_FOUND: firmware built without SD support. Words: magic, version, stage,
+// status, flags, PLL_CON0, mux, divider, GPA1 DAT, GPF1 CON; four LDO bytes; a
+// power-cycle count; mode, tuning pass mask, tuning runs, LDO2 byte after the
+// 1.8 V write; card clock in Hz; final CLKSEL; final UHS_REG.
+#define B2L_SD_REPORT_BYTES 64U
 EFI_STATUS B2lSdFirmwareReport(UINT8 Report[B2L_SD_REPORT_BYTES]);
 // Byte reader over that b2lroot partition after a successful B2lFindSdCard.
 EFI_STATUS B2lSdRootDisk(VOID **DiskIo, UINT32 *MediaId, UINT64 *Bytes);

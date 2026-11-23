@@ -19,7 +19,7 @@ struct b2l_dt_config {
     b2l_u64 sd_blocks;
     /* The firmware board library's own record of the slot bring-up, passed
      * through unchanged for the kernel log; has_sd_report: 0 if absent. */
-    unsigned char sd_report[48];
+    unsigned char sd_report[64];
     b2l_u32 has_sd_report;
     unsigned char random_seed[B2L_SEED_BYTES];
     unsigned char wifi_mac[B2L_WIFI_MAC_BYTES];

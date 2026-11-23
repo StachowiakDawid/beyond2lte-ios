@@ -170,7 +170,7 @@ int main(void)
     assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
     {
         const unsigned char *at=memmem(small,used,"b2l,sd-firmware",16);
-        assert(at && read32(at+32)==48 && !memcmp(at+36,c.sd_report,48));
+        assert(at && read32(at+32)==64 && !memcmp(at+36,c.sd_report,64));
     }
     c.has_sd_report=0;assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
     for(size_t capacity=0;capacity<used;++capacity) {

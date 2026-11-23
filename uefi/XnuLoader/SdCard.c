@@ -19,8 +19,8 @@ EFI_STATUS B2lSdFirmwareReport(UINT8 Report[B2L_SD_REPORT_BYTES]) {
   for (UINTN Index = 0; Index < gST->NumberOfTableEntries; Index++) {
     CONST UINT32 *Words = gST->ConfigurationTable[Index].VendorTable;
     if (!CompareGuid(&gST->ConfigurationTable[Index].VendorGuid, &Guid) || Words == NULL) continue;
-    // "B2SD", layout version 1.
-    if (Words[0] != 0x44533242 || Words[1] != 1) return EFI_INCOMPATIBLE_VERSION;
+    // "B2SD", layout version 2.
+    if (Words[0] != 0x44533242 || Words[1] != 2) return EFI_INCOMPATIBLE_VERSION;
     CopyMem(Report, Words, B2L_SD_REPORT_BYTES);
     return EFI_SUCCESS;
   }
