@@ -173,6 +173,8 @@ b2l_mali_clear_job(void *page, uint64_t page_va, uint64_t rt_va, uint32_t width,
 	(3ull | (1ull << 6) | (1ull << 10) | (1ull << 54)) /* RW, AF, no execute */
 #define B2L_MALI_PT_EXECUTE        (1ull << 54)       /* clear this for shaders */
 #define B2L_MALI_PT_ADDRESS        0x0000fffffffff000ull
+/* The translation tables cover 48 bits of GPU address. */
+#define B2L_MALI_VA_BITS           48u
 
 struct b2l_mali_pt {
 	uint64_t *tables;
@@ -391,6 +393,18 @@ b2l_mali_flush_region(const struct b2l_mali_io *io, uint64_t va, unsigned log2_b
 	}
 	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_COMMAND, B2L_MALI_AS_CMD_FLUSH_PT);
 	return b2l_mali_wait(io, B2L_MALI_AS0 + B2L_MALI_AS_STATUS, B2L_MALI_AS_ACTIVE, 0, 100000);
+}
+
+/*
+ * Drop every GPU TLB entry of address space 0. Powering the cores down does
+ * not empty the TLB, and b2l_mali_flush_region() cannot run while they are
+ * off, so entries for pages unmapped meanwhile would survive the next
+ * power-up. The GPU must be idle.
+ */
+static inline int
+b2l_mali_flush_all(const struct b2l_mali_io *io)
+{
+	return b2l_mali_flush_region(io, 0, B2L_MALI_VA_BITS);
 }
 
 /*

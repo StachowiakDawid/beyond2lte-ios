@@ -205,8 +205,13 @@ class B2LMali : public IOService {
 	 * existed:
 	 *   b2l_gpu_idle_ms    time without a job before the cores go off. At a
 	 *                      few frames a second 50 ms makes nearly every frame
-	 *                      pay a power-up and a clock change. */
-	uint32_t idleMS, powerUps;
+	 *                      pay a power-up and a clock change.
+	 *   b2l_gpu_as_flush=1 drop the whole GPU TLB after each power-up.
+	 *                      evictSlot() can only flush while the cores are on,
+	 *                      so a slot evicted while they were off could leave
+	 *                      a stale translation for the next draw. */
+	uint32_t idleMS, powerUps, flushFailures;
+	bool flushOnPowerUp;
 	uint64_t powerUpNS;
 
 	/* ACPM; also under runtimeLock. */
@@ -715,13 +720,16 @@ B2LMali::runtimeBegin()
 	    !b2l_mali_pt_init(&pt, (uint64_t *)runtimeTables->getBytesNoCopy(), tables_pa, B2L_RT_TABLES)) {
 		return false;
 	}
+	uint32_t flush = 0;
 	idleMS = B2L_RT_IDLE_MS;
 	PE_parse_boot_argn("b2l_gpu_idle_ms", &idleMS, sizeof(idleMS));
 	if (idleMS < B2L_RT_IDLE_MS_MIN) idleMS = B2L_RT_IDLE_MS_MIN;
 	if (idleMS > B2L_RT_IDLE_MS_MAX) idleMS = B2L_RT_IDLE_MS_MAX;
-	powerUps = 0;
+	PE_parse_boot_argn("b2l_gpu_as_flush", &flush, sizeof(flush));
+	flushOnPowerUp = flush == 1;
+	powerUps = flushFailures = 0;
 	powerUpNS = 0;
-	b2l_diag_record("B2L GPU: runtime options idle_ms=%u\n", idleMS);
+	b2l_diag_record("B2L GPU: runtime options idle_ms=%u as_flush=%d\n", idleMS, flushOnPowerUp);
 	if (!mapMemory(runtimeHeap, B2L_RT_HEAP_VA, B2L_RT_HEAP_BYTES, false)) {
 		return false;
 	}
@@ -1133,6 +1141,15 @@ B2LMali::coresUp()
 	if (b2l_mali_power_on(&io) != NULL || !b2l_mali_set_as0(&io, pt.tables_pa)) {
 		b2l_mali_power_off(&io);
 		return false;
+	}
+	/* Nothing has run since power-on, so the GPU is idle as the flush needs.
+	 * A flush that does not complete is reported and not repeated: the
+	 * translations themselves are valid either way. */
+	if (flushOnPowerUp && !b2l_mali_flush_all(&io)) {
+		flushOnPowerUp = false;
+		flushFailures++;
+		b2l_diag_record("B2L GPU: whole-space TLB flush did not complete (AS status 0x%x); off for this client\n",
+		    b2l_mali_r(&io, B2L_MALI_AS0 + B2L_MALI_AS_STATUS));
 	}
 	coresOn = true;
 	powerUps++;

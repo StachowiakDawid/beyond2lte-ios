@@ -28,7 +28,7 @@ static uint8_t *pa_ptr(uint64_t pa) {
 struct gpu {
  uint32_t regs[0x5000 / 4], l2, tiler, shader, irq, job_irq, reset_seen, jobs, tiler_jobs;
  uint64_t transtab; int as_valid, hang, fault_va, ignore_reset, ignore_shader;
- uint32_t reads_before_ready;
+ uint32_t reads_before_ready, locks, flushes; uint64_t locked;
 } g;
 static int walk(uint64_t va, uint64_t *pa, int write) {
  uint64_t table = g.transtab;
@@ -110,6 +110,12 @@ static void w(void *c, uint32_t o, uint32_t v) {
  case B2L_MALI_TILER_PWROFF: assert(!g.shader); g.tiler &= ~v; break;
  case B2L_MALI_L2_PWROFF: assert(!g.shader && !g.tiler); g.l2 &= ~v; break;
  case B2L_MALI_AS0 + B2L_MALI_AS_COMMAND:
+  if (v == B2L_MALI_AS_CMD_LOCK) {
+   g.locked = g.regs[(B2L_MALI_AS0 + B2L_MALI_AS_LOCKADDR_LO) / 4] |
+    ((uint64_t)g.regs[(B2L_MALI_AS0 + B2L_MALI_AS_LOCKADDR_HI) / 4] << 32);
+   g.locks++; break;
+  }
+  if (v == B2L_MALI_AS_CMD_FLUSH_PT) { assert(g.locks == g.flushes + 1); g.flushes++; break; }
   assert(v == B2L_MALI_AS_CMD_UPDATE);
   assert((g.regs[(B2L_MALI_AS0 + B2L_MALI_AS_TRANSCFG_LO) / 4] & 15) == 6);
   g.transtab = g.regs[(B2L_MALI_AS0 + B2L_MALI_AS_TRANSTAB_LO) / 4] |
@@ -200,6 +206,12 @@ int main(void) {
  { uint32_t v; assert(gpu_read(RT + S * H, &v, 4)); assert(v == 0x5aa55aa5); }
  assert(g.jobs == 1);
 
+ /* TLB flushes: a region is locked, then flushed; the whole space is region 0
+  * with the 48-bit size code, and leaves the address space usable. */
+ assert(b2l_mali_flush_region(&io, RT + 0x123000, 21) && g.locks == 1 && g.flushes == 1);
+ assert(g.locked == ((RT & ~0x1fffffull) | 20));
+ assert(b2l_mali_flush_all(&io) && g.locks == 2 && g.flushes == 2 && g.locked == 47);
+ assert(b2l_mali_run_job(&io, B2L_MALI_SLOT_FRAGMENT, JOB, 1000) == 1 && g.jobs == 2);
  /* A job that reads an unmapped address reports the JS_STATUS fault. */
  assert(b2l_mali_run_job(&io, B2L_MALI_SLOT_FRAGMENT, 0x30000000, 1000) == 0x42);
  /* The tiler slot reports through its own interrupt bits. */
