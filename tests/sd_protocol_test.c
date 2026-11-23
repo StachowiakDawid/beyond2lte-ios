@@ -3,7 +3,13 @@
  * host and a block-addressed card. The model is synthetic: no register dump,
  * card identity or sector content comes from a device. It encodes the
  * controller behaviour the data path relies on, so it shows that the code is
- * consistent with those assumptions, not that the hardware agrees. */
+ * consistent with those assumptions, not that the hardware agrees.
+ *
+ * The IDMAC part of the model reads its descriptors from, and moves data
+ * to and from, a "memory" that the CPU only reaches through a write-back
+ * cache with 64-byte lines and no coherency: lines the CPU changed reach the
+ * memory only when cleaned (a whole dirty line at a time), and the CPU sees
+ * what the engine wrote only after an invalidate. */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +37,67 @@ static struct model {
     unsigned commands, stops, status_queries, fifo_resets, ctrl_resets, clock_updates;
     uint64_t now;
     int phase;
+    /* IDMAC. */
+    uint64_t dbaddr, desc;      /* ring base, descriptor in use */
+    uint32_t desc_offset, idsts, chained;
+    int dma_cmd, engine_done, poll_demanded;
+    unsigned dma_resets, idmac_resets, dma_commands;
+    /* DMA faults: fatal bus error after this many items; RI/TI never latched. */
+    unsigned fbe_at, fbe_times;
+    int no_status_latch;
+    uint32_t inherited_thld;
+    int reset_clears_thld;
 } m;
+
+/* ---- Memory behind a non-coherent write-back cache ---------------------- */
+#define ARENA (4096U + 131072U)
+#define ARENA_PA 0x880000000ULL
+#define LINE 64U
+static _Alignas(4096) unsigned char cpu[ARENA];   /* what the CPU reads and writes */
+static unsigned char dram[ARENA], synced[ARENA]; /* memory; cpu as last synced */
+static unsigned cleans, flushes;
+static size_t arena_index(const void *va) { size_t i = (size_t)((const unsigned char *)va - cpu); assert(i < ARENA); return i; }
+static size_t pa_index(uint64_t pa) { assert(pa >= ARENA_PA && pa - ARENA_PA < ARENA); return (size_t)(pa - ARENA_PA); }
+static void cache_range(const void *va, size_t bytes, size_t *first, size_t *end)
+{
+    *first = arena_index(va) / LINE * LINE;
+    *end = (arena_index(va) + bytes + LINE - 1) / LINE * LINE;
+    assert(*end <= ARENA);
+}
+/* Write back lines that differ from their last synced state. */
+static void write_back(size_t first, size_t end)
+{
+    for (size_t line = first; line < end; line += LINE)
+        if (memcmp(cpu + line, synced + line, LINE)) {
+            memcpy(dram + line, cpu + line, LINE);
+            memcpy(synced + line, cpu + line, LINE);
+        }
+}
+/* The data path cleans only what it has just stored (the descriptors it
+ * built, the data it copied in), and a store dirties a line even when it
+ * writes the value the line already held, so every line of the range goes
+ * back to memory. */
+static void mock_clean(void *context, void *va, size_t bytes)
+{
+    size_t first, end;
+    (void)context; cleans++;
+    cache_range(va, bytes, &first, &end);
+    memcpy(dram + first, cpu + first, end - first);
+    memcpy(synced + first, cpu + first, end - first);
+}
+/* Clean (only lines changed since they were last synced) and invalidate. */
+static void mock_flush(void *context, void *va, size_t bytes)
+{
+    size_t first, end;
+    (void)context; flushes++;
+    cache_range(va, bytes, &first, &end);
+    write_back(first, end);
+    memcpy(cpu + first, dram + first, end - first);
+    memcpy(synced + first, dram + first, end - first);
+}
+static void mock_no_op(void *context, void *va, size_t bytes) { (void)context; (void)va; (void)bytes; }
+static void dram_read(uint64_t pa, void *out, size_t n) { size_t i = pa_index(pa); assert(i + n <= ARENA); memcpy(out, dram + i, n); }
+static void dram_write(uint64_t pa, const void *in, size_t n) { size_t i = pa_index(pa); assert(i + n <= ARENA); memcpy(dram + i, in, n); }
 
 static uint32_t card_status(void)
 {
@@ -50,6 +116,74 @@ static void data_done(void)
         if (m.program_error_times) { m.program_error_times--; m.sticky |= 1U << 19; }
     }
     if (m.auto_stop || m.total * m.item == 512) m.state = IDLE_TRAN;
+}
+
+/* ---- IDMAC ---------------------------------------------------------------- */
+static int engine_on(void)
+{
+    uint32_t both = B2L_SD_CTRL_IDMAC | B2L_SD_CTRL_DMA_ENABLE;
+    return (m.reg[B2L_SD_CTRL / 4] & both) == both && (m.reg[B2L_SD_BMOD / 4] & B2L_SD_BMOD_ENABLE);
+}
+
+/* The descriptor in use, as memory holds it; 0 when the CPU has not handed
+ * it over (descriptor unavailable: the engine waits). */
+static int engine_desc(struct b2l_sd_desc *d)
+{
+    uint32_t size;
+    dram_read(m.desc, d, sizeof(*d));
+    if (!(d->des0 & B2L_SD_DESC_OWN)) { m.idsts |= B2L_SD_IDSTS_DU | B2L_SD_IDSTS_AIS; return 0; }
+    /* First-descriptor flag on the first one only. */
+    assert(!!(d->des0 & B2L_SD_DESC_FD) == (m.chained == 0));
+    size = d->des2 & 0x1fffU;
+    assert(size && size <= B2L_SD_DESC_BYTES && size % m.item == 0 && !(d->des2 >> 13));
+    return 1;
+}
+
+static void engine_close(struct b2l_sd_desc *d, int write)
+{
+    m.chained += d->des2 & 0x1fffU;
+    d->des0 &= ~B2L_SD_DESC_OWN;
+    dram_write(m.desc, &d->des0, 4);
+    m.desc_offset = 0;
+    if (d->des0 & B2L_SD_DESC_LD) {
+        /* The chain covers exactly the byte count. */
+        assert(m.chained == m.reg[B2L_SD_BYTCNT / 4] && !(d->des0 & B2L_SD_DESC_CH));
+        m.engine_done = 1;
+        if (!m.no_status_latch) m.idsts |= (write ? B2L_SD_IDSTS_TI : B2L_SD_IDSTS_RI) | B2L_SD_IDSTS_NIS;
+    } else {
+        assert((d->des0 & (B2L_SD_DESC_CH | B2L_SD_DESC_DIC)) == (B2L_SD_DESC_CH | B2L_SD_DESC_DIC));
+        assert(m.chained < m.reg[B2L_SD_BYTCNT / 4]);
+        m.desc = (uint64_t)d->next_hi << 32 | d->next_lo;
+    }
+}
+
+/* Moves FIFO items between the FIFO and memory, as descriptors allow. */
+static void engine_step(void)
+{
+    unsigned budget = m.trickle ? 3U : 1U << 30;
+    if (!m.dma_cmd || m.engine_done || !engine_on()) return;
+    while (budget--) {
+        struct b2l_sd_desc d;
+        int write = m.dma_cmd == 2;
+        uint64_t pa;
+        unsigned char *card;
+        if (!write && !m.level) return;
+        if (write && (m.moved == m.total || m.level == B2L_SD_FIFO_DEPTH)) return;
+        if (!engine_desc(&d)) return;
+        if (m.fbe_times && m.moved == m.fbe_at) {
+            m.fbe_times--;
+            m.idsts |= B2L_SD_IDSTS_FBE | B2L_SD_IDSTS_AIS;
+            m.reg[B2L_SD_BMOD / 4] &= ~B2L_SD_BMOD_ENABLE;
+            return;
+        }
+        pa = ((uint64_t)d.buffer_hi << 32 | d.buffer_lo) + m.desc_offset;
+        card = m.image + m.lba * 512 + m.moved * m.item;
+        if (write) { dram_read(pa, card, m.item); m.level++; }
+        else { dram_write(pa, card, m.item); m.level--; }
+        m.moved++; m.desc_offset += m.item;
+        if (m.crc_times && m.moved == m.crc_at) { m.crc_times--; m.reg[B2L_SD_RINTSTS / 4] |= B2L_SD_INT_DCRC; }
+        if (m.desc_offset == (d.des2 & 0x1fffU)) engine_close(&d, write);
+    }
 }
 
 static void command(uint32_t cmd)
@@ -99,6 +233,15 @@ static void command(uint32_t cmd)
         m.state = write ? RECEIVING : SENDING;
         m.lba = arg; m.total = bytes / m.item; m.moved = m.arrived = m.level = 0;
         m.auto_stop = multi; m.half_word = 0;
+        if (m.reg[B2L_SD_CTRL / 4] & B2L_SD_CTRL_IDMAC) {
+            /* The engine is set up before the command, as Linux does. */
+            assert(engine_on() && m.poll_demanded && m.dbaddr && !m.reg[B2L_SD_IDINTEN / 4]);
+            m.dma_cmd = write ? 2 : 1; m.dma_commands++;
+            m.desc = m.dbaddr; m.desc_offset = m.chained = 0; m.engine_done = 0;
+        } else {
+            assert(!(m.reg[B2L_SD_CTRL / 4] & B2L_SD_CTRL_DMA_ENABLE));
+            m.dma_cmd = 0;
+        }
         break;
     }
     default:
@@ -109,6 +252,7 @@ static void command(uint32_t cmd)
 /* Time passes on the bus between two polls of either status register. */
 static void tick(void)
 {
+    engine_step();
     m.phase ^= 1;
     if (m.trickle && !m.phase) return;
     if (m.state == SENDING && m.arrived < m.total) {
@@ -127,6 +271,7 @@ static void tick(void)
         m.level = m.trickle && m.level > 7 ? m.level - 7 : 0;
         if (!m.level && m.moved == m.total) data_done();
     }
+    engine_step();
 }
 
 static uint32_t mock_read(void *context, uint32_t offset)
@@ -141,8 +286,10 @@ static uint32_t mock_read(void *context, uint32_t offset)
         if (m.busy) { m.busy--; value |= B2L_SD_STATUS_BUSY; }
         return value | m.level << 17;
     }
+    if (offset == B2L_SD_IDSTS) { tick(); return m.idsts; }
     if (offset == B2L_SD_FIFO || offset == B2L_SD_FIFO + 4) {
         uint32_t value;
+        assert(!(m.reg[B2L_SD_CTRL / 4] & B2L_SD_CTRL_IDMAC));
         assert(m.state == SENDING || m.level);
         assert(m.level && (offset == B2L_SD_FIFO) == !m.half_word);
         memcpy(&value, m.image + m.lba * 512 + m.moved * m.item + (m.half_word ? 4 : 0), 4);
@@ -162,7 +309,11 @@ static void mock_write(void *context, uint32_t offset, uint32_t value)
     switch (offset) {
     case B2L_SD_CTRL:
         if (value & B2L_SD_CTRL_FIFO_RESET) { m.fifo_resets++; m.level = 0; m.half_word = 0; }
-        if (value & B2L_SD_CTRL_RESET) m.ctrl_resets++;
+        if (value & B2L_SD_CTRL_RESET) {
+            m.ctrl_resets++;
+            if (m.reset_clears_thld) m.reg[B2L_SD_CDTHRCTL / 4] = 0;
+        }
+        if (value & B2L_SD_CTRL_DMA_RESET) { m.dma_resets++; m.engine_done = 0; m.dma_cmd = 0; }
         /* Either reset needs the sample selection parked. */
         if (value & 7U) assert(!(m.reg[B2L_SD_CLKSEL_WIDE / 4] & ((3U << 6) | 7U)));
         m.reg[offset / 4] = m.reset_stuck ? value : value & ~7U;
@@ -175,7 +326,32 @@ static void mock_write(void *context, uint32_t offset, uint32_t value)
         m.reg[offset / 4] = value & ~B2L_SD_CMD_START;
         command(value);
         return;
+    case B2L_SD_BMOD:
+        if (value & B2L_SD_BMOD_SWRESET) {
+            m.idmac_resets++; m.dma_cmd = 0; m.engine_done = 0; m.poll_demanded = 0;
+        }
+        m.reg[offset / 4] = value & ~B2L_SD_BMOD_SWRESET;
+        return;
+    case B2L_SD_PLDMND:
+        m.poll_demanded = 1;
+        return;
+    case B2L_SD_DBADDRL: case B2L_SD_DBADDRU:
+        m.reg[offset / 4] = value;
+        m.dbaddr = (uint64_t)m.reg[B2L_SD_DBADDRU / 4] << 32 | m.reg[B2L_SD_DBADDRL / 4];
+        return;
+    case B2L_SD_IDSTS:
+        m.idsts &= ~value;
+        return;
+    case B2L_SD_IDINTEN:
+        m.reg[offset / 4] = value;
+        return;
+    case B2L_SD_CDTHRCTL:
+        /* Only ever the firmware's value, put back after a reset. */
+        assert(value == m.inherited_thld);
+        m.reg[offset / 4] = value;
+        return;
     case B2L_SD_FIFO: case B2L_SD_FIFO + 4:
+        assert(!(m.reg[B2L_SD_CTRL / 4] & B2L_SD_CTRL_IDMAC));
         assert(m.state == RECEIVING && m.moved < m.total && m.level < B2L_SD_FIFO_DEPTH);
         assert((offset == B2L_SD_FIFO) == !m.half_word);
         memcpy(m.image + m.lba * 512 + m.moved * m.item + (m.half_word ? 4 : 0), &value, 4);
@@ -190,7 +366,7 @@ static void mock_write(void *context, uint32_t offset, uint32_t value)
         return;
     default:
         /* The data path may not write anything else: no clock divider, bus
-         * width, voltage, power or DMA register. */
+         * width, voltage (UHS_REG), timing or power register. */
         assert(!"unexpected register write");
     }
 }
@@ -210,9 +386,30 @@ static void fresh(unsigned item)
     m.reg[B2L_SD_CLKSEL_WIDE / 4] = 3U << 24 | 2U << 16 | 3U;
     m.reg[B2L_SD_RINTSTS / 4] = 0x1234;
     m.busy_after_write = 3;
+    memset(cpu, 0, sizeof(cpu)); memset(dram, 0, sizeof(dram)); memset(synced, 0, sizeof(synced));
+    cleans = flushes = 0;
     for (size_t i = 0; i < sizeof(m.image); i++) m.image[i] = (unsigned char)(i * 31 + i / 512);
     io = (struct b2l_sd_io){ .read = mock_read, .write = mock_write, .clock = mock_clock,
         .pause = mock_pause, .command_ticks = 1000, .data_ticks = 5000, .busy_ticks = 10000 };
+}
+
+static struct b2l_sd_dma dma;
+/* The engine's memory: ring at the start of the arena, bounce buffer after. */
+static void dma_on(uint32_t buffer_bytes)
+{
+    /* One budget for the whole transfer (PIO restarts it on every item):
+     * long enough for 128 KiB trickling in five items at a time. */
+    io.data_ticks = 200000;
+    dma = (struct b2l_sd_dma){ .ring = (struct b2l_sd_desc *)cpu, .ring_pa = ARENA_PA,
+        .ring_count = 4096 / sizeof(struct b2l_sd_desc), .buffer = cpu + 4096, .buffer_pa = ARENA_PA + 4096,
+        .buffer_bytes = buffer_bytes, .clean = mock_clean, .flush = mock_flush };
+    io.dma = &dma;
+}
+/* Nothing of the engine is left running between transfers. */
+static void assert_engine_off(void)
+{
+    assert(!(m.reg[B2L_SD_CTRL / 4] & (B2L_SD_CTRL_IDMAC | B2L_SD_CTRL_DMA_ENABLE | B2L_SD_CTRL_INT_ENABLE)));
+    assert(!(m.reg[B2L_SD_BMOD / 4] & B2L_SD_BMOD_ENABLE) && !m.idsts);
 }
 
 static void inherit_tests(void)
@@ -239,6 +436,145 @@ static void inherit_tests(void)
     fresh(8); m.stuck_busy = 1; assert(b2l_sd_inherit(&io) == B2L_SD_TIMEOUT && !m.commands);
     fresh(8); m.gone = 1; assert(b2l_sd_inherit(&io) == B2L_SD_NO_RESPONSE);
     fresh(8); io.busy_ticks = 0; assert(b2l_sd_inherit(&io) == B2L_SD_BAD_ARGUMENT);
+}
+
+/* What the UHS firmware leaves: 1.8 V signalling, SDR104 timing with the
+ * divider in the drive field and a tuned sample phase, the card read
+ * threshold at one block. Taken over as is; DDR is refused. */
+static void uhs_inherit_tests(void)
+{
+    const uint32_t clksel = 3U << 24 | 3U << 16 | 5U, thld = 512U << 16 | 1U;
+    unsigned char out[4096];
+    struct b2l_sd_result r;
+    fresh(8);
+    m.reg[B2L_SD_UHS_REG / 4] = B2L_SD_UHS_1V8; m.reg[B2L_SD_CLKSEL_WIDE / 4] = clksel;
+    m.reg[B2L_SD_CDTHRCTL / 4] = m.inherited_thld = thld;
+    assert(b2l_sd_inherit(&io) == B2L_SD_OK && io.uhs_reg == B2L_SD_UHS_1V8 && io.cdthrctl == thld);
+    assert(b2l_sd_dma_capable(&io));
+    assert(!b2l_sd_read_blocks(&io, 3, 8, out) && !memcmp(out, m.image + 3 * 512, 4096));
+    /* A controller reset that loses the threshold gets the firmware's back;
+     * timing (with the tuned phase) and voltage are never rewritten. */
+    m.reset_clears_thld = 1; m.crc_at = 20; m.crc_times = 1;
+    assert(!b2l_sd_transfer(&io, 0, 3, 8, out, 3, &r) && r.attempts == 2 && m.ctrl_resets == 1);
+    assert(m.reg[B2L_SD_CDTHRCTL / 4] == thld && m.reg[B2L_SD_CLKSEL_WIDE / 4] == clksel);
+    assert(m.reg[B2L_SD_UHS_REG / 4] == B2L_SD_UHS_1V8 && !memcmp(out, m.image + 3 * 512, 4096));
+    /* Without a threshold nothing is written there. */
+    fresh(8); m.reset_clears_thld = 1; assert(!b2l_sd_inherit(&io) && !io.cdthrctl);
+    m.crc_at = 20; m.crc_times = 1; assert(!b2l_sd_transfer(&io, 0, 3, 8, out, 3, &r) && r.attempts == 2);
+    fresh(8); m.reg[B2L_SD_UHS_REG / 4] = B2L_SD_UHS_1V8 | B2L_SD_UHS_DDR;
+    assert(b2l_sd_inherit(&io) == B2L_SD_UNSUPPORTED && !m.commands && m.reg[B2L_SD_INTMSK / 4] == 0xffff);
+    /* 32-bit descriptors or an external DMA interface: programmed I/O only. */
+    fresh(8); m.reg[B2L_SD_HCON / 4] &= ~B2L_SD_HCON_ADDR64; assert(!b2l_sd_inherit(&io) && !b2l_sd_dma_capable(&io));
+    fresh(8); m.reg[B2L_SD_HCON / 4] |= 2U << 16; assert(!b2l_sd_inherit(&io) && !b2l_sd_dma_capable(&io));
+}
+
+static void dma_read_tests(unsigned item, int trickle, int latch)
+{
+    static unsigned char out[131072 + 2];
+    struct b2l_sd_result r;
+    fresh(item); m.trickle = trickle; m.no_status_latch = !latch;
+    assert(!b2l_sd_inherit(&io)); dma_on(131072);
+    memset(out, 0xa5, sizeof(out));
+    /* One block, one descriptor; then 64 KiB and the whole bounce buffer
+     * (32 descriptors), open ended with the automatic stop. */
+    assert(!b2l_sd_dma_read_blocks(&io, 7, 1, out + 1) && !memcmp(out + 1, m.image + 7 * 512, 512));
+    assert(out[0] == 0xa5 && out[513] == 0xa5 && m.dma_commands == 1 && m.state == IDLE_TRAN);
+    assert_engine_off();
+    assert(!b2l_sd_dma_read_blocks(&io, 100, 128, out + 1) && !memcmp(out + 1, m.image + 100 * 512, 65536));
+    assert(!b2l_sd_dma_read_blocks(&io, BLOCKS - 256, 256, out + 1));
+    assert(!memcmp(out + 1, m.image + (BLOCKS - 256) * 512, 131072) && out[131073] == 0xa5);
+    assert(m.dma_commands == 3 && m.idmac_resets == 3 && m.dma_resets == 3 && !m.stops);
+    assert_engine_off();
+    /* Larger than the bounce buffer: not by DMA. The transfer picks PIO. */
+    assert(b2l_sd_dma_read_blocks(&io, 0, 257, out) == B2L_SD_BAD_ARGUMENT && m.dma_commands == 3);
+    assert(!b2l_sd_use_dma(&io, 0, 257) && b2l_sd_use_dma(&io, 0, 256));
+    assert(!b2l_sd_transfer(&io, 0, 0, 1, out, 3, &r) && r.dma == 1 && m.dma_commands == 4);
+    /* Out of range is the card's answer; the engine is stopped again. */
+    assert(b2l_sd_dma_read_blocks(&io, BLOCKS, 1, out) == B2L_SD_CARD_ERROR);
+    assert_engine_off();
+    assert(!m.ctrl_resets && !m.clock_updates);
+    io.dma = NULL;
+}
+
+static void dma_write_tests(unsigned item, int trickle, int latch)
+{
+    static unsigned char in[131072 + 1];
+    unsigned char before[sizeof(m.image)];
+    struct b2l_sd_result r;
+    fresh(item); m.trickle = trickle; m.no_status_latch = !latch;
+    assert(!b2l_sd_inherit(&io)); dma_on(131072);
+    for (size_t i = 0; i < sizeof(in); i++) in[i] = (unsigned char)(i * 13 + 5);
+    memcpy(before, m.image, sizeof(before));
+    unsigned queries = m.status_queries;
+    assert(!b2l_sd_dma_write_blocks(&io, 9, 1, in + 1) && !memcmp(m.image + 9 * 512, in + 1, 512));
+    assert(m.status_queries == queries + 1 && !m.busy && m.state == IDLE_TRAN);
+    assert(!b2l_sd_dma_write_blocks(&io, 200, 256, in + 1) && !memcmp(m.image + 200 * 512, in + 1, 131072));
+    assert(!memcmp(m.image, before, 9 * 512) && !memcmp(m.image + 456 * 512, before + 456 * 512, sizeof(before) - 456 * 512));
+    assert(m.status_queries == queries + 2 && m.dma_commands == 2);
+    assert_engine_off();
+    /* Read back by programmed I/O: the first-write check of the transport. */
+    assert(!b2l_sd_pio_compare(&io, 200, 256, in + 1));
+    assert(b2l_sd_pio_compare(&io, 200, 2, in) == B2L_SD_DMA_ERROR);
+    /* A late programming error, as with PIO. */
+    m.program_error_times = 1;
+    assert(b2l_sd_dma_write_blocks(&io, 3, 2, in) == B2L_SD_CARD_ERROR);
+    /* DMA for reads only: writes go through the FIFO. */
+    dma.reads_only = 1; unsigned dma_commands = m.dma_commands;
+    assert(!b2l_sd_transfer(&io, 1, 40, 8, in, 3, &r) && !r.dma && m.dma_commands == dma_commands);
+    assert(!memcmp(m.image + 40 * 512, in, 4096));
+    assert(!b2l_sd_transfer(&io, 0, 40, 8, in + 4096, 3, &r) && r.dma == 1 && !memcmp(in + 4096, m.image + 40 * 512, 4096));
+    assert(!m.stops);
+    io.dma = NULL;
+}
+
+static void dma_fault_tests(void)
+{
+    static unsigned char buffer[65536];
+    struct b2l_sd_result r;
+    /* Fatal bus error: an engine failure, retried by PIO, data still right. */
+    fresh(8); assert(!b2l_sd_inherit(&io)); dma_on(131072);
+    m.fbe_at = 100; m.fbe_times = 1;
+    assert(!b2l_sd_transfer(&io, 0, 20, 64, buffer, 3, &r));
+    assert(r.attempts == 2 && r.dma == 1 && r.dma_errors == 1 && r.error == B2L_SD_DMA_ERROR && !r.lost);
+    assert((r.idsts & B2L_SD_IDSTS_FBE) && !memcmp(buffer, m.image + 20 * 512, 32768));
+    assert(m.stops == 1 && m.ctrl_resets == 1 && m.dma_resets >= 2);
+    assert_engine_off();
+    for (size_t i = 0; i < sizeof(buffer); i++) buffer[i] = (unsigned char)(i * 3 + 1);
+    m.fbe_at = 10; m.fbe_times = 1;
+    assert(!b2l_sd_transfer(&io, 1, 60, 16, buffer, 3, &r) && r.attempts == 2 && r.dma_errors == 1);
+    assert(!memcmp(m.image + 60 * 512, buffer, 8192));
+    /* A CRC error is the card's, not the engine's: retried by DMA. */
+    m.crc_at = 300; m.crc_times = 1;
+    assert(!b2l_sd_transfer(&io, 0, 20, 64, buffer, 3, &r) && r.attempts == 2 && r.dma == 2 && !r.dma_errors);
+    assert(r.error == B2L_SD_IO_ERROR && !memcmp(buffer, m.image + 20 * 512, 32768));
+    /* Too little data: the engine never finishes (DMA error), PIO sees the
+     * card send too little; bounded, card still usable. */
+    m.short_data = 1;
+    assert(b2l_sd_transfer(&io, 0, 20, 8, buffer, 3, &r) == B2L_SD_IO_ERROR && r.attempts == 3);
+    assert(r.dma == 1 && r.dma_errors == 1 && !r.lost);
+    m.short_data = 0;
+    assert(!b2l_sd_transfer(&io, 0, 0, 4, buffer, 3, &r) && r.attempts == 1 && r.dma == 1);
+    /* Descriptors not cleaned to memory: the engine finds none, nothing
+     * reaches the caller, and the transfer completes by PIO. */
+    fresh(8); assert(!b2l_sd_inherit(&io)); dma_on(131072); dma.clean = mock_no_op;
+    assert(b2l_sd_dma_run(&io, 0, 0, 64) == B2L_SD_DMA_ERROR && (dma.last_idsts & B2L_SD_IDSTS_DU));
+    assert(!b2l_sd_recover(&io));
+    assert_engine_off();
+    assert(!b2l_sd_transfer(&io, 0, 0, 64, buffer, 3, &r) && r.dma_errors == 1 && !memcmp(buffer, m.image, 32768));
+    /* No invalidate after the transfer: the CPU would read stale lines.
+     * Only the self-test against PIO can tell. */
+    fresh(8); assert(!b2l_sd_inherit(&io)); dma_on(131072);
+    assert(!b2l_sd_dma_self_test(&io, 0, 128) && !b2l_sd_dma_self_test(&io, BLOCKS - 8, 8));
+    dma.flush = mock_no_op;
+    assert(b2l_sd_dma_self_test(&io, 0, 128) == B2L_SD_DMA_ERROR);
+    assert(b2l_sd_dma_self_test(&io, 0, 0) == B2L_SD_BAD_ARGUMENT);
+    /* The completion status bits are never latched: done by the descriptor
+     * handed back in memory (covered by the latch=0 runs), and a card that
+     * goes away mid-DMA loses the card, not the engine. */
+    fresh(8); assert(!b2l_sd_inherit(&io)); dma_on(131072); m.gone = 1;
+    assert(b2l_sd_transfer(&io, 0, 0, 1, buffer, 3, &r) == B2L_SD_NO_RESPONSE && r.lost);
+    assert_engine_off();
+    io.dma = NULL;
 }
 
 static void read_tests(unsigned item, int trickle)
@@ -358,6 +694,14 @@ static void handoff_tests(void)
 int main(void)
 {
     inherit_tests();
+    uhs_inherit_tests();
+    for (unsigned item = 4; item <= 8; item += 4)
+        for (int trickle = 0; trickle < 2; trickle++)
+            for (int latch = 0; latch < 2; latch++) {
+                dma_read_tests(item, trickle, latch);
+                dma_write_tests(item, trickle, latch);
+            }
+    dma_fault_tests();
     for (unsigned item = 4; item <= 8; item += 4) {
         for (int trickle = 0; trickle < 2; trickle++) {
             read_tests(item, trickle);
@@ -366,6 +710,6 @@ int main(void)
     }
     recovery_tests();
     handoff_tests();
-    puts("SD host takeover, PIO read/write, status, retry and recovery tests passed");
+    puts("SD host takeover (HS and UHS), PIO and IDMAC read/write, cache maintenance, status, retry and recovery tests passed");
     return 0;
 }

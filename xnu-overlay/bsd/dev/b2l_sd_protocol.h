@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* DesignWare mobile storage host data path for an SD card that firmware has
- * already identified, selected and clocked. Polled programmed I/O through the
- * FIFO: no interrupts, no IDMAC, no clock, voltage or bus-width changes, and
- * no command that needs the card's relative address.
+ * already identified, selected and clocked, in any of the modes the firmware
+ * reaches (default or high speed at 3.3 V, UHS-I SDR50 or SDR104 at 1.8 V).
+ * Polled, no interrupts, no clock, voltage, timing or bus-width changes, and
+ * no command that needs the card's relative address. Data moves either by
+ * programmed I/O through the FIFO or, when the caller supplies a descriptor
+ * ring and a bounce buffer in physically contiguous memory, by the internal
+ * DMA controller (IDMAC, 64-bit descriptors) with explicit cache maintenance.
  *
  * Only block-addressed cards (SDHC/SDXC) are supported. The caller owns the
- * mapping, the bounds and the retry policy. */
+ * mapping, the DMA memory, the bounds and the retry policy. */
 #ifndef B2L_SD_PROTOCOL_H
 #define B2L_SD_PROTOCOL_H
 #ifdef KERNEL
@@ -28,12 +32,16 @@ enum {
     B2L_SD_TIMEOUT,
     B2L_SD_NO_RESPONSE,
     B2L_SD_IO_ERROR,
-    B2L_SD_CARD_ERROR
+    B2L_SD_CARD_ERROR,
+    /* The IDMAC failed (bus error, or the data phase did not complete while
+     * the engine moved the data). Retried by programmed I/O. */
+    B2L_SD_DMA_ERROR
 };
 
 /* Controller registers. */
 #define B2L_SD_CTRL 0x00U
 #define B2L_SD_PWREN 0x04U
+#define B2L_SD_CLKDIV 0x08U
 #define B2L_SD_CLKENA 0x10U
 #define B2L_SD_TMOUT 0x14U
 #define B2L_SD_CTYPE 0x18U
@@ -47,9 +55,51 @@ enum {
 #define B2L_SD_STATUS 0x48U
 #define B2L_SD_VERID 0x6cU
 #define B2L_SD_HCON 0x70U
+#define B2L_SD_UHS_REG 0x74U
+#define B2L_SD_BMOD 0x80U
+#define B2L_SD_PLDMND 0x84U
+/* IDMAC registers of the 64-bit address configuration (HCON bit 27). */
+#define B2L_SD_DBADDRL 0x88U
+#define B2L_SD_DBADDRU 0x8cU
+#define B2L_SD_IDSTS 0x90U
+#define B2L_SD_IDINTEN 0x94U
 #define B2L_SD_CLKSEL_NARROW 0x9cU
 #define B2L_SD_CLKSEL_WIDE 0xa8U
+#define B2L_SD_CDTHRCTL 0x100U
 #define B2L_SD_FIFO 0x200U
+
+#define B2L_SD_HCON_ADDR64 (1U << 27)
+#define B2L_SD_HCON_DMA_INTERFACE(x) (((x) >> 16) & 3U) /* 0: internal DMA */
+#define B2L_SD_UHS_1V8 (1U << 0)
+#define B2L_SD_UHS_DDR (1U << 16)
+#define B2L_SD_CDTHRCTL_READ (1U << 0)
+
+#define B2L_SD_BMOD_SWRESET (1U << 0)
+#define B2L_SD_BMOD_FIXED_BURST (1U << 1)
+#define B2L_SD_BMOD_ENABLE (1U << 7)
+
+#define B2L_SD_IDSTS_TI (1U << 0)
+#define B2L_SD_IDSTS_RI (1U << 1)
+#define B2L_SD_IDSTS_FBE (1U << 2)
+#define B2L_SD_IDSTS_DU (1U << 4)
+#define B2L_SD_IDSTS_CES (1U << 5)
+#define B2L_SD_IDSTS_NIS (1U << 8)
+#define B2L_SD_IDSTS_AIS (1U << 9)
+#define B2L_SD_IDSTS_CLEAR 0x337U
+
+/* One 64-bit IDMAC descriptor, chained: at most 4 KiB of data each, as
+ * Linux's dw_mmc uses this controller. */
+struct b2l_sd_desc {
+    uint32_t des0, des1, des2, des3;
+    uint32_t buffer_lo, buffer_hi, next_lo, next_hi;
+};
+#define B2L_SD_DESC_DIC (1U << 1)
+#define B2L_SD_DESC_LD (1U << 2)
+#define B2L_SD_DESC_FD (1U << 3)
+#define B2L_SD_DESC_CH (1U << 4)
+#define B2L_SD_DESC_ER (1U << 5)
+#define B2L_SD_DESC_OWN (1U << 31)
+#define B2L_SD_DESC_BYTES 4096U
 
 #define B2L_SD_CTRL_RESET (1U << 0)
 #define B2L_SD_CTRL_FIFO_RESET (1U << 1)
@@ -97,6 +147,26 @@ enum {
 #define B2L_SD_R1_STATE(x) (((x) >> 9) & 15U)
 #define B2L_SD_STATE_TRAN 4U
 
+/* Memory for the IDMAC: a descriptor ring and a bounce buffer, both
+ * physically contiguous, cacheable on the CPU side and not coherent with the
+ * controller. clean writes dirty lines back to the point of coherency; flush
+ * does that and invalidates the lines. The controller never sees any other
+ * memory: callers' buffers are copied. */
+struct b2l_sd_dma {
+    struct b2l_sd_desc *ring;
+    uint64_t ring_pa;
+    uint32_t ring_count;
+    unsigned char *buffer;
+    uint64_t buffer_pa;
+    uint32_t buffer_bytes;      /* a whole number of descriptors' worth */
+    void (*clean)(void *context, void *va, size_t bytes);
+    void (*flush)(void *context, void *va, size_t bytes);
+    /* 0: reads and writes by DMA; 1: reads only (writes by PIO). */
+    int reads_only;
+    /* Kept for the caller's error report. */
+    uint32_t last_idsts;
+};
+
 struct b2l_sd_io {
     void *context;
     uint32_t (*read)(void *context, uint32_t offset);
@@ -107,7 +177,9 @@ struct b2l_sd_io {
      * card busy after a write or a stop. */
     uint64_t command_ticks, data_ticks, busy_ticks;
     /* Set by b2l_sd_inherit. */
-    uint32_t fifo_words, clksel;
+    uint32_t fifo_words, clksel, hcon, uhs_reg, cdthrctl;
+    /* NULL: programmed I/O only. */
+    struct b2l_sd_dma *dma;
     /* Kept for the caller's error report. */
     uint32_t last_rintsts, last_status, last_response;
 };
@@ -221,7 +293,7 @@ static inline int b2l_sd_inherit(struct b2l_sd_io *io)
         !io->command_ticks || !io->data_ticks || !io->busy_ticks) return B2L_SD_BAD_ARGUMENT;
     /* The FIFO sits at 0x200 from core version 2.40a on. */
     if ((b2l_sd_rd(io, B2L_SD_VERID) & 0xffffU) < 0x240aU) return B2L_SD_UNSUPPORTED;
-    hcon = b2l_sd_rd(io, B2L_SD_HCON);
+    hcon = io->hcon = b2l_sd_rd(io, B2L_SD_HCON);
     switch ((hcon >> 7) & 7U) {
     case 1: io->fifo_words = 1; break;
     /* A 64-bit FIFO item is moved as two 32-bit accesses. */
@@ -236,6 +308,13 @@ static inline int b2l_sd_inherit(struct b2l_sd_io *io)
     /* Slot power and card clock on, one or four data lines (not eMMC's eight). */
     if (!(b2l_sd_rd(io, B2L_SD_PWREN) & 1U) || !(b2l_sd_rd(io, B2L_SD_CLKENA) & 1U) ||
         (b2l_sd_rd(io, B2L_SD_CTYPE) & ~1U)) return B2L_SD_UNSUPPORTED;
+    /* 3.3 V class or 1.8 V (UHS-I SDR50/SDR104) signalling, single data
+     * rate. The firmware never selects DDR50; a DDR setting is not ours. */
+    io->uhs_reg = b2l_sd_rd(io, B2L_SD_UHS_REG);
+    if (io->uhs_reg & B2L_SD_UHS_DDR) return B2L_SD_UNSUPPORTED;
+    /* Firmware's card read threshold (set at SDR104), put back after every
+     * controller reset. */
+    io->cdthrctl = b2l_sd_rd(io, B2L_SD_CDTHRCTL);
     b2l_sd_wr(io, B2L_SD_INTMSK, 0);
     b2l_sd_wr(io, B2L_SD_CTRL, ctrl & ~B2L_SD_CTRL_INT_ENABLE);
     b2l_sd_wr(io, B2L_SD_RINTSTS, 0xffffffffU);
@@ -377,12 +456,19 @@ static inline int b2l_sd_write_blocks(struct b2l_sd_io *io, uint32_t lba, uint32
  * with a stop, then demand a clean transfer state. A card that was already
  * idle answers the stop with silence or an illegal-command flag; both are
  * expected and the first status read discards them. */
+static inline void b2l_sd_dma_stop(struct b2l_sd_io *io);
 static inline int b2l_sd_recover(struct b2l_sd_io *io)
 {
     uint32_t clkena = b2l_sd_rd(io, B2L_SD_CLKENA), status = 0;
-    int error = b2l_sd_reset(io, B2L_SD_CTRL_FIFO_RESET);
+    int error;
+    /* With DMA in use the engine is stopped and reset first, so that nothing
+     * moves while the FIFO and the controller are reset. */
+    if (io->dma) b2l_sd_dma_stop(io);
+    error = b2l_sd_reset(io, B2L_SD_CTRL_FIFO_RESET | (io->dma ? B2L_SD_CTRL_DMA_RESET : 0));
     if (!error) error = b2l_sd_reset(io, B2L_SD_CTRL_RESET);
     if (error) return error;
+    if (io->cdthrctl && b2l_sd_rd(io, B2L_SD_CDTHRCTL) != io->cdthrctl)
+        b2l_sd_wr(io, B2L_SD_CDTHRCTL, io->cdthrctl);
     b2l_sd_wr(io, B2L_SD_RINTSTS, 0xffffffffU);
     b2l_sd_wr(io, B2L_SD_CLKENA, clkena);
     b2l_sd_wr(io, B2L_SD_CMDARG, 0);
@@ -397,32 +483,242 @@ static inline int b2l_sd_recover(struct b2l_sd_io *io)
     return b2l_sd_check(io);
 }
 
+/* ---- Internal DMA ------------------------------------------------------
+ * The sequence follows Linux's dw_mmc for this core (dw_mci_idmac_start_dma,
+ * dw_mci_idmac_stop_dma, dw_mci_prepare_desc): DMA interface reset and IDMAC
+ * software reset, a chain of 4 KiB descriptors written and cleaned to memory,
+ * IDMAC selected in CTRL, engine enabled with fixed bursts, a poll demand,
+ * then the command. Completion is polled: the data phase over (and the
+ * automatic stop of a multi-block transfer), and the engine done with the
+ * last descriptor, shown either by its receive or transmit status or by the
+ * descriptor handed back (OWN clear) in memory. Linux on this controller
+ * (DW_MCI_TYPE_EXYNOS7870: no "-smu" compatible) programs no security unit
+ * window, so neither does this. */
+
+/* The controller can use the internal DMA with 64-bit descriptors. */
+static inline int b2l_sd_dma_capable(const struct b2l_sd_io *io)
+{
+    return (io->hcon & B2L_SD_HCON_ADDR64) && B2L_SD_HCON_DMA_INTERFACE(io->hcon) == 0;
+}
+
+/* Disable the engine and take the controller off it; no reset. */
+static inline void b2l_sd_dma_stop(struct b2l_sd_io *io)
+{
+    b2l_sd_wr(io, B2L_SD_BMOD, 0);
+    b2l_sd_wr(io, B2L_SD_CTRL, b2l_sd_rd(io, B2L_SD_CTRL) &
+        ~(B2L_SD_CTRL_DMA_ENABLE | B2L_SD_CTRL_IDMAC | B2L_SD_CTRL_INT_ENABLE));
+    b2l_sd_wr(io, B2L_SD_IDSTS, B2L_SD_IDSTS_CLEAR);
+}
+
+/* Descriptors for bytes (a multiple of 512, at most buffer_bytes) of the
+ * bounce buffer; returns how many were used. */
+static inline uint32_t b2l_sd_dma_chain(struct b2l_sd_dma *dma, uint32_t bytes)
+{
+    uint32_t count = (bytes + B2L_SD_DESC_BYTES - 1U) / B2L_SD_DESC_BYTES;
+    for (uint32_t i = 0; i < count; i++) {
+        struct b2l_sd_desc *d = &dma->ring[i];
+        uint32_t chunk = bytes - i * B2L_SD_DESC_BYTES;
+        uint64_t buffer = dma->buffer_pa + (uint64_t)i * B2L_SD_DESC_BYTES;
+        uint64_t next = dma->ring_pa + (uint64_t)(i + 1U) * sizeof(*d);
+        if (chunk > B2L_SD_DESC_BYTES) chunk = B2L_SD_DESC_BYTES;
+        d->des1 = 0; d->des2 = chunk; d->des3 = 0;
+        d->buffer_lo = (uint32_t)buffer; d->buffer_hi = (uint32_t)(buffer >> 32);
+        if (i + 1U == count) {
+            /* Last: closes the transfer and raises the completion status. */
+            d->next_lo = 0; d->next_hi = 0;
+            d->des0 = B2L_SD_DESC_OWN | B2L_SD_DESC_LD | B2L_SD_DESC_ER | (i ? 0 : B2L_SD_DESC_FD);
+        } else {
+            d->next_lo = (uint32_t)next; d->next_hi = (uint32_t)(next >> 32);
+            d->des0 = B2L_SD_DESC_OWN | B2L_SD_DESC_CH | B2L_SD_DESC_DIC | (i ? 0 : B2L_SD_DESC_FD);
+        }
+    }
+    return count;
+}
+
+/* The engine has handed the last descriptor back (read from memory). */
+static inline int b2l_sd_dma_closed(struct b2l_sd_dma *dma, void *context, uint32_t count)
+{
+    struct b2l_sd_desc *last = &dma->ring[count - 1U];
+    dma->flush(context, last, sizeof(*last));
+    return !(*(volatile uint32_t *)&last->des0 & B2L_SD_DESC_OWN);
+}
+
+/* One DMA data command for blocks starting at lba. Writes take their data
+ * from the bounce buffer; reads leave it there, visible to the CPU. */
+static inline int b2l_sd_dma_run(struct b2l_sd_io *io, int write, uint32_t lba, uint32_t blocks)
+{
+    struct b2l_sd_dma *dma = io->dma;
+    uint32_t bytes = blocks * B2L_SD_BLOCK_SIZE, count, status = 0;
+    uint32_t done_bit = write ? B2L_SD_IDSTS_TI : B2L_SD_IDSTS_RI;
+    int stop = blocks > 1, over = 0, stopped = 0, error;
+    uint64_t start;
+    if (!dma || !blocks || blocks > dma->buffer_bytes / B2L_SD_BLOCK_SIZE ||
+        (bytes + B2L_SD_DESC_BYTES - 1U) / B2L_SD_DESC_BYTES > dma->ring_count) return B2L_SD_BAD_ARGUMENT;
+    error = b2l_sd_idle(io);
+    if (!error) error = b2l_sd_reset(io, B2L_SD_CTRL_FIFO_RESET | B2L_SD_CTRL_DMA_RESET);
+    if (error) return error;
+    b2l_sd_wr(io, B2L_SD_BMOD, B2L_SD_BMOD_SWRESET);
+    error = b2l_sd_wait(io, B2L_SD_BMOD, B2L_SD_BMOD_SWRESET, 0, io->command_ticks);
+    if (error) return error;
+    count = b2l_sd_dma_chain(dma, bytes);
+    dma->clean(io->context, dma->ring, count * sizeof(struct b2l_sd_desc));
+    /* Writes: the data is already in the buffer, write it back. Reads: no
+     * dirty line may be evicted over what the engine writes. */
+    if (write) dma->clean(io->context, dma->buffer, bytes);
+    else dma->flush(io->context, dma->buffer, bytes);
+    b2l_sd_wr(io, B2L_SD_RINTSTS, 0xffffffffU);
+    b2l_sd_wr(io, B2L_SD_IDSTS, B2L_SD_IDSTS_CLEAR);
+    b2l_sd_wr(io, B2L_SD_IDINTEN, 0);
+    b2l_sd_wr(io, B2L_SD_DBADDRL, (uint32_t)dma->ring_pa);
+    b2l_sd_wr(io, B2L_SD_DBADDRU, (uint32_t)(dma->ring_pa >> 32));
+    b2l_sd_wr(io, B2L_SD_CTRL, (b2l_sd_rd(io, B2L_SD_CTRL) & ~B2L_SD_CTRL_INT_ENABLE) |
+        B2L_SD_CTRL_DMA_ENABLE | B2L_SD_CTRL_IDMAC);
+    b2l_sd_wr(io, B2L_SD_BMOD, B2L_SD_BMOD_ENABLE | B2L_SD_BMOD_FIXED_BURST);
+    b2l_sd_wr(io, B2L_SD_BLKSIZ, B2L_SD_BLOCK_SIZE);
+    b2l_sd_wr(io, B2L_SD_BYTCNT, bytes);
+    b2l_sd_wr(io, B2L_SD_PLDMND, 1);
+    error = b2l_sd_command(io, (write ? (stop ? 25U : 24U) : (stop ? 18U : 17U)) | B2L_SD_CMD_R1 |
+        B2L_SD_CMD_DATA | B2L_SD_CMD_WAIT_DATA | (write ? B2L_SD_CMD_WRITE : 0) |
+        (stop ? B2L_SD_CMD_AUTO_STOP : 0), lba, &status);
+    if (!error && (status & B2L_SD_R1_ERRORS)) error = B2L_SD_CARD_ERROR;
+    if (error) { dma->last_idsts = b2l_sd_rd(io, B2L_SD_IDSTS); b2l_sd_dma_stop(io); return error; }
+    start = io->clock(io->context);
+    for (;;) {
+        uint32_t raw = b2l_sd_rd(io, B2L_SD_RINTSTS), idsts = b2l_sd_rd(io, B2L_SD_IDSTS);
+        dma->last_idsts = idsts;
+        if (!over) {
+            if (raw & B2L_SD_INT_DATA_ERROR) {
+                error = b2l_sd_data_error(io, raw);
+                break;
+            }
+            over = (raw & B2L_SD_INT_DTO) != 0;
+        }
+        if (idsts & B2L_SD_IDSTS_FBE) {
+            io->last_rintsts = raw;
+            io->last_status = b2l_sd_rd(io, B2L_SD_STATUS);
+            error = B2L_SD_DMA_ERROR;
+            break;
+        }
+        if (stop && (raw & B2L_SD_INT_ACD)) stopped = 1;
+        if (over && (!stop || stopped) &&
+            ((idsts & done_bit) || b2l_sd_dma_closed(dma, io->context, count))) break;
+        if (io->clock(io->context) - start >= io->data_ticks) {
+            (void)b2l_sd_data_error(io, raw);
+            /* Over on the bus but not in memory, or never over while the
+             * engine moved the data: either way the engine is suspect. */
+            error = B2L_SD_DMA_ERROR;
+            break;
+        }
+        io->pause(io->context);
+    }
+    b2l_sd_dma_stop(io);
+    if (error) return error;
+    /* The lines were flushed before the transfer and not touched since, so
+     * this only invalidates: the CPU now sees what the engine wrote. */
+    if (!write) dma->flush(io->context, dma->buffer, bytes);
+    return B2L_SD_OK;
+}
+
+static inline int b2l_sd_dma_read_blocks(struct b2l_sd_io *io, uint32_t lba, uint32_t blocks, void *out)
+{
+    int error;
+    if (!out || !blocks || !io->dma || blocks > io->dma->buffer_bytes / B2L_SD_BLOCK_SIZE)
+        return B2L_SD_BAD_ARGUMENT;
+    error = b2l_sd_dma_run(io, 0, lba, blocks);
+    if (!error) memcpy(out, io->dma->buffer, (size_t)blocks * B2L_SD_BLOCK_SIZE);
+    return error;
+}
+
+/* Like b2l_sd_write_blocks: returns after programming and a clean status. */
+static inline int b2l_sd_dma_write_blocks(struct b2l_sd_io *io, uint32_t lba, uint32_t blocks,
+    const void *in)
+{
+    int error;
+    if (!in || !blocks || !io->dma || blocks > io->dma->buffer_bytes / B2L_SD_BLOCK_SIZE)
+        return B2L_SD_BAD_ARGUMENT;
+    memcpy(io->dma->buffer, in, (size_t)blocks * B2L_SD_BLOCK_SIZE);
+    error = b2l_sd_dma_run(io, 1, lba, blocks);
+    if (!error) error = b2l_sd_check(io);
+    return error;
+}
+
+/* Each block read again by programmed I/O and compared with expected
+ * (blocks * 512 bytes). A difference is B2L_SD_DMA_ERROR. */
+static inline int b2l_sd_pio_compare(struct b2l_sd_io *io, uint32_t lba, uint32_t blocks,
+    const unsigned char *expected)
+{
+    unsigned char block[B2L_SD_BLOCK_SIZE];
+    for (uint32_t i = 0; i < blocks; i++) {
+        int error = b2l_sd_read_blocks(io, lba + i, 1, block);
+        if (error) return error;
+        if (memcmp(block, expected + (size_t)i * B2L_SD_BLOCK_SIZE, B2L_SD_BLOCK_SIZE))
+            return B2L_SD_DMA_ERROR;
+    }
+    return B2L_SD_OK;
+}
+
+/* Before the engine is trusted: blocks at lba by DMA into a bounce buffer
+ * filled with a pattern, then each block again by programmed I/O, compared.
+ * A stale or partial DMA result, a wrong address or missing cache maintenance
+ * all show as a difference (B2L_SD_DMA_ERROR). The card is not written. */
+static inline int b2l_sd_dma_self_test(struct b2l_sd_io *io, uint32_t lba, uint32_t blocks)
+{
+    int error;
+    if (!io->dma || !blocks || blocks > io->dma->buffer_bytes / B2L_SD_BLOCK_SIZE)
+        return B2L_SD_BAD_ARGUMENT;
+    memset(io->dma->buffer, 0xa5, (size_t)blocks * B2L_SD_BLOCK_SIZE);
+    error = b2l_sd_dma_run(io, 0, lba, blocks);
+    if (error) return error;
+    return b2l_sd_pio_compare(io, lba, blocks, io->dma->buffer);
+}
+
 struct b2l_sd_result {
     unsigned attempts;      /* transfers started */
     int error;              /* first transfer error, 0 if none */
     int lost;               /* recovery error: the card must not be used again */
     uint32_t rintsts, status, response; /* at the first transfer error */
+    uint32_t idsts;         /* IDMAC status at the first transfer error */
+    unsigned dma, dma_errors; /* attempts made by DMA; of them, engine failures */
 };
 
+/* This transfer may go by DMA: an engine is set up, the direction is allowed
+ * and the data fits the bounce buffer. */
+static inline int b2l_sd_use_dma(const struct b2l_sd_io *io, int write, uint32_t blocks)
+{
+    return io->dma && (!write || !io->dma->reads_only) && blocks &&
+        blocks <= io->dma->buffer_bytes / B2L_SD_BLOCK_SIZE;
+}
+
 /* A failed transfer is repeated only after the card is back in a clean
- * transfer state; rewriting the same blocks is harmless. Returns the last
- * transfer error. result->lost tells the caller to stop using the card. */
+ * transfer state; rewriting the same blocks is harmless. After an engine
+ * failure (B2L_SD_DMA_ERROR) the remaining attempts of this transfer use
+ * programmed I/O. Returns the last transfer error. result->lost tells the
+ * caller to stop using the card. */
 static inline int b2l_sd_transfer(struct b2l_sd_io *io, int write, uint32_t lba, uint32_t blocks,
     void *in_out, unsigned attempts, struct b2l_sd_result *result)
 {
     int error = B2L_SD_BAD_ARGUMENT;
+    int dma = b2l_sd_use_dma(io, write, blocks);
     memset(result, 0, sizeof(*result));
     while (result->attempts < attempts) {
         result->attempts++;
-        error = write ? b2l_sd_write_blocks(io, lba, blocks, in_out) :
-            b2l_sd_read_blocks(io, lba, blocks, in_out);
+        if (dma) {
+            result->dma++;
+            error = write ? b2l_sd_dma_write_blocks(io, lba, blocks, in_out) :
+                b2l_sd_dma_read_blocks(io, lba, blocks, in_out);
+        } else {
+            error = write ? b2l_sd_write_blocks(io, lba, blocks, in_out) :
+                b2l_sd_read_blocks(io, lba, blocks, in_out);
+        }
         if (!error || error == B2L_SD_BAD_ARGUMENT) break;
         if (!result->error) {
             result->error = error;
             result->rintsts = io->last_rintsts;
             result->status = io->last_status;
             result->response = io->last_response;
+            result->idsts = io->dma ? io->dma->last_idsts : 0;
         }
+        if (dma && error == B2L_SD_DMA_ERROR) { result->dma_errors++; dma = 0; }
         result->lost = b2l_sd_recover(io);
         if (result->lost) break;
     }
