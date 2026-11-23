@@ -3,7 +3,10 @@
 
 Only the exact executable gets the setting, only once the library is published,
 a caller's own value wins, the boot argument turns it off, and running out of
-string space leaves the exec untouched rather than failing it.
+string space leaves the exec untouched rather than failing it. When the GLES
+compositor library is on offer its longer setting is used instead, it is asked
+for only by an exec that will get a setting, and if it does not fit the
+translator's own setting is used.
 """
 from pathlib import Path
 import subprocess, tempfile
@@ -36,6 +39,9 @@ static int exec_add_user_string(struct image_params *i, const char *s, int seg, 
 }
 int b2l_gpu_ui_is_ready(void) { return ready; }
 const char b2l_gpu_ui_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-gpu-test.dylib";
+static const char *gles_setting; static int gles_asked;
+const char *b2l_gles_exec_setting(void) { gles_asked++; return gles_setting; }
+#define GLES "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-gpu-test.dylib:/usr/local/lib/libb2l-gles-test.dylib"
 #include "b2l_exec_gpu_ui.h"
 static char area[4096];
 static struct image_params setup(const char *path, const char *env) {
@@ -71,6 +77,26 @@ int main(void) {
  /* An unterminated environment is left alone. */
  i = setup(bbd, NULL); memset(i.ip_endargv, 'x', 16); i.ip_strendp = i.ip_endargv + 16;
  assert(!b2l_exec_gpu_ui(&i, 8) && !added);
+ /* Nothing above was offered the GLES library, and only execs that got a
+  * setting or failed in the copy asked for it. */
+ assert(gles_asked == 5);
+ /* On offer: backboardd gets both libraries in one setting. */
+ gles_setting = GLES; gles_asked = 0;
+ i = setup(bbd, "HOME=/"); assert(!b2l_exec_gpu_ui(&i, 8) && added == 1 && i.ip_envc == 2 && gles_asked == 1);
+ assert(!strcmp(i.ip_strendp - sizeof(GLES), GLES));
+ assert(i.ip_argspace == 2048 - (int)sizeof(GLES) - 8);
+ /* Not asked for by other executables, a caller's own value, or when off. */
+ i = setup(others[3], NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added);
+ i = setup(bbd, "DYLD_INSERT_LIBRARIES=/x"); assert(!b2l_exec_gpu_ui(&i, 8) && !added);
+ boot_arg = 0; i = setup(bbd, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added); boot_arg = -1;
+ ready = 0; i = setup(bbd, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added); ready = 1;
+ assert(gles_asked == 1);
+ /* Room for the translator's setting only: that one is used. */
+ i = setup(bbd, NULL); i.ip_strspace = (int)sizeof(GLES) - 1;
+ assert(!b2l_exec_gpu_ui(&i, 8) && added == 1);
+ assert(!strcmp(i.ip_strendp - sizeof(b2l_gpu_ui_setting), b2l_gpu_ui_setting));
+ /* Room for neither. */
+ i = setup(bbd, NULL); i.ip_strspace = 10; assert(!b2l_exec_gpu_ui(&i, 8) && !added);
  puts("PASS");
  return 0;
 }

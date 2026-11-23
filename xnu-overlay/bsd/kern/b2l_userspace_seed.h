@@ -121,6 +121,9 @@ static void b2l_keyboard_cache_directories(vfs_context_t ctx)
 static int b2l_gpu_ui_ready;
 int b2l_gpu_ui_is_ready(void){return b2l_gpu_ui_ready;}
 const char b2l_gpu_ui_setting[]="DYLD_INSERT_LIBRARIES=" B2L_GPU_UI_LIBRARY;
+/* The GLES compositor library rides on the translator's: same directory, same
+ * process, and never without it. Off unless b2l_gles=1. */
+#include "b2l_gles_seed.h"
 static void b2l_gpu_ui_publish(vfs_context_t ctx)
 {
     int enabled=1;PE_parse_boot_argn("b2l_gpu_ui",&enabled,sizeof(enabled));
@@ -130,6 +133,7 @@ static void b2l_gpu_ui_publish(vfs_context_t ctx)
     if(!error)error=VFS_SYNC(vnode_mount(rootvnode),MNT_WAIT,ctx);
     if(!error)b2l_gpu_ui_ready=1;
     printf("B2L GPU UI: library publication error=%d bytes=%lu\n",error,(unsigned long)sizeof(b2l_gpu_library));
+    if(!error)b2l_gles_publish(ctx);
 }
 #include "b2l_profile_cache.h"
 static void b2l_userspace_before_init(void)
