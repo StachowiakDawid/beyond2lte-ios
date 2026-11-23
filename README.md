@@ -31,6 +31,14 @@ First findings:
 - **Keyboard:** it appears only on the first Spotlight open after boot, on
   both the GPU and CPU paths.
 
+## microSD root (not yet run on the phone)
+
+The port has a firmware SD bring-up (Mu-Silicium MshcDxe with a new
+Exynos 9820 board library), a kernel transport that takes the running card
+over, and `rd=b2l-sd` for an HFS root on a card partition named `b2lroot`.
+It is built and tested on the host only. See [microSD card](docs/sd-card.md)
+for the design, card preparation, the device test plan and the open risks.
+
 ## Boot chain
 
 `Samsung S-Boot → BootShim → beyond2lte UEFI → embedded XnuLoader → XNU`

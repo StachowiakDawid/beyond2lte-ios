@@ -1,0 +1,286 @@
+# microSD card: firmware bring-up, kernel transport, root on the card
+
+Status: **host-built and host-tested only. Nothing here has run on the phone.**
+Every statement about hardware behaviour below is an expectation until the
+device test plan at the end has been carried out.
+
+The goal is an iOS root on the microSD card, so that UFS `userdata` no longer
+has to hold it.
+
+## How it works
+
+```text
+S-Boot -> BootShim -> Mu UEFI
+            MshcDxe + S5E9820 PlatformMshcLib: supplies, pins, clock, card
+            identification, 4-bit, high speed. Nothing is undone at exit.
+         -> XnuLoader: finds the card by MshcDxe's device path; if it has one
+            GPT partition named b2lroot, writes /chosen b2l,sd-card and, when
+            that partition holds HFS+/HFSX, boots with rd=b2l-sd
+         -> XNU: b2l_sd_transport takes the running controller over (polled
+            PIO), b2l_ufs_disk publishes /dev/b2lsd0[pN] and mounts b2lroot
+```
+
+XNU has no regulator, clock, pin or card-identification code. It inherits
+what the firmware left, the same way the UFS transport does.
+
+| Piece | Where | Notes |
+| --- | --- | --- |
+| Firmware driver | Mu-Silicium `SamsungPkg/Drivers/MshcDxe`, taken from upstream commit `cc64daf0e05b` by `scripts/import-sd-firmware.py` | not stored in this repository; the pinned Mu base predates it |
+| Board library | `uefi/S5E9820PlatformMshcLib/` | new; installed as `S5E9820Pkg/Library/PlatformMshcLib` |
+| Loader | `uefi/XnuLoader/SdCard.c`, `BootDevicePath.h` | read-only discovery, `/chosen` properties, `rd=` choice |
+| Data path | `xnu-overlay/bsd/dev/b2l_sd_protocol.h` | pure C, runs on the host against a controller model |
+| Kernel glue | `xnu-overlay/bsd/dev/b2l_sd_transport.c` | mapping, `/chosen`, lock, logging |
+| Disk layer | `xnu-overlay/bsd/dev/b2l_ufs_disk.c` | one instance per transport |
+| Root hook | `patches/0070-b2l-sd-root.patch` | `rd=b2l-sd`, `rd=b2lsd0pN` |
+
+### Firmware side
+
+Hardware facts (Linux device tree and clock driver for this SoC, measured on
+the phone under Linux): controller at `0x13D00000`; card clock from `PLL_MMC`
+(806 MHz) inside `CMU_FSYS1` through the divider at `0x13C01804`; pins gpf1-0..5
+function 2; tray detect gpa1-5, low = tray in; S2MPS19 LDO15 = card supply,
+LDO2 = bus supply, one control byte each on Speedy bus 0 (`0xE8` = 2.8 V, on).
+
+The board library:
+
+- requires `PLL_MMC` enabled, locked and selected, and only moves the divider.
+  The ratio is rounded up: 40.3 MHz in high speed, 22.4 MHz in default speed
+  (the rates Linux runs). It has no fallback clock source; an unlocked PLL is
+  reported and the slot is left alone;
+- writes the pin and supply registers directly, because this firmware tree's
+  GPIO and regulator protocols cannot set a 4-bit pull value, a drive strength
+  or an LDO voltage. Each supply write is read back;
+- powers nothing when the tray is out;
+- refuses 1.8 V signalling. With the importer's one-line change to MshcDxe the
+  driver never asks for it, so the card stays in high speed (no UHS);
+- leaves the controller's own clock gating off, so the clock is still running
+  when the kernel takes over.
+
+The importer makes MshcDxe use programmed I/O and skip its read of the
+controller's security block (`+0x1000`), which this port has no evidence is
+readable on the 9820.
+
+The release firmware prints no debug output. The board library therefore
+leaves a 48-byte record in a UEFI configuration table (stage reached, status,
+clock and pin registers, both supply bytes before and after). XnuLoader prints
+it and passes it on as `/chosen` `b2l,sd-firmware`; the kernel logs it as
+`B2L SD: firmware stage=...`.
+
+| Stage | Meaning |
+| --- | --- |
+| 1 | protocols found, state read (the probe build stops here, status `EFI_UNSUPPORTED`) |
+| 2 | `PLL_MMC` locked and selected |
+| 3 | tray out, nothing powered |
+| 4 | both supplies at 2.8 V and read back |
+| 5 | pins set; MshcDxe may identify the card |
+
+Stage 5 with no card handed over means identification failed inside MshcDxe
+(or the tray holds only a SIM).
+
+### Kernel side
+
+- **Takeover checks.** Core version at least 2.40a, FIFO width 32 or 64 bits,
+  no reset or DMA in progress, slot power and card clock on, 1 or 4 data lines,
+  card idle and in the transfer state with no error bit. Anything else: the
+  card is ignored for this boot. The clock, bus width and timing registers are
+  never written.
+- **No relative card address.** The loader cannot learn the RCA from MshcDxe,
+  so the data path uses only commands that do not need it: CMD17/18/24/25,
+  the controller's automatic CMD12, and CMD16 (`SET_BLOCKLEN 512`, harmless on
+  a block-addressed card) as the status query.
+- **Block addressing only.** A card must be larger than 4 GiB (so it cannot be
+  byte addressed) and at most 2 TiB. The first and last block are read before
+  the capacity is trusted, and the GPT (primary and backup, with CRCs) is
+  validated like on UFS.
+- **Writes.** A write returns only after the data phase, the card's busy
+  period and a clean status read. No volatile cache is enabled on the card, so
+  "flush" is that same status check.
+- **Errors.** A failed transfer is retried up to three times, each time only
+  after a controller reset, a stop command and a clean transfer-state status.
+  If the card cannot be brought back, it is disabled until reboot (with the
+  root on it, that ends in a panic and the watchdog).
+- **Transfers** are at most 64 KiB, like UFS. Aligned reads go to the card as
+  one multi-block command; UFS still reads one block per call, unchanged.
+
+### Disk layer and root selection
+
+| `rd=` | UFS (`/dev/b2lufs0*`, unit 0) | Card (`/dev/b2lsd0*`, unit 1, minor 512 + N) |
+| --- | --- | --- |
+| `b2l-userdata` | `userdata` writable if valid HFS | all read-only |
+| `b2l-system`, `b2lufs0pN`, none | `SYSTEM` / `super` policy as before | all read-only |
+| `b2l-sd`, `b2lsd0pN` | **all read-only** | unique `b2lroot` writable if valid HFS |
+
+There is no fallback in either direction. The loader picks `rd=b2l-sd` only
+when the card's `b2lroot` starts with an HFS+/HFSX volume header, otherwise
+`rd=b2l-userdata` as before. To boot the UFS root on a phone that has both,
+take the card out.
+
+With the root on the card:
+
+- the persistent log tail and the native cache stay on UFS `SYSTEM`, if that
+  partition is the port's provisioned HFS volume (both HFS headers must match
+  the partition size minus the 16 MiB tail). They need the UFS transport,
+  which needs the boot payload to come from UFS `BOOT`;
+- the test-plan capture region is UFS `userdata` only and stays off, so
+  `b2l-device.py test` plans do not run from an SD root yet.
+
+## Building
+
+```sh
+scripts/setup-firmware-tree.sh "$FIRMWARE_DIR"       # also fetches the MshcDxe commit
+B2L_ENABLE_SD=1 B2L_ENABLE_TOUCH=1 ... scripts/build-boot-firmware.sh
+scripts/prepare-xnu.sh && scripts/build-kernel.sh ...
+scripts/package-boot.py ...
+```
+
+`B2L_ENABLE_SD=probe` builds the read-only probe firmware instead. Without
+`B2L_ENABLE_SD` the firmware is unchanged; the loader then finds no card and
+the kernel never touches the slot. A work tree that has had SD support
+imported keeps it; use a fresh tree to go back.
+
+Host tests:
+
+```sh
+scripts/test-sd-transport.sh                 # data path model, two-disk adapter
+scripts/test-loader.sh                       # /chosen properties
+scripts/test-ufs-transport.sh                # device paths
+bash tests/test-persistent-log.sh            # detached SYSTEM layout
+python3 tests/test_import_sd_firmware.py     # importer on a synthetic tree
+python3 tests/test_hfs_provider.py "$XNU"    # rd=b2l-sd in the patched root hook
+```
+
+The controller model in `tests/sd_protocol_test.c` encodes the same
+assumptions about the DesignWare host as the code, so it shows consistency,
+not that the hardware agrees.
+
+## Preparing a card (on the Mac)
+
+Use a **dedicated** card of at least 64 GB (the root filesystem is 32 GiB),
+ideally A1/A2 class. Never a card that holds anything else: the whole card is
+repartitioned.
+
+```sh
+diskutil list external physical                 # find the card: /dev/diskN. Check the size twice.
+diskutil partitionDisk /dev/diskN 1 GPT JHFSX b2lroot 0b
+diskutil unmountDisk /dev/diskN
+# diskutil leaves the GPT *name* of an HFS partition empty and macOS gpt(8)
+# refuses to write labels, so set it with the tool from this repository:
+scripts/label-gpt-partition.py /dev/rdiskN 2 b2lroot            # dry run, read it
+sudo scripts/label-gpt-partition.py /dev/rdiskN 2 b2lroot --write
+gpt -r show -l /dev/diskN                       # entry 2 must read "b2lroot"
+sudo dd if=out/ipsw/ios26-userdata.hfs.img of=/dev/rdiskNs2 bs=4m
+diskutil eject /dev/diskN
+```
+
+The result is a GPT with an EFI partition (unused) and `b2lroot` (entry 2,
+the rest of the card) holding the same journaled HFSX image that goes to UFS
+`userdata` today. The partition may be larger than the filesystem. This was
+rehearsed on a disk image: the port's GPT parser accepts the macOS-made table
+and finds `b2lroot` with an HFSX header.
+
+The label tool validates both GPT copies before it changes one name field and
+the four checksums covering it, and verifies the result afterwards.
+
+## Device test plan
+
+Not started. Every step needs the user's go-ahead; each flash replaces what is
+in `BOOT` (sda14), which on the dual-use phone is pmOS's U-Boot.
+
+Before anything: a verified copy of the current `BOOT` content (U-Boot) on the
+Mac, TWRP reachable, battery above 50 %, the Linux SD card **out** of the tray.
+
+**Fallback at every step:** boot TWRP, write the
+saved U-Boot image back to `BOOT`, reboot. Nothing in these steps writes
+`userdata`. A hang is ended with power + volume down, which also power-cycles
+both SD supplies.
+
+1. **Probe firmware, no writes to the slot** (`B2L_ENABLE_SD=probe`), prepared
+   card in the tray. The loader prints two `B2L: SD ...` lines, waits 60 s and
+   stops. Expected: `stage 1`, `status` = `EFI_UNSUPPORTED` (low bits `0x3`),
+   `flags 0x3` (probe, tray in), PLL value with bits 31 and 29 set, `mux` bit 0
+   set, `LDO15 30->ff LDO2 28->ff` (3.0 V and 2.8 V, both off, as Linux
+   reported these rails before its SD driver; `ff` = not read again). A supply byte of `ff` before, or a PLL without bit 29: stop,
+   the plan's assumptions do not hold. Then force a reset and restore U-Boot or
+   go on.
+2. **SD firmware, card without a root** (a card partitioned as above but with
+   `b2lroot` zeroed or not yet imaged, or simply the real card later).
+   Expected on screen: `stage 5 status 0x0`, `LDO15 30->e8 LDO2 28->e8`, then
+   either `B2L: SD card N MiB handed over; root on UFS USERDATA (b2lroot holds
+   no HFS volume)` or nothing (identification failed: MshcDxe prints nothing in
+   a release build, so the next step would be a DEBUG firmware build). On this
+   phone XNU then panics for lack of an HFS root on `userdata` without writing
+   anything; the kernel log line to look for before that, on screen, is
+   `B2L SD: inherited card blocks=...` followed by `B2L SD: /dev/b2lsd0 and
+   /dev/rb2lsd0 ready` and `primary+backup GPT CRC verified`.
+3. **Root on the card.** Expected: loader `root on SD b2lroot`; kernel
+   `B2L UFS: rd=b2l-sd keeps the root off this disk`, `B2L SD: GPT b2lroot p2
+   ... b2lroot read-write authorized`, `BSD root: b2lsd0p2`, `B2L SD: first
+   native write programmed and verified by card status`, then the usual boot to
+   SpringBoard. Any `B2L SD: read|write ... first error=` line is a transfer
+   error with the raw interrupt status; `card disabled` means recovery failed.
+   The persistent log (if `SYSTEM` is provisioned) is pulled from TWRP as today.
+4. **Soak.** Journal replay after a forced reset during writes; a long copy
+   inside iOS; a second card brand. Count retry lines.
+
+Stop conditions: any step whose output differs from the expectation in a way
+this document does not explain.
+
+## Coexistence with U-Boot and postmarketOS
+
+Today the iOS boot image occupies `BOOT` (sda14), the partition pmOS's U-Boot
+lives in, and the loader reads the kernel from that same partition. What this
+work changes is the root: with the root on the card, an iOS boot no longer
+writes `userdata` (it stays read-only and is never mounted), so pmOS's data
+survives an iOS session. The only UFS writes left are the log tail and cache
+file inside `SYSTEM` (sda25), and only if that partition already holds the
+port's provisioned HFS volume.
+
+| Way | What changes hands | State |
+| --- | --- | --- |
+| Swap `BOOT` from TWRP | write the iOS `boot.img` or the saved U-Boot image to sda14 for each switch | works as is; manual, about a minute |
+| U-Boot menu entry | U-Boot stays in sda14 and chain-loads BootShim + Mu from a file on the pmOS ESP (`dcache off; go`); iOS is opt-in per boot | **not implemented.** Needs (a) a U-Boot env entry, (b) the loader to take the kernel from somewhere other than `BOOT`, e.g. a `b2lboot` partition on the card, since sda14 then holds no XNU trailer, (c) a check that Mu starts correctly from U-Boot instead of S-Boot. Without a UFS boot LUN the kernel has no UFS transport, so the log and cache are off; the SD root does not need them |
+
+The second way makes iOS a card plus one 4 MiB file, with nothing of pmOS
+replaced. It is the natural next step once the card works.
+
+## Risks and open points
+
+1. **Supply writes over Speedy** are unproven on this board. Under Linux the
+   same LDOs are switched through ACPM. PmicDxe already writes other S2MPS19
+   registers over Speedy at every boot of this firmware; the probe build shows
+   whether the two LDO bytes read sensibly before anything is switched.
+2. **Wrong register or bit** in the board library would put a wrong voltage on
+   the card or pads. Mitigated by read-back, by the fixed 2.8 V value both
+   Linux and the vendor tree use, and by the probe step. LDO15 goes from the
+   bootloader's 3.0 V to 2.8 V (the vendor setting).
+3. **`PLL_MMC` state** after S-Boot without U-Boot in between is inferred from
+   the Linux measurement (U-Boot does not touch it). Checked at run time.
+4. **The handoff**: something between MshcDxe and the kernel could leave the
+   card or clock in another state. The kernel refuses anything but an idle
+   card in the transfer state, and reads both ends of the card first.
+5. **The controller model is mine.** FIFO level units, the automatic stop and
+   the interrupt bits follow the Synopsys core as MshcDxe uses it, but the
+   first real transfer is the first real test. Errors are logged with the raw
+   status so a wrong assumption is visible.
+6. **Performance.** PIO at 40 MHz, 64 KiB per command, a status command after
+   every write: expect well under the 18.6 MB/s Linux measured in this mode,
+   and slow random writes. Boot will be slower than from UFS. IDMAC and
+   UHS (1.8 V, tuning) are not implemented.
+7. **Hybrid tray.** Tray detect cannot tell a SIM-only tray from one with a
+   card: the slot is powered and identification fails, harmlessly. Pulling the
+   tray while iOS runs loses the root.
+8. **A foreign card** (for example the Linux one) is brought up and read by the
+   firmware (GPT, filesystem probing) but never handed to the kernel unless it
+   has a partition named `b2lroot`, and never written by either.
+9. **Card errors after a write** are detected by one status read once busy has
+   ended. A card that reports a programming error later than that is not
+   caught until the next command.
+
+## Not done
+
+- any run on the phone;
+- kernel payload on the card and the U-Boot menu entry (see coexistence);
+- IDMAC, UHS-I, card re-identification inside XNU;
+- capture region and test plans with an SD root;
+- unsealed-root and precompiled-root tooling still assume `userdata` when
+  they talk to the phone (`scripts/b2l-device.py` and friends were not changed).
