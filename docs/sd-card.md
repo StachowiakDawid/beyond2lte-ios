@@ -134,7 +134,9 @@ With the root on the card:
 
 ## UHS-I and DMA
 
-Branch `sd-uhs-dma`. Host-built and host-tested only.
+SDR104 with programmed I/O runs on the device. The engine's FIFO thresholds
+("FIFO thresholds for the engine" below) are host-built and
+host-tested only.
 
 Firmware (`B2L_ENABLE_SD_UHS=1`, default off):
 
@@ -175,9 +177,73 @@ Kernel:
 - boot argument `b2l_sd_dma=0`: PIO only; `b2l_sd_dma=2`: DMA for reads only.
 
 Expected lines: loader `B2L: SD mode SDR104 card clock 201500000 Hz ...`,
-kernel `B2L SD: IDMAC ring pa=... self-test 128+8 blocks matched PIO` and
+kernel `B2L SD: IDMAC before use CTRL=... FIFOTH=0x201f0020 ...`,
+`B2L SD: IDMAC ring pa=... self-test 128+8 blocks matched PIO; variant=0
+(linux-thresholds) FIFOTH=0x401f0020 (PIO 0x201f0020) AXI=...` and
 `B2L SD: inherited card ... 4-bit SDR104 1.8V card-clock=201.5 MHz ...;
 IDMAC DMA reads+writes; ...`.
+
+### FIFO thresholds for the engine
+
+First device run (SDR104, PIO fine): `IDMAC self-test failed error=4
+RINTSTS=0x424 IDSTS=0xa000 STATUS=0x109502`.
+
+| Register | Decoded |
+| --- | --- |
+| RINTSTS `0x424` | command done, receive data request, **host timeout** (HTO); no data-over, no CRC/start/end-bit error |
+| IDSTS `0xa000` | engine state 5 = waiting for a write request (data from the FIFO); no bus error (EB 0), no descriptor-unavailable, nothing completed |
+| STATUS `0x109502` | 8 items (64 bytes) in the FIFO, below the receive watermark, not empty, not full; data state machine busy; card not holding DAT0; last command index 18; no DMA request or acknowledge |
+
+The engine had read its first descriptor from memory and found it valid
+(otherwise: state 1 with descriptor-unavailable, or a bus error), so the ring
+address, the descriptor layout and the cache maintenance were right, and
+there is no IOMMU in the way (the Linux DT has no `iommus` on `mmc@13d00000`).
+It was waiting for the FIFO to ask for a burst, and the FIFO never did.
+
+Cause: FIFOTH. The firmware (PIO) leaves `0x201f0020`: bursts of 8 items,
+receive watermark 31, and the kernel did not touch it. The engine takes a
+burst only while the FIFO holds more than the watermark, so at the end of a
+512-byte block (64 items, the whole FIFO) some of it stays behind. At SDR104
+the card read threshold (CDTHRCTL `0x02000001`) lets the card send the next
+block only when the FIFO has room for all 512 bytes. It never has, the card
+clock stays stopped, and the controller reports HTO. PIO does not care: it
+reads whatever STATUS says is there.
+
+Linux (`dw_mci_adjust_fifoth`, called for every DMA transfer) programs the
+largest burst that divides both a block and half the FIFO, watermark one below
+it: for 512-byte blocks `0x401f0020` (bursts of 32, watermark 31), which
+empties the FIFO at every block end. The kernel now does the same for the
+length of an engine transfer and puts the firmware's value back for PIO. It
+also sets what else Linux has set when it uses the engine: the Exynos
+wrapper's AXI non-blocking-write bit (`+0x180` bit 7, `dw_mci_exynos_priv_init`)
+and the engine's interrupt enables (the controller's interrupt output stays
+off). An HTO or FIFO over/underrun during an engine transfer now counts as an
+engine failure (PIO retry, three and the engine is off), not as a card error.
+
+The databook model predicts 24 items left behind with the firmware's value;
+the phone showed 8. So the self-test does not rely on one answer. It tries,
+in order, and keeps the first that matches PIO:
+
+| Variant | FIFOTH | Card read threshold |
+| --- | --- | --- |
+| 0 `linux-thresholds` | `0x401f0020` | firmware's |
+| 1 `single-item-bursts` | `0x00000020` (bursts of 1, watermark 0) | firmware's |
+| 2 `no-read-threshold` | `0x401f0020` | off for engine reads only; every data error then counts against the engine |
+
+Every variant that fails prints two lines, taken before anything is stopped
+or reset:
+
+```
+B2L SD: IDMAC failed variant=N (name) error=E RINTSTS=... STATUS=... (fifo=.. rx-mark=.. mc-busy=.. dma-req=.. dma-ack=..) IDSTS=... (fsm=.. eb=..)
+B2L SD: IDMAC dump variant=N CTRL=... BMOD=... FIFOTH=... HCON=... CDTHRCTL=... AXI=... IDINTEN=... DBADDR=... DSCADDR=... BUFADDR=... BYTCNT=... TCBCNT=... TBBCNT=... desc=.. des0-first=... des0-last=... ring=... bounce=...
+```
+
+`TCBCNT` is what the card sent, `TBBCNT` what left the FIFO, `BUFADDR -
+bounce` what reached memory, `DSCADDR - ring` the descriptor in use
+(32 bytes each), and `des0` bit 31 clear means the engine closed that
+descriptor. `error=8` with no dump (`transfer completed, data differs from
+PIO`) is an addressing or cache problem instead. The same two lines follow a
+later engine failure.
 
 ## Building
 
