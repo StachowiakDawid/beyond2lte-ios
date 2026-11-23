@@ -1,0 +1,32 @@
+## @file
+#  Chainload the beyond2lte-ios boot image (BootShim + Mu FD) from another UEFI.
+##
+[Defines]
+  INF_VERSION    = 0x0001001B
+  BASE_NAME      = B2lChain
+  FILE_GUID      = 3B1F6C2E-8A4D-4E57-9C61-2D7A0E5B4F18
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = B2lChainMain
+
+[Sources]
+  B2lChain.c
+
+[Sources.AARCH64]
+  B2lJump.S
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  MemoryAllocationLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid      ## CONSUMES
+  gEfiLoadedImageProtocolGuid  ## CONSUMES

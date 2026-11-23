@@ -28,3 +28,4 @@
 [Components]
   B2LXnuPkg/BootSurvey/BootSurvey.inf
   B2LXnuPkg/XnuLoader/XnuLoader.inf
+  B2LXnuPkg/B2lChain/B2lChain.inf
