@@ -13,6 +13,7 @@
  * UUID and by the bytes being replaced; on any mismatch nothing is patched.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -1380,6 +1381,18 @@ start_thread(void *unused)
 		return NULL;
 	}
 	log_line("library running in pid %d", getpid());
+	/*
+	 * The GLES compositor library (docs/gpu-compositor.md, boot argument
+	 * b2l_gles=1) is loaded after this one and has the window server draw
+	 * through OpenGL ES. The GPU has one owner at a time and SWContext is
+	 * then not what draws, so this translator stands down for the life of
+	 * the process: no buffers, no hooks. Should the GLES path not come up,
+	 * the window server is on the plain software renderer.
+	 */
+	if (dlsym(RTLD_DEFAULT, "b2l_gles_loaded") != NULL) {
+		log_line("GLES compositor library loaded: translator standing down");
+		return NULL;
+	}
 	mach_timebase_info(&timebase);
 	window_start = mach_absolute_time();
 	shadow_ready = prepare_shadow();
