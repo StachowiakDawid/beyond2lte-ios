@@ -130,6 +130,40 @@ class BootTrailerTests(unittest.TestCase):
                 self.verify(bad)
         with self.assertRaises(ValueError):
             pack.wifi_firmware_block(b"tiny", pack.wifi_nvram(b"a=1\n"))
+        self.assertEqual(result["clm_bytes"], 0)
+        # With a regulatory blob: behind the firmware, inside the same block shape.
+        clm = bytes(range(7, 250)) * 3 + b"z"
+        both = pack.wifi_firmware_block(code, pack.wifi_nvram(b"boardrev=0x1300\nccode=0\n"), clm)
+        result = self.verify(plain + both)["wifi_firmware"]
+        self.assertEqual((result["firmware_bytes"], result["clm_bytes"]), (len(code), len(clm)))
+        area = both[32:32 + struct.unpack_from("<I", both, 16)[0]]
+        self.assertEqual(area[:len(code)], code)
+        self.assertEqual(area[pack.align(len(code), 4):][:len(clm)], clm)
+        self.assertEqual(area[-16:], b"B2LCLM01" + struct.pack("<II", len(code), len(clm)))
+        self.assertEqual(struct.unpack_from("<II", both, 8), (1, 32))
+        self.assertEqual(struct.unpack_from("<I", both, 28)[0], 0)
+        # The kernel's and the loader's reader (common/boot/b2l_wifi_fw.h) takes both apart the same way.
+        import subprocess
+        source = r"""
+#include <stdio.h>
+#include <string.h>
+#include "b2l_wifi_fw.h"
+int main(int c, char **v) { static unsigned char b[1 << 16]; struct b2l_wifi_fw f; FILE *in = fopen(v[1], "rb"); size_t n = fread(b, 1, sizeof b, in);
+ int s = b2l_wifi_fw_parse(b, n, &f); (void)c;
+ printf("%d %u %u %u %ld %ld\n", s, f.code_bytes, f.nvram_bytes, f.clm_bytes, f.code ? (long)(f.code - b) : -1, f.clm ? (long)(f.clm - b) : -1);
+ b[n - 40] ^= 1; printf("%d\n", b2l_wifi_fw_parse(b, n, &f)); return 0; }
+"""
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "p.c").write_text(source)
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(root / "common/boot"),
+                            str(Path(tmp) / "p.c"), "-o", str(Path(tmp) / "p")], check=True)
+            for blob, clm_len in ((both, len(clm)), (block, 0)):
+                (Path(tmp) / "blob").write_bytes(blob)
+                out = subprocess.run([str(Path(tmp) / "p"), str(Path(tmp) / "blob")], check=True, capture_output=True, text=True).stdout.split()
+                self.assertEqual(out[:5], ["0", str(len(code)), str(len(pack.wifi_nvram(b"boardrev=0x1300\nccode=0\n"))), str(clm_len), "32"])
+                self.assertEqual(out[5], str(32 + pack.align(len(code), 4)) if clm_len else "-1")
+                self.assertEqual(out[6], "4")      # a flipped bit: the CRC says so
 
     def test_run_control_is_independent_and_bounded(self):
         mac = bytes([2, 0, 0, 0, 0, 1])  # synthetic local fixture

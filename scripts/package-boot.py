@@ -151,8 +151,21 @@ def wifi_nvram(text):
     return out
 
 
-def wifi_firmware_block(code, nvram):
-    """code: the firmware file as it is; nvram: the output of wifi_nvram()."""
+WIFI_CLM_TAG = b"B2LCLM01"
+WIFI_CLM_MAX = 1024 * 1024
+
+
+def wifi_firmware_block(code, nvram, clm=None):
+    """code: the firmware file as it is; nvram: the output of wifi_nvram();
+    clm: the regulatory blob as it is, or None. The blob rides behind the
+    firmware inside the block's firmware bytes (b2l_wifi_fw.h)."""
+    if not WIFI_FW_CODE_MIN <= len(code) <= WIFI_FW_CODE_MAX:
+        raise ValueError("Wi-Fi firmware size out of range")
+    if clm is not None:
+        if not 0 < len(clm) <= WIFI_CLM_MAX:
+            raise ValueError("Wi-Fi regulatory blob size out of range")
+        code = (code + bytes(-len(code) % 4) + clm + bytes(-len(clm) % 4) +
+                WIFI_CLM_TAG + struct.pack("<II", len(code), len(clm)))
     if not WIFI_FW_CODE_MIN <= len(code) <= WIFI_FW_CODE_MAX:
         raise ValueError("Wi-Fi firmware size out of range")
     if len(nvram) < 8 or len(nvram) % 4 or len(nvram) > WIFI_NVRAM_MAX:
@@ -174,7 +187,15 @@ def check_wifi_firmware(block):
     words = nvram // 4 - 1
     if struct.unpack_from("<I", block, len(block) - 4)[0] != ((~words & 0xffff) << 16) | (words & 0xffff) or block[-5]:
         raise ValueError("Wi-Fi NVRAM length word mismatch")
-    return {"firmware_bytes": code, "nvram_bytes": nvram, "block_bytes": len(block)}
+    clm = 0
+    area = block[WIFI_FW_HEADER:WIFI_FW_HEADER + code]
+    if code % 4 == 0 and area[-16:-8] == WIFI_CLM_TAG:
+        firmware, clm = struct.unpack("<II", area[-8:])
+        if firmware < WIFI_FW_CODE_MIN or not 0 < clm <= WIFI_CLM_MAX or \
+                align(firmware, 4) + align(clm, 4) + 16 != code:
+            raise ValueError("invalid Wi-Fi regulatory blob footer")
+        code = firmware
+    return {"firmware_bytes": code, "nvram_bytes": nvram, "clm_bytes": clm, "block_bytes": len(block)}
 
 
 def make_payload_header(kernel_size, wifi_mac=None, wdt_seconds=0, run_seconds=0, flags=0):
@@ -294,6 +315,7 @@ def main():
     p.add_argument("--wifi-firmware", type=Path,
                    help="Local Broadcom firmware (brcmfmac4375-pcie*.bin) to append for `wifi 5`; never in Git")
     p.add_argument("--wifi-nvram", type=Path, help="Local NVRAM settings text that goes with --wifi-firmware")
+    p.add_argument("--wifi-clm", type=Path, help="Local regulatory blob (.clm_blob) that goes with --wifi-firmware; optional")
     p.add_argument("--max-image-bytes", type=lambda x: int(x, 0), help="Explicit offline packaging size ceiling")
     p.add_argument("--boot-partition-bytes", type=lambda x: int(x, 0), help="Confirmed target BOOT capacity, if available")
     p.add_argument("--clang", default=shutil.which("clang"))
@@ -355,10 +377,13 @@ def main():
     header = make_payload_header(len(kernel), wifi_mac, a.wdt_seconds, a.run_seconds)
     if bool(a.wifi_firmware) != bool(a.wifi_nvram):
         p.error("--wifi-firmware and --wifi-nvram go together")
+    if a.wifi_clm and not a.wifi_firmware:
+        p.error("--wifi-clm needs --wifi-firmware")
     wifi_block = b""
     if a.wifi_firmware:
         wifi_block = bytes(-len(kernel) % WIFI_FW_ALIGN) + wifi_firmware_block(
-            a.wifi_firmware.read_bytes(), wifi_nvram(a.wifi_nvram.read_bytes()))
+            a.wifi_firmware.read_bytes(), wifi_nvram(a.wifi_nvram.read_bytes()),
+            a.wifi_clm.read_bytes() if a.wifi_clm else None)
     final_size = len(boot) + len(header) + len(kernel) + len(wifi_block)
     limit = min(a.max_image_bytes, a.boot_partition_bytes or a.max_image_bytes)
     if final_size > limit:

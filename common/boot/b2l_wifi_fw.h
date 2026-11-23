@@ -11,6 +11,16 @@
  *     28  u32 zero
  *     32  firmware, zero padding to a multiple of 4, NVRAM
  *
+ * The regulatory blob (CLM), when packaged, rides at the end of the
+ * "firmware" bytes, so that the block keeps the one shape every reader of
+ * it knows (the flashboot check of an older kernel included):
+ *
+ *     firmware, zero padding to a multiple of 4,
+ *     CLM blob, zero padding to a multiple of 4,
+ *     "B2LCLM01", u32 firmware bytes, u32 CLM bytes
+ *
+ * b2l_wifi_fw_parse() separates the two again.
+ *
  * The NVRAM is already what the chip takes at the end of its RAM: the
  * settings of the text file without comments and blank lines, each ended
  * by a NUL, padded with NULs to a multiple of four (at least one), then a
@@ -37,7 +47,11 @@
 struct b2l_wifi_fw {
 	const unsigned char *code, *nvram;
 	unsigned code_bytes, nvram_bytes;
+	const unsigned char *clm;            /* 0: none packaged */
+	unsigned clm_bytes;
 };
+#define B2L_WIFI_CLM_FOOTER    16U
+#define B2L_WIFI_CLM_MAX       (1024U * 1024U)
 
 enum {
 	B2L_WIFI_FW_OK = 0,
@@ -97,8 +111,8 @@ b2l_wifi_fw_parse(const unsigned char *blob, unsigned long long bytes, struct b2
 {
 	int status = B2L_WIFI_FW_ABSENT;
 
-	out->code = out->nvram = 0;
-	out->code_bytes = out->nvram_bytes = 0;
+	out->code = out->nvram = out->clm = 0;
+	out->code_bytes = out->nvram_bytes = out->clm_bytes = 0;
 	if (blob == 0 || bytes < B2L_WIFI_FW_HEADER) {
 		return B2L_WIFI_FW_ABSENT;
 	}
@@ -118,6 +132,26 @@ b2l_wifi_fw_parse(const unsigned char *blob, unsigned long long bytes, struct b2
 		return B2L_WIFI_FW_NVRAM_BAD;
 	}
 	out->code = blob + B2L_WIFI_FW_HEADER;
+	if (code >= B2L_WIFI_FW_CODE_MIN + B2L_WIFI_CLM_FOOTER && (code & 3) == 0) {
+		static const char tag[8] = { 'B', '2', 'L', 'C', 'L', 'M', '0', '1' };
+		const unsigned char *footer = out->code + code - B2L_WIFI_CLM_FOOTER;
+		int tagged = 1;
+		for (unsigned i = 0; i < 8; i++) {
+			tagged = tagged && footer[i] == (unsigned char)tag[i];
+		}
+		if (tagged) {
+			unsigned fw = b2l_wifi_fw_le32(footer + 8), clm = b2l_wifi_fw_le32(footer + 12);
+			unsigned room = code - B2L_WIFI_CLM_FOOTER;
+			if (fw < B2L_WIFI_FW_CODE_MIN || fw > room || clm == 0 || clm > B2L_WIFI_CLM_MAX || ((fw + 3) & ~3U) > room ||
+			    ((clm + 3) & ~3U) != room - ((fw + 3) & ~3U)) {
+				out->code = 0;
+				return B2L_WIFI_FW_HEADER_BAD;
+			}
+			out->clm = out->code + ((fw + 3) & ~3U);
+			out->clm_bytes = clm;
+			code = fw;
+		}
+	}
 	out->code_bytes = code;
 	out->nvram = settings;
 	out->nvram_bytes = nvram;
