@@ -86,6 +86,71 @@ static int hfs_b2l_unencrypted_setclass(struct vnode_attr *vap)
     (destination / 'b2l-provider.json').write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
 
 
+CLASS_ACK_HELPER = """#if defined(ARM64_BOARD_CONFIG_B2L) && !CONFIG_PROTECT
+/*
+ * Opt-in (boot argument b2l_hfs_class_ack=1, read at each request): tell a
+ * caller that names a real protection class that the request was taken,
+ * although this volume encrypts nothing and stores no class. Reading the
+ * class back still reports None. iOS services create files with classes
+ * A to C and re-class them later; refusing left such files created but
+ * empty and their owners retrying. Returns 1 when the request was
+ * acknowledged, 0 when the caller has to be answered as before.
+ */
+static int hfs_b2l_class_ack(struct vnode_attr *vap)
+{
+    uint32_t enabled = 0;
+    if (!VATTR_IS_ACTIVE(vap, va_dataprotect_class)) return 0;
+    if (vap->va_dataprotect_class < PROTECTION_CLASS_MIN ||
+        vap->va_dataprotect_class > PROTECTION_CLASS_MAX) return 0;
+    PE_parse_boot_argn("b2l_hfs_class_ack", &enabled, sizeof(enabled));
+    if (enabled != 1) return 0;
+    VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+    return 1;
+}
+#endif
+
+"""
+CLASS_ACK_CREATE = """#if defined(ARM64_BOARD_CONFIG_B2L) && !CONFIG_PROTECT
+	/* Answer a create that names a class before anything exists: otherwise the
+	 * attribute is left unanswered and the caller sees its new file fail. */
+	(void)hfs_b2l_class_ack(vap);
+#endif
+"""
+
+
+def class_acknowledgement(text):
+    """Add the opt-in protection-class acknowledgement to revision-2 hfs_vnops.c.
+
+    The revision-2 setter and its answers are left as they are; with the boot
+    argument absent every path behaves exactly as before.
+    """
+    include = '#include <sys/content_protection.h>\n'
+    setter = '#if defined(ARM64_BOARD_CONFIG_B2L) && !CONFIG_PROTECT\nstatic int hfs_b2l_unencrypted_setclass('
+    call = '    int class_error = hfs_b2l_unencrypted_setclass(vap);\n'
+    declared = '\tint protected_mount = 0;\t\n#endif\n'
+    maker = '\nhfs_makenode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,'
+    if 'hfs_b2l_class_ack' in text or any(text.count(x) != 1 for x in (include, setter, call, declared, maker)):
+        raise SystemExit('Pinned B2L revision-2 HFS class code changed')
+    if not text.index(setter) < text.index(call) < text.index(maker) < text.index(declared):
+        raise SystemExit('Pinned B2L revision-2 HFS class code moved')
+    text = text.replace(include, include + '#include <pexpert/pexpert.h>\n')
+    text = text.replace(setter, CLASS_ACK_HELPER + setter)
+    text = text.replace(call, '    int class_error = hfs_b2l_class_ack(vap) ? 0 : hfs_b2l_unencrypted_setclass(vap);\n')
+    return text.replace(declared, declared + CLASS_ACK_CREATE)
+
+
+def upgrade_class_acknowledgement(destination, data):
+    if data.get('class_ack_revision', 0) == 1:
+        return
+    if data.get('unencrypted_getattr_revision') != 2:
+        raise SystemExit('Class acknowledgement needs the revision-2 unencrypted HFS staging')
+    path = destination / 'core/hfs_vnops.c'
+    path.write_text(class_acknowledgement(path.read_text()))
+    data['class_ack_revision'] = 1
+    data['files'] = hashes(destination)
+    (destination / 'b2l-provider.json').write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('xnu', type=Path)
@@ -105,6 +170,7 @@ def main():
                 data.get('files') != hashes(destination)):
             raise SystemExit('Staged HFS sources were modified or have an unexpected revision')
         upgrade_unencrypted_getattr(destination, data)
+        upgrade_class_acknowledgement(destination, data)
         print('Pinned HFS source already staged and verified')
         return
     source = args.source
@@ -144,6 +210,7 @@ def main():
         data = {'format': 1, 'release': RELEASE, 'source_commit': COMMIT,
                 'upstream': UPSTREAM, 'files': hashes(staged)}
         upgrade_unencrypted_getattr(staged, data)
+        upgrade_class_acknowledgement(staged, data)
         staged.rename(destination)
     print(f'Staged {RELEASE} @ {COMMIT} for unencrypted HFS')
 
