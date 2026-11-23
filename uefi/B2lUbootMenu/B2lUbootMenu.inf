@@ -1,0 +1,25 @@
+## @file
+#  systemd-boot entry "Back to U-Boot menu": marker in RAM + warm reset.
+##
+[Defines]
+  INF_VERSION    = 0x0001001B
+  BASE_NAME      = B2lUbootMenu
+  FILE_GUID      = 6D0E2B71-4C3A-4F8E-9A15-0B7C3E9D2A64
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = B2lUbootMenuMain
+
+[Sources]
+  B2lUbootMenu.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid  ## CONSUMES
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  UefiLib
