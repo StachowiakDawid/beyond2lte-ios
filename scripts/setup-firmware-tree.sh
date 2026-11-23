@@ -18,11 +18,16 @@ MU_SILICIUM=2147dec93fc293ec85b1814a828816130d6f93b7
 MU_BASECORE=762a65dad79e2934cddbefa467b7e2c7b5ee4bc0
 UEFI_MASTER=f122c7024c5eeef2c8c78dfd08c62708c9ef823d
 UEFI_TOUCH=c7846ec9257c322eca6eae4cac7d1801786c95f5
+# Upstream revision whose MshcDxe (SD card driver) scripts/import-sd-firmware.py
+# installs on request. Only fetched here; the checkout stays at MU_SILICIUM.
+MU_SD=cc64daf0e05b7533995e4fd01e0f5043ec26c137
 mu="$dir/Mu-Silicium"; uefi="$dir/beyond2lte-uefi"
 
 if [[ ! -d "$mu/.git" ]]; then git clone https://github.com/Project-Silicium/Mu-Silicium.git "$mu"; fi
 git -C "$mu" checkout --detach "$MU_SILICIUM"
 git -C "$mu" submodule update --init --recursive
+git -C "$mu" cat-file -e "$MU_SD^{commit}" 2>/dev/null || git -C "$mu" fetch -q origin "$MU_SD"
+git -C "$mu" cat-file -e "$MU_SD^{commit}" || { echo "SD driver commit $MU_SD unavailable" >&2; exit 1; }
 [[ "$(git -C "$mu/Mu_Basecore" rev-parse HEAD)" == "$MU_BASECORE" ]] || { echo "Mu_Basecore is not $MU_BASECORE" >&2; exit 1; }
 
 if [[ ! -d "$uefi/.git" ]]; then git clone https://github.com/orhunnx/beyond2lte-uefi.git "$uefi"; fi
@@ -53,4 +58,5 @@ cat <<EOF
 Firmware workspace ready. Build with:
   WORKSPACE=$mu PYTHON_COMMAND=$dir/venv/bin/python CLANG_BIN=$dir/llvm-tools/ \\
   B2L_ENABLE_TOUCH=1 PATH=$dir/venv/bin:\$PATH scripts/build-boot-firmware.sh
+Add B2L_ENABLE_SD=1 for the microSD driver (B2L_ENABLE_SD=probe: read-only probe).
 EOF

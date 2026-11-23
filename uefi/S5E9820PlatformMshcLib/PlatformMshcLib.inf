@@ -1,0 +1,36 @@
+## @file
+#  Exynos 9820 (beyond2lte) board support for Mu-Silicium's MshcDxe.
+#  Installed into Silicon/Samsung/S5E9820Pkg/Library/PlatformMshcLib by
+#  scripts/import-sd-firmware.py.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = PlatformMshcLib
+  FILE_GUID                      = 0c2d5f8e-6a41-4b7c-9d23-5e17a8c4b906
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = PlatformMshcLib|DXE_DRIVER
+
+[Sources]
+  BoardInit.c
+  Cmu.h
+  MshcExynos.h
+  B2lSdPolicy.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SamsungPkg/SamsungPkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  UefiBootServicesTableLib
+  MemoryMapHelperLib
+  DebugLib
+  IoLib
+
+[Protocols]
+  gEfiGpioProtocolGuid               ## CONSUMES
+  gEfiSpeedyProtocolGuid             ## CONSUMES

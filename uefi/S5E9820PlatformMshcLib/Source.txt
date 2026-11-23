@@ -1,0 +1,7 @@
+Modelled on Silicon/Samsung/S5E9830Pkg/Library/PlatformMshcLib of
+https://github.com/Project-Silicium/Mu-Silicium (BSD-2-Clause-Patent).
+
+Exynos 9820 register offsets, pins, supplies and the measured PLL_MMC rate
+are hardware facts taken from the mainline Linux device tree and clock
+driver for this SoC and from measurements on the phone. No code was copied
+from them.

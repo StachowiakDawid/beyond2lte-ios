@@ -3,6 +3,14 @@
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 : "${WORKSPACE:?Set WORKSPACE to the disposable prepared Mu-Silicium tree}"
+# B2L_ENABLE_SD=1 adds the microSD driver and the 9820 board library to the
+# firmware; B2L_ENABLE_SD=probe builds the read-only probe variant instead.
+if [[ "${B2L_ENABLE_SD:-0}" != 0 ]]; then
+  sd_options=()
+  if [[ "$B2L_ENABLE_SD" == probe ]]; then sd_options+=(--probe-only); fi
+  "${PYTHON_COMMAND:-python3}" "$repo_root/scripts/import-sd-firmware.py" \
+    --mu "$WORKSPACE" ${sd_options[@]+"${sd_options[@]}"}
+fi
 "$repo_root/scripts/build-efi.sh"
 loader="$WORKSPACE/Build/B2LXnu/RELEASE_CLANGPDB/AARCH64/XnuLoader.efi"
 touch_options=()
