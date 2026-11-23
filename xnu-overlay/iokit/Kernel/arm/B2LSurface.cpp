@@ -26,7 +26,9 @@
  * Selectors 5, 9, 10 and 27 implement matrix, nonbulk property and bulk
  * attachment updates/readback. Selector 20 (SetPurgeable) records the
  * requested state and reports the previous one; wired surfaces are never
- * reclaimed (b2l_surface_purgeable.h). Unsupported notification, accelerator and
+ * reclaimed (b2l_surface_purgeable.h). Selector 54 (the CoreVideo bridged
+ * key list a process sends once) is accepted and ignored: attachments are
+ * kept by key whatever the list says. Unsupported notification, accelerator and
  * shared-event selectors return kIOReturnUnsupported (logged once).
  */
 #include "B2LSurface.h"
@@ -61,6 +63,7 @@ enum {
 	kB2LSurfaceLimits             = 13,
 	kB2LSurfaceLookupFromPort     = 34,
 	kB2LSurfaceCreatePort         = 35,
+	kB2LSurfaceSetBridgedKeys     = 54,
 };
 
 enum {
@@ -850,6 +853,29 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		args->scalarOutputCount = 1;
 		s->release();
 		b2l_surf_log_once("sel", selector);
+		return kIOReturnSuccess;
+	}
+	case kB2LSurfaceSetBridgedKeys: {
+		/* A 12-byte header followed by serialized key names. Nothing here
+		 * depends on the list, so only its presence is checked; any output
+		 * the caller asked for is returned zeroed, never uninitialized. */
+		uint64_t size = args->structureInputDescriptor != NULL ?
+		    args->structureInputDescriptor->getLength() : args->structureInputSize;
+		if (size < 12) {
+			return kIOReturnBadArgument;
+		}
+		if (args->scalarOutput != NULL) {
+			bzero(args->scalarOutput, args->scalarOutputCount * sizeof(args->scalarOutput[0]));
+		}
+		if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+			bzero(args->structureOutput, args->structureOutputSize);
+		}
+		static unsigned logged;
+		if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 8) {
+			b2l_diag_record("B2L SURF BRIDGED KEYS: pid=%d bytes=%llu scalars=%u out=%u/%llu accepted\n",
+			    proc_selfpid(), size, args->scalarInputCount, args->scalarOutputCount,
+			    (uint64_t)args->structureOutputSize);
+		}
 		return kIOReturnSuccess;
 	}
     default:
