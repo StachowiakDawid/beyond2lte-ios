@@ -1,0 +1,21 @@
+# Display off and on through iOS's own request (IOMobileFramebuffer selector 12).
+# "off" must be all black and "on-again" must match "lit" apart from the clock.
+# The log has a "B2L FB POWER" line for every request. Display is 1440x2904.
+bootarg b2l_fb_blank=1
+frames 8 420000
+sleep 15000
+key home
+settle 1500 20000
+shot lit
+key power
+sleep 4000
+shot off
+key power
+settle 1500 20000
+shot on-again
+key power
+sleep 4000
+key home
+settle 1500 20000
+shot on-by-home
+restart

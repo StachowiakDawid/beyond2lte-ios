@@ -61,6 +61,10 @@ __attribute__((format(printf,1,2))) static void b2l_diag_record(const char *f,..
 static void IOLockLock(void*){assert(!locks);++locks;}
 static void IOLockUnlock(void*){assert(locks==1);--locks;}
 static void b2l_early_gui_present(){++shown;}
+static uint32_t blank_arg;static bool blank_arg_present;
+static bool PE_parse_boot_argn(const char *name,void *out,int bytes){
+ assert(!strcmp(name,"b2l_fb_blank")&&bytes==4);if(blank_arg_present)memcpy(out,&blank_arg,4);return blank_arg_present;
+}
 static void IOLog(const char*,...){}
 static thread_call_param_t pending_owner;
 static bool thread_call_enter(thread_call_t){assert(!pending_owner);++enters;pending_owner=(void*)1;return false;}
@@ -77,7 +81,8 @@ class AppleCLCD {
  struct Layer { B2LSurface *s; int32_t sx, sy, dx, dy, w, h; };
  struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; };
  Job fJob{};bool fBusy=false;thread_call_t fCopyCall=nullptr;uint8_t *fShadow=nullptr;bool fShadowValid=false;
- void swap(const uint8_t*);void waitIdle(void);void runCopy(void);
+ bool fDark=false,fScanout=false;uint8_t *fDarkRow=nullptr;uint32_t fPowerLogs=0;
+ void swap(const uint8_t*);void waitIdle(void);void runCopy(void);bool displayPower(bool on);
  static void copyWorker(thread_call_param_t owner, thread_call_param_t unused);
  /* Scanout is off in this harness: every frame takes the copy path under test. */
  bool flipTo(B2LSurface*,const Layer*){return false;}
@@ -181,10 +186,47 @@ int main(){
   present(0,4);check(4);released();uint64_t w=written();assert(w<=rows*16u&&(rows==0)==(w==0));
  }
  assert(fb.fCopyLogs==64&&begins==64&&ends==64);   /* bounded, always paired */
+
+ /* Display power (selector 12). Not available until enabled: nothing changes. */
+ uint8_t black[16];for(unsigned x=0;x<4;++x)put(black,x*4,0xff000000);
+ auto dark=[&]{for(unsigned y=0;y<3;++y){assert(!memcmp(panel+4+y*20,black,16));
+  for(unsigned x=16;x<20;++x)assert(panel[4+y*20+x]==0xa5);}
+  for(unsigned x=0;x<4;++x)assert(panel[x]==0xa5&&panel[64+x]==0xa5);};
+ assert(!fb.displayPower(false)&&!fb.fDark);check(4);
+ fb.fDarkRow=black;assert(!fb.displayPower(false)&&!fb.fDark);check(4);   // argument absent
+ blank_arg_present=true;assert(!fb.displayPower(false)&&!fb.fDark);check(4);  // b2l_fb_blank=0
+ blank_arg=1;
+ fb.fScanout=true;assert(!fb.displayPower(false)&&!fb.fDark);fb.fScanout=false;
+ // On while on is accepted and does nothing.
+ assert(fb.displayPower(true)&&!fb.fDark);check(4);
+ // Off: the presented pixels go black, padding and guards stay, the shadow keeps the frame.
+ written();assert(fb.displayPower(false)&&fb.fDark&&!fb.fBusy&&locks==0);dark();
+ for(unsigned y=0;y<3;++y)assert(!memcmp(shadow+y*20,surfaces[4].data+8+y*24,16));
+ assert(fb.displayPower(false)&&fb.fDark);dark();
+ // Frames while off reach the shadow only, are released, and still count as presented.
+ uint32_t frames=fb.fFrames;
+ present(0,2);dark();released();assert(written()==0&&fb.fFrames==frames+1&&fb.fShadowValid);
+ for(unsigned y=0;y<3;++y)assert(!memcmp(shadow+y*20,surfaces[2].data+8+y*24,16));
+ // On: the newest frame comes back, and later frames take the dirty path again.
+ assert(fb.displayPower(true)&&!fb.fDark&&!fb.fBusy&&locks==0);check(2);
+ present(0,2);check(2);released();assert(written()==0);
+ present(0,1);check(1);released();assert(written()==48);
+ // Off waits for a queued copy instead of painting under it.
+ fill(5);memset(client,0,sizeof(client));layer(client,0,5);fb.swap(client+0x18);assert(fb.fBusy&&pending_owner);
+ unsigned slept=sleeps;assert(fb.displayPower(false)&&sleeps==slept+1&&!pending_owner);dark();released();
+ for(unsigned y=0;y<3;++y)assert(!memcmp(shadow+y*20,surfaces[5].data+8+y*24,16));
+ // On without a whole frame in the shadow: stay black, the next frame fills the panel.
+ fb.fShadowValid=false;assert(fb.displayPower(true)&&!fb.fDark);dark();
+ written();present(0,3);check(3);released();assert(written()==48&&fb.fShadowValid);
+ // A wake is honoured after the argument is withdrawn; a new off is not.
+ assert(fb.displayPower(false)&&fb.fDark);dark();blank_arg=0;
+ assert(fb.displayPower(true)&&!fb.fDark);check(3);assert(!fb.displayPower(false)&&!fb.fDark);check(3);blank_arg=1;
+ // Before the first iOS frame the console owns the panel: requests are accepted, nothing is painted.
+ fb.fConsolePaused=false;assert(fb.displayPower(false)&&!fb.fDark);check(3);fb.fConsolePaused=true;
 }
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-fb-swap-') as tmp:
  tmp=Path(tmp);src=tmp/'check.cpp';src.write_text(code);binary=tmp/'check'
  subprocess.run(['clang++','-std=c++17','-g','-O1','-Wall','-Wextra','-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',str(root/'xnu-overlay/iokit/Kernel/arm'),str(src),'-o',str(binary)],check=True)
  subprocess.run([str(binary)],check=True)
-print('PASS: native swap fixture through queue, worker and wait; dirty spans, shadow validation, disable masks, bounds and surface releases (ASan/UBSan)')
+print('PASS: native swap fixture through queue, worker and wait; dirty spans, shadow validation, disable masks, bounds, surface releases and display power (ASan/UBSan)')

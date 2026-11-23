@@ -7,7 +7,8 @@
  *   3 default IOSurface port; 4 swap id; 5 swap record (0x588 bytes)
  *   record +0x98 swap id, +0x9c surface IDs, +0xac source rects,
  *   +0x10c destination rects, +0x14c updated-layer mask, +0x150 disabled-layer mask (four layers).
- *   6 wait; 7 display id; 8 dimensions; 18 main; 28 dot pitch;
+ *   6 wait; 7 display id; 8 dimensions; 12 display power (0 off, 1 on;
+ *   honoured only with b2l_fb_blank=1); 18 main; 28 dot pitch;
  *   72 notification control. Unsupported selectors return Unsupported.
  *
  * BGRA layers are copied without resizing, inside SwapEnd: each layer is
@@ -48,6 +49,7 @@ enum {
 	kB2LFBSwapWait                = 6,
 	kB2LFBGetID                   = 7,
 	kB2LFBGetDisplaySize          = 8,
+	kB2LFBSetDisplayPower         = 12,
 	kB2LFBIsMainDisplay           = 18,
 	kB2LFBGetDotPitch             = 28,
 	kB2LFBNotifications           = 72,
@@ -122,6 +124,16 @@ public:
 	thread_call_t fCopyCall;
 	uint8_t      *fShadow;          /* cached copy of what the panel shows */
 	bool          fShadowValid;     /* set once a copy covered the whole panel */
+
+	/* Display off without panel power control (b2l_fb_blank=1): the presented
+	 * area is written black, which an OLED does not light, and frames go to
+	 * the shadow only until iOS turns the display on again. The boot argument
+	 * is read at each request, so a test plan's bootarg step can set it; it
+	 * is off by default until a device run has confirmed selector 12 here. */
+	bool          fDark;            /* guarded by fLock; changed only by the copier's owner */
+	uint8_t      *fDarkRow;         /* one presented row of opaque black */
+	uint32_t      fPowerLogs;
+	bool displayPower(bool on);
 
 	/* Scanout straight from a surface: DECON_F window 5, DMA channel 0, as the
 	 * boot chain set them up for the panel memory (0147 dump). */
@@ -300,6 +312,14 @@ AppleCLCD::start(IOService *provider)
 	uint32_t dirty = 1;
 	PE_parse_boot_argn("b2l_fb_dirty", &dirty, sizeof(dirty));
 	fShadow = dirty ? (uint8_t *)IOMallocData((vm_size_t)fRowBytes * fHeight) : NULL;
+	/* For display-off blanking; whether it is used is decided per request. */
+	fDarkRow = fShadow != NULL ? (uint8_t *)IOMallocData((vm_size_t)fWidth * 4) : NULL;
+	if (fDarkRow != NULL) {
+		for (uint32_t x = 0; x < fWidth; x++) {
+			const uint32_t black = 0xff000000u;
+			memcpy(fDarkRow + (size_t)x * 4, &black, 4);
+		}
+	}
 	uint32_t probe = 0;
 	PE_parse_boot_argn("b2l_fb_probe", &probe, sizeof(probe));
 	if (probe) probeStart();
@@ -660,6 +680,7 @@ AppleCLCD::runCopy(void)
 	job = fJob;
 	fJob.count = 0;
 	bool shadowValid = fShadowValid;
+	bool dark = fDark;      /* stable here: displayPower() owns the copier while it changes */
 	IOLockUnlock(fLock);
 
 	/* Stop console drawing before the first copy, so nothing can draw on
@@ -678,7 +699,7 @@ AppleCLCD::runCopy(void)
 	if (job.count) {
 		__atomic_fetch_add(&fFrames, 1, __ATOMIC_RELAXED);
 	}
-	if (job.count == 1 && flipTo(job.layer[0].s, &job.layer[0])) {
+	if (job.count == 1 && !dark && flipTo(job.layer[0].s, &job.layer[0])) {
 		job.layer[0].s->release();
 		IOLockLock(fLock);
 		fBusy = false;
@@ -686,7 +707,9 @@ AppleCLCD::runCopy(void)
 		IOLockUnlock(fLock);
 		return;
 	}
-	pointAtPanel();         /* a frame the controller cannot take directly: copy it as before */
+	if (!dark) {
+		pointAtPanel();         /* a frame the controller cannot take directly: copy it as before */
+	}
 	uint64_t start = mach_absolute_time(), written = 0, pixels = 0;
 	uint32_t copies = 0, full = 0;
 	bool covered = false;
@@ -704,7 +727,7 @@ AppleCLCD::runCopy(void)
 			 * 8x8 grid of source pixels shows whether the frame is black. */
 			bool trace = fCopyLogs < 64;
 			uint64_t traceStart = 0, traceWritten = written;
-			const char *path = (fShadow != NULL && shadowValid) ? "dirty" : (fShadow != NULL ? "fill" : "full");
+			const char *path = dark ? "dark" : (fShadow != NULL && shadowValid) ? "dirty" : (fShadow != NULL ? "fill" : "full");
 			if (trace) {
 				fCopyLogs++;
 				uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -714,7 +737,12 @@ AppleCLCD::runCopy(void)
 			}
 			int shown = b2l_blit_clip(panelBytes, fWidth, fHeight, fRowBytes, s->memory->getLength(),
 			    s->width, s->height, s->bytesPerRow, s->offset, l->sx, l->sy, l->dx, l->dy, w, h, &r);
-			if (shown && fShadow != NULL && shadowValid) {
+			if (shown && dark) {
+				/* Display off: keep the frame for the wake and leave the black panel alone. */
+				b2l_blit(fShadow, panelBytes, fWidth, fHeight, fRowBytes,
+				    (const void *)src, s->memory->getLength(), s->width, s->height, s->bytesPerRow, s->offset,
+				    l->sx, l->sy, l->dx, l->dy, w, h);
+			} else if (shown && fShadow != NULL && shadowValid) {
 				uint64_t n = 0;
 				b2l_blit_dirty((void *)fPixels, fShadow, panelBytes, fWidth, fHeight, fRowBytes,
 				    (const void *)src, s->memory->getLength(), s->width, s->height, s->bytesPerRow, s->offset,
@@ -841,6 +869,63 @@ AppleCLCD::swap(const uint8_t *rec)
 	} else {
 		runCopy();      /* no worker: copy in SwapEnd, as before */
 	}
+}
+
+/*
+ * iOS's display power request. Off paints the presented area black and sends
+ * later frames to the shadow only; on writes the newest shadowed frame back,
+ * or leaves the panel black for the next frame when no whole frame is held.
+ * Both wait for a running copy and hold off the next one, as a capture does.
+ * Returns false when blanking is not available, so the caller can answer
+ * Unsupported exactly as before this existed.
+ */
+bool
+AppleCLCD::displayPower(bool on)
+{
+	uint32_t enabled = 0;
+	PE_parse_boot_argn("b2l_fb_blank", &enabled, sizeof(enabled));
+	IOLockLock(fLock);
+	bool dark = fDark;
+	IOLockUnlock(fLock);
+	/* A wake is honoured even if the argument has gone: never strand a black panel. */
+	if ((!enabled && !(on && dark)) || fShadow == NULL || fDarkRow == NULL || fScanout) {
+		return false;
+	}
+	IOLockLock(fLock);
+	while (fBusy) {
+		IOLockSleep(fLock, &fBusy, THREAD_UNINT);
+	}
+	/* Before the first iOS frame the panel still belongs to the boot console. */
+	bool change = fConsolePaused && fDark == on;
+	bool restore = fShadowValid;
+	if (change) {
+		fBusy = true;
+	}
+	IOLockUnlock(fLock);
+	if (!change) {
+		return true;
+	}
+	const uint64_t panelBytes = (uint64_t)fRowBytes * fHeight;
+	if (!on) {
+		for (uint32_t y = 0; y < fHeight; y++) {
+			memmove((uint8_t *)fPixels + (size_t)y * fRowBytes, fDarkRow, (size_t)fWidth * 4);
+		}
+	} else if (restore) {
+		b2l_blit((void *)fPixels, panelBytes, fWidth, fHeight, fRowBytes, fShadow, panelBytes,
+		    fWidth, fHeight, fRowBytes, 0, 0, 0, 0, 0, (int32_t)fWidth, (int32_t)fHeight);
+	}
+	__asm__ volatile("dsb sy":::"memory");
+	IOLockLock(fLock);
+	fDark = !on;
+	fBusy = false;
+	IOLockWakeup(fLock, &fBusy, false);
+	IOLockUnlock(fLock);
+	if (fPowerLogs < 64) {
+		fPowerLogs++;
+		b2l_diag_record("B2L FB POWER: display %s, %s\n", on ? "on" : "off",
+		    !on ? "panel black" : (restore ? "shadow restored" : "waiting for a frame"));
+	}
+	return true;
 }
 
 bool
@@ -1018,6 +1103,24 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		out[0] = 0;
 		outCount = 1;
 		break;
+	case kB2LFBSetDisplayPower: {
+		if (args->scalarInputCount < 1 || args->scalarInput == NULL) {
+			return kIOReturnBadArgument;
+		}
+		/* Recorded whether or not blanking is enabled: the first runs show
+		 * which values this iOS build sends for the power key and auto-lock. */
+		static unsigned powerSamples;
+		if (__atomic_fetch_add(&powerSamples, 1, __ATOMIC_RELAXED) < 32) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+			b2l_diag_record("B2L FB POWER: pid=%d request=%llu inputs=%u sec=%llu\n", proc_selfpid(),
+			    args->scalarInput[0], args->scalarInputCount, ns / NSEC_PER_SEC);
+		}
+		if (args->scalarInput[0] > 1 || !fFB->displayPower(args->scalarInput[0] == 1)) {
+			ret = kIOReturnUnsupported;
+		}
+		break;
+	}
 	case kB2LFBGetDisplaySize:
 		out[0] = fFB->fWidth;
 		out[1] = fFB->fHeight;
