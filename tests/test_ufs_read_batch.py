@@ -32,7 +32,7 @@ static int rd(uint64_t lba, uint32_t blocks, void *out) {
  memset((unsigned char *)out + (size_t)real * BS, 0, (size_t)(blocks - real) * BS);
  return 0;
 }
-static struct b2l_ufs_reader r = { BLOCKS, BS, rd, scratch, NULL, 0, 0, 0 };
+static struct b2l_ufs_reader r = { BLOCKS, BS, rd, scratch, NULL, 0, 0, 0, 0 };
 static unsigned read_all(uint64_t off, size_t n, unsigned char *out) {
  size_t done = 0; commands = largest = 0;
  assert(b2l_ufs_read_bytes(&r, off, n, out, &done) == 0 && done == n);

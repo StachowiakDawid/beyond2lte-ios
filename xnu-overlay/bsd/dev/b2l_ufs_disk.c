@@ -64,8 +64,11 @@ static struct b2l_disk b2l_disks[B2L_DISK_UNITS] = {
 static unsigned char b2l_read_scratch[B2L_DISK_UNITS][B2L_UFS_MAX_BLOCK_SIZE];
 static unsigned char b2l_batch_probe[B2L_UFS_MAX_IO_BYTES];
 static int b2l_block_major = -1, b2l_char_major = -1;
-_Static_assert(B2L_SD_MAX_TRANSFER_BYTES == B2L_UFS_MAX_IO_BYTES &&
-    B2L_UFS_MAX_READ_BYTES == B2L_UFS_MAX_IO_BYTES, "one transfer ceiling for every disk");
+/* UFS: one 64 KiB ceiling for reads and writes. The card may take more per
+ * command (its reader's max_io_bytes); every disk advertises its own. */
+_Static_assert(B2L_UFS_MAX_READ_BYTES == B2L_UFS_MAX_IO_BYTES, "one UFS transfer ceiling");
+_Static_assert(B2L_SD_MAX_TRANSFER_BYTES >= B2L_UFS_MAX_IO_BYTES &&
+    B2L_SD_MAX_TRANSFER_BYTES % B2L_UFS_MAX_IO_BYTES == 0, "SD transfer ceiling");
 
 static struct b2l_disk *
 b2l_disk_of(dev_t dev)
@@ -248,15 +251,15 @@ b2l_ioctl_common(dev_t dev, u_long cmd, caddr_t data, int is_char)
 	case DKIOCGETFEATURES:
 		*(uint32_t *)data = 0; break;
 	case DKIOCGETMAXBLOCKCOUNTREAD:
-		*(uint64_t *)data = B2L_UFS_MAX_READ_BYTES / v->sector_size; break;
+		*(uint64_t *)data = b2l_ufs_io_limit(&d->reader) / v->sector_size; break;
 	case DKIOCGETMAXBYTECOUNTREAD:
-		*(uint64_t *)data = B2L_UFS_MAX_READ_BYTES; break;
+		*(uint64_t *)data = b2l_ufs_io_limit(&d->reader); break;
 	case DKIOCGETMAXSEGMENTCOUNTREAD:
 		*(uint64_t *)data = 1; break;
 	case DKIOCGETMAXBLOCKCOUNTWRITE:
-		*(uint64_t *)data = v->writable ? B2L_UFS_MAX_IO_BYTES / v->sector_size : 0; break;
+		*(uint64_t *)data = v->writable ? b2l_ufs_io_limit(&d->reader) / v->sector_size : 0; break;
 	case DKIOCGETMAXBYTECOUNTWRITE:
-		*(uint64_t *)data = v->writable ? B2L_UFS_MAX_IO_BYTES : 0; break;
+		*(uint64_t *)data = v->writable ? b2l_ufs_io_limit(&d->reader) : 0; break;
 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
 		*(uint64_t *)data = v->writable ? 1 : 0; break;
 	default:
@@ -734,6 +737,7 @@ b2l_ufs_disk_init(void)
 		sd->reader.scratch = b2l_read_scratch[B2L_DISK_SD];
 		sd->reader.write = b2l_sd_transport_write;
 		sd->reader.read_batch_bytes = B2L_SD_MAX_TRANSFER_BYTES;
+		sd->reader.max_io_bytes = B2L_SD_MAX_TRANSFER_BYTES;
 		sd->sync = b2l_sd_transport_sync;
 		sd_ready = !b2l_disk_start(sd, card.block_count, card.block_size);
 	}

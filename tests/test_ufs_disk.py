@@ -469,6 +469,21 @@ static void sd_disk_tests(void){
   value=0;assert(!b2l_ioctl_common(514,DKIOCGETBLOCKCOUNT,(void*)&value,0)&&value==16);
   value=0;assert(!b2l_ioctl_common(514,DKIOCISWRITABLE,(void*)&value,0)&&value==1);
   value=9;assert(!b2l_ioctl_common(512,DKIOCISWRITABLE,(void*)&value,0)&&value==0);
+  /* Each disk advertises and keeps to its own transfer ceiling: the card's
+   * reader may carry more than UFS's 64 KiB (here a small one, to see the
+   * split); UFS is unchanged. */
+  SD->reader.max_io_bytes=1024;
+  value=0;assert(!b2l_ioctl_common(514,DKIOCGETMAXBYTECOUNTREAD,(void*)&value,0)&&value==1024);
+  value=0;assert(!b2l_ioctl_common(514,DKIOCGETMAXBYTECOUNTWRITE,(void*)&value,0)&&value==1024);
+  value=0;assert(!b2l_ioctl_common(514,DKIOCGETMAXBLOCKCOUNTWRITE,(void*)&value,0)&&value==2);
+  value=0;assert(!b2l_ioctl_common(512,DKIOCGETMAXBYTECOUNTWRITE,(void*)&value,0)&&value==0);
+  value=0;assert(!b2l_ioctl_common(2,DKIOCGETMAXBYTECOUNTREAD,(void*)&value,0)&&value==65536);
+  {unsigned writes=sd_write_calls;unsigned char four[2048];memset(four,0x3c,sizeof(four));
+   b=(struct buf){.dev=514,.count=2048,.blkno=4,.data=four};b2l_strategy(&b);
+   assert(!b.error&&!b.resid&&sd_write_calls==writes+2&&!memcmp(image+36*512,four,2048));
+   sd_read_calls=0;b=(struct buf){.dev=512,.count=2048,.flags=B_READ,.blkno=36,.data=out+1};b2l_strategy(&b);
+   assert(!b.error&&sd_read_calls==2&&sd_last_count==2&&!memcmp(out+1,four,2048));}
+  SD->reader.max_io_bytes=0;
   /* Character writes use the same authorization. */
   struct uio u=make_uio(1,700,data);assert(!b2l_write(514,&u,0)&&!u.resid&&!memcmp(image+32*512+1,data,700));
   u=make_uio(0,512,data);assert(b2l_write(513,&u,0)==EROFS&&b2l_write(1,&u,0)==EROFS);

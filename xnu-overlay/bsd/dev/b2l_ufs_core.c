@@ -58,8 +58,8 @@ b2l_ufs_capacity(const struct b2l_ufs_reader *r, uint64_t *bytes)
 static uint32_t
 b2l_ufs_direct_blocks(const struct b2l_ufs_reader *r, uint64_t pos, size_t left)
 {
-	size_t limit = r->read_batch_bytes < B2L_UFS_MAX_IO_BYTES ?
-	    r->read_batch_bytes : B2L_UFS_MAX_IO_BYTES;
+	size_t limit = r->read_batch_bytes < b2l_ufs_io_limit(r) ?
+	    r->read_batch_bytes : b2l_ufs_io_limit(r);
 	if (pos % r->block_size) {
 		return 0;
 	}
@@ -220,8 +220,8 @@ b2l_ufs_write_view(struct b2l_ufs_reader *r, uint64_t base, uint64_t size,
 			if (error) return error;
 			*done += n;
 		} else {
-			size_t bytes = remaining > B2L_UFS_MAX_IO_BYTES ?
-			    B2L_UFS_MAX_IO_BYTES : remaining;
+			size_t bytes = remaining > b2l_ufs_io_limit(r) ?
+			    b2l_ufs_io_limit(r) : remaining;
 			uint32_t blocks = (uint32_t)(bytes / r->block_size);
 			error = r->write(pos / r->block_size, blocks,
 			    (const unsigned char *)in + *done);

@@ -25,7 +25,16 @@ struct b2l_ufs_reader {
 	 * one command. Set for UFS only after b2l_ufs_read_batch_check() agreed; the SD
 	 * card sets it at start (512-byte blocks, one command each otherwise). */
 	uint32_t read_batch_bytes;
+	/* Largest transfer one command may carry, reads and writes alike.
+	 * 0: B2L_UFS_MAX_IO_BYTES (UFS). The SD card sets its own, larger one. */
+	uint32_t max_io_bytes;
 };
+
+static inline uint32_t
+b2l_ufs_io_limit(const struct b2l_ufs_reader *r)
+{
+	return r->max_io_bytes ? r->max_io_bytes : B2L_UFS_MAX_IO_BYTES;
+}
 
 struct b2l_gpt_partition {
 	uint64_t first_lba;

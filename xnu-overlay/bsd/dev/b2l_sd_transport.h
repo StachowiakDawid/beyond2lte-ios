@@ -6,7 +6,10 @@
 #else
 #include <stdint.h>
 #endif
-#define B2L_SD_MAX_TRANSFER_BYTES 65536U
+/* 512 KiB a command, the IDMAC ceiling Linux uses on this controller (one
+ * page of 128 descriptors, 4 KiB each). The disk layer advertises it for the
+ * card only; UFS keeps 64 KiB. */
+#define B2L_SD_MAX_TRANSFER_BYTES 524288U
 /* A card needs more than 4 GiB to be block addressed beyond doubt, and the
  * command argument limits it to 2 TiB. */
 #define B2L_SD_MIN_BLOCKS 8388609ULL
