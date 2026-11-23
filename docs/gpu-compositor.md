@@ -84,14 +84,35 @@ Decisions:
   on page faults. Here its address range is reserved in full and the first
   `b2l_gles_heap_mb` (default 32, what the translator uses) are backed. A
   frame that needs more faults and is reported.
-- **Page entries are shareable.** The d200p fork reported that a
-  tiler job read stale vertex output until GPU pages were mapped shareable.
-  Linux's io-pgtable gives Mali pages the outer-shareable encoding (2). This
-  client uses 2 unless `b2l_gpu_pt_sh` says otherwise; the drawing client's
-  default (0) is unchanged.
+- **Page entries are inner-shareable, and bus coherency is off.** This is
+  the setup Panfrost runs with on this phone under Linux (the
+  `exynos9820` entry of the pmOS kernel: AArch64 4 KiB tables, memory
+  attribute `0x88`, `COHERENCY_ENABLE` = 31, pages inner-shareable), where it
+  took glmark2 from 38 job faults a run to none. Three parts:
+  - memory attribute `0x88` (write-back, Mali's own sharing rule): what every
+    mapping here has always used;
+  - shareability 3 in the page entries. With attribute `0x88` that means
+    sharing between the GPU's own cores, which is what a tiler job reading
+    its vertex job's output needs (the d200p fork saw stale vertex data with
+    0). The value was 2 (outer-shareable) until the first device run was
+    prepared; the Mali rule is that write-back memory may not be inner- or
+    outer-shareable *with the CPUs* while coherency is off, and with `0x88`
+    3 is the encoding that does not ask for that. `b2l_gpu_pt_sh=N` overrides;
+    the drawing client's default (0) is unchanged;
+  - `COHERENCY_ENABLE` = 31 ("none") written after every soft reset, which
+    puts back 0 (ACE-Lite). `b2l_gpu_coherency=N` overrides (31, 0, 1;
+    anything else keeps the reset value). Without the argument the drawing
+    client and the boot self-test keep the reset value they have always run
+    with; with it, the boot self-test runs with the value too, so
+    `b2l_gpu_coherency=31` alone is a cheap check that the write does no
+    harm (`bad_pixels=0`, `self test passed`).
 - **TLB.** The whole address space is flushed after every power-up and before
   the first job after any mapping changed. Region flushes are not relied on.
-- **CPU caches.** `COHERENCY_FEATURES` is 0 on this GPU. Memory of our own is
+- **CPU caches.** `COHERENCY_FEATURES` read 0 under XNU (build 0124) and 1
+  (ACE-Lite offered) under Linux. The XNU read is taken before any reset with
+  every core off; the driver now logs it three times (`before reset`,
+  `coherency features=... after reset`, `cores on`) so one boot settles it.
+  Either way the CPU caches are not coherent with the GPU. Memory of our own is
   cleaned and invalidated by the userspace library before each job (it knows
   which buffers the CPU can reach). IOSurfaces are handled in the kernel:
   before a job, each import whose seed moved since it was last cleaned; after
@@ -260,8 +281,16 @@ the GPU has one owner.
 | 256 | Open everything, then give up on purpose: tests the way back |
 
 All are read when backboardd starts or when the client opens, so a test
-plan's `bootarg` step can set them. `b2l_gpu_pt_sh`, `b2l_gpu_as_flush` and
-`b2l_gpu_idle_ms` apply to this client too.
+plan's `bootarg` step can set them. `b2l_gpu_pt_sh` (default 3 here),
+`b2l_gpu_coherency` (default 31 here), `b2l_gpu_as_flush` (default 1 here)
+and `b2l_gpu_idle_ms` apply to this client too.
+
+On a boot from the SD card no plan runs; the same arguments go into the
+card's `b2largs` partition ([sd-card.md](sd-card.md#boot-arguments-on-the-card-b2largs)):
+
+```sh
+sudo python3 b2l-bootargs.py --dev /dev/disk/by-partlabel/b2largs --set "b2l_gles=1 b2l_gles_flags=256"
+```
 
 Fallback, in order:
 
@@ -356,7 +385,8 @@ B2L GLES: library offered to backboardd, start 1, source 1
 B2L GPU UI: libraries selected for backboardd, GLES compositor included
 B2L GPU UI: GLES compositor library loaded: translator standing down
 B2L GLES: buffer objects at 0x44000000..0xc0000000, 768 MiB of memory, heap backed to 32 MiB, options 0x100
-B2L GPU: runtime options idle_ms=50 as_flush=1 pt_sh=2
+B2L GPU: runtime options idle_ms=50 as_flush=1 pt_sh=3 (default for buffer objects)
+B2L GPU: coherency features=0x... enable after reset=0x0 now=0x1f (none written, default for buffer objects)
 B2L GLES: buffer-object client opened by pid ...
 B2L GLES: hook: installed, QuartzCore slide 0x...
 B2L GLES: eagl: context on Mali-G76 (Panfrost), OpenGL ES 3.1 Mesa 25.0.7, options 0x100
@@ -370,7 +400,8 @@ client opens, Panfrost starts on the real GPU, **the GPU draws what Mesa asks
 (both self-tests compare pixels)**, and that giving up leaves a working
 software UI: the shots must match a `tour-cpu.txt` run. If a self-test fails,
 its line names the step and the pixels it read; `b2l_gles_flags` 32, 64 and
-128, then `b2l_gpu_pt_sh=3`, are the things to vary.
+128, then `b2l_gpu_pt_sh=2` and `0`, then `b2l_gpu_coherency=0`, are the
+things to vary.
 
 **2. The window server on GLES.** `tests/plans/gles-check.txt`. After the
 lines above (options 0x0, no "give up"):
@@ -418,6 +449,36 @@ line: GPU time against cache-cleaning time. Then `b2l_gpu_idle_ms=500`.
 without `b2l_gles=1` is the old behaviour on the same BOOT image. The
 published library stays in `/usr/local/lib` and is inert. Flashing the
 previous BOOT image removes the kernel side entirely.
+
+### From the SD card
+
+The plans above need the UFS root. With the root on the card the steps are
+the same and the arguments come from `b2largs`; the log is read with
+`adb shell log 200000` or from `b2llog`. Before each step: boot Linux, set the
+arguments, boot iOS. Every boot must show `B2L ARGS: card arguments applied:
+...` with exactly the text set (or `none set`), and as on every boot
+
+```
+B2L GPU: before reset coherency_features=0x... coherency_enable=0x... jm_config=0x...
+B2L GPU: coherency features=0x... enable after reset=0x0 now=0x0 (reset value kept, default)
+B2L GPU: cores on coherency_features=0x... coherency_enable=0x0
+B2L GPU: run=0 job done ns=... bad_pixels=0 first=0xff2040c0     (four runs)
+B2L GPU: pass tiler_ns=... fragment_ns=... bad_pixels=0
+B2L GPU: self test passed
+```
+
+| Step | `b2largs` text | Shows |
+| --- | --- | --- |
+| D0a | `--clear` | Nothing changed: `B2L ARGS: ... none set`, `B2L GLES: library publication error=0 bytes=...`, no other `B2L GLES` line, UI as before on the translator |
+| D0b | `b2l_gpu_coherency=31` | The write is harmless: `now=0x1f (none written, b2l_gpu_coherency)` twice (self-test, then the translator's start), `bad_pixels=0`, `self test passed`, UI as before, no `B2L GPU: job` fault lines, no `coherency enable was` line |
+| D1 | `b2l_gles=1 b2l_gles_flags=256` | The rehearsal of step 1 above, ending in `asked to give up`; UI on the software renderer |
+| D2 | `b2l_gles=1` | Step 2 above: the window server on GLES |
+
+If D2 shows faults or a wrong picture, vary one thing per boot:
+`b2l_gles=1 b2l_gpu_pt_sh=2`, `b2l_gles=1 b2l_gpu_coherency=0`,
+`b2l_gles=1 b2l_gles_flags=240` (no AFBC, transaction elimination, IDVS or
+framebuffer fetch), `b2l_gles=1 b2l_gles_flags=2` (upload instead of import).
+To go back: `--clear`.
 
 ## Open points
 

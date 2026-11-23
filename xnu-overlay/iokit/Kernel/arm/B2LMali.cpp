@@ -150,7 +150,6 @@ b2l_gpu_drain(void)
 #define B2L_BO_ARENA_END       0xc0000000ull
 #define B2L_BO_OWN_MB          768u    /* default; b2l_gles_bo_mb overrides it */
 #define B2L_BO_HEAP_MB         32u     /* default; b2l_gles_heap_mb overrides it */
-#define B2L_BO_SHARE           2u      /* outer shareable, as Linux maps Mali pages */
 #define B2L_BO_STATS_EVERY     2000    /* jobs per log line */
 #define B2L_GPU_BOOST_KHZ      433000          /* the stock tree's sustainable level */
 #define B2L_GPU_UNGUARDED_KHZ  325000          /* the most without a temperature */
@@ -226,8 +225,17 @@ class B2LMali : public IOService {
 	 *                      evictSlot() can only flush while the cores are on,
 	 *                      so a slot evicted while they were off could leave
 	 *                      a stale translation for the next draw.
-	 *   b2l_gpu_pt_sh=N    shareability (0..3) of runtime page entries. */
+	 *   b2l_gpu_pt_sh=N    shareability (0..3) of runtime page entries:
+	 *                      0 for the drawing client, 3 for buffer objects
+	 *                      (b2l_mali_share_choice).
+	 *   b2l_gpu_coherency=N  COHERENCY_ENABLE after every reset: 31 none,
+	 *                      0 ACE-Lite, 1 ACE, anything else the reset value.
+	 *                      Read at start as well, so the boot self-test runs
+	 *                      with it. Unset: the reset value, and 31 for buffer
+	 *                      objects (b2l_mali_coherency_choice). */
 	uint32_t idleMS, powerUps, flushFailures;
+	uint32_t coherencyMode, coherencyLost;  /* what resetGPU() wrote; times a power-up found it gone */
+	bool resetGPU(bool forBuffers, bool report);
 	bool flushOnPowerUp;
 	uint64_t powerUpNS;
 
@@ -432,6 +440,10 @@ B2LMali::identify()
 	    b2l_mali_r(&io, B2L_MALI_AS_PRESENT), b2l_mali_r(&io, B2L_MALI_JS_PRESENT),
 	    b2l_mali_r(&io, B2L_MALI_SHADER_PRESENT), b2l_mali_r(&io, B2L_MALI_TILER_PRESENT),
 	    b2l_mali_r(&io, B2L_MALI_L2_PRESENT), b2l_mali_r(&io, B2L_MALI_COHERENCY));
+	/* As firmware left it, before any reset of ours. */
+	b2l_diag_record("B2L GPU: before reset coherency_features=0x%x coherency_enable=0x%x jm_config=0x%x\n",
+	    b2l_mali_r(&io, B2L_MALI_COHERENCY), b2l_mali_r(&io, B2L_MALI_COHERENCY_ENABLE),
+	    b2l_mali_r(&io, B2L_MALI_JM_CONFIG));
 	if (id != B2L_MALI_GPU_ID) {
 		b2l_diag_record("B2L GPU: unexpected id, stopping\n");
 		return false;
@@ -682,6 +694,34 @@ B2LMali::runPass()
 	}
 }
 
+/*
+ * Soft reset, then the bus coherency protocol, which a reset puts back to
+ * ACE-Lite. false: the reset timed out.
+ */
+bool
+B2LMali::resetGPU(bool forBuffers, bool report)
+{
+	uint32_t argument = 0;
+	int given = PE_parse_boot_argn("b2l_gpu_coherency", &argument, sizeof(argument));
+	uint32_t mode = b2l_mali_coherency_choice(given, argument, forBuffers);
+
+	if (!b2l_mali_soft_reset(&io)) {
+		return false;
+	}
+	uint32_t after_reset = b2l_mali_r(&io, B2L_MALI_COHERENCY_ENABLE);
+	uint32_t now = b2l_mali_set_coherency(&io, mode);
+	coherencyMode = mode;
+	if (report || (mode <= 31 && now != mode)) {
+		b2l_diag_record("B2L GPU: coherency features=0x%x enable after reset=0x%x now=0x%x (%s%s)\n",
+		    b2l_mali_r(&io, B2L_MALI_COHERENCY), after_reset, now,
+		    mode == B2L_MALI_COHERENCY_KEEP ? "reset value kept" :
+		    mode == B2L_MALI_COHERENCY_NONE ? "none written" :
+		    mode == B2L_MALI_COHERENCY_ACE ? "ACE written" : "ACE-Lite written",
+		    given ? ", b2l_gpu_coherency" : forBuffers ? ", default for buffer objects" : ", default");
+	}
+	return true;
+}
+
 void
 B2LMali::selfTest()
 {
@@ -691,7 +731,7 @@ B2LMali::selfTest()
 	if (!allocate() || !buildAddressSpace()) {
 		return;
 	}
-	if (!b2l_mali_soft_reset(&io)) {
+	if (!resetGPU(false, true)) {
 		b2l_diag_record("B2L GPU: soft reset timed out\n");
 		return;
 	}
@@ -702,6 +742,9 @@ B2LMali::selfTest()
 		return;
 	}
 	b2l_diag_record("B2L GPU: cores ready shader=0x%x\n", b2l_mali_r(&io, B2L_MALI_SHADER_READY));
+	/* The same two registers once more: identify() read them with every core off. */
+	b2l_diag_record("B2L GPU: cores on coherency_features=0x%x coherency_enable=0x%x\n",
+	    b2l_mali_r(&io, B2L_MALI_COHERENCY), b2l_mali_r(&io, B2L_MALI_COHERENCY_ENABLE));
 	measureClock();
 	if (b2l_mali_set_as0(&io, pt.tables_pa)) {
 		runTests();
@@ -771,26 +814,28 @@ B2LMali::runtimeBegin(bool forBuffers)
 	    !b2l_mali_pt_init(&pt, (uint64_t *)runtimeTables->getBytesNoCopy(), tables_pa, B2L_RT_TABLES)) {
 		return false;
 	}
-	/* The buffer-object client starts from what Panfrost has on Linux:
-	 * shareable pages, and no translation trusted across a power-down. */
-	uint32_t share = forBuffers ? B2L_BO_SHARE : 0, flush = forBuffers ? 1 : 0;
+	/* The buffer-object client starts from what Panfrost has on Linux on
+	 * this phone: inner-shareable pages, no bus coherency, and no translation
+	 * trusted across a power-down. */
+	uint32_t share = 0, flush = forBuffers ? 1 : 0;
 	idleMS = B2L_RT_IDLE_MS;
 	PE_parse_boot_argn("b2l_gpu_idle_ms", &idleMS, sizeof(idleMS));
 	if (idleMS < B2L_RT_IDLE_MS_MIN) idleMS = B2L_RT_IDLE_MS_MIN;
 	if (idleMS > B2L_RT_IDLE_MS_MAX) idleMS = B2L_RT_IDLE_MS_MAX;
 	PE_parse_boot_argn("b2l_gpu_as_flush", &flush, sizeof(flush));
 	flushOnPowerUp = flush == 1;
-	PE_parse_boot_argn("b2l_gpu_pt_sh", &share, sizeof(share));
-	pt.share = share <= 3 ? B2L_MALI_PT_SHARE(share) : 0;   /* before the first runtime mapping */
+	int shareGiven = PE_parse_boot_argn("b2l_gpu_pt_sh", &share, sizeof(share));
+	share = b2l_mali_share_choice(shareGiven, share, forBuffers);
+	pt.share = B2L_MALI_PT_SHARE(share);                    /* before the first runtime mapping */
 	powerUps = flushFailures = 0;
 	powerUpNS = 0;
-	b2l_diag_record("B2L GPU: runtime options idle_ms=%u as_flush=%d pt_sh=%u\n", idleMS, flushOnPowerUp,
-	    (unsigned)(pt.share >> 8));
+	b2l_diag_record("B2L GPU: runtime options idle_ms=%u as_flush=%d pt_sh=%u (%s)\n", idleMS, flushOnPowerUp,
+	    (unsigned)(pt.share >> 8), shareGiven ? "b2l_gpu_pt_sh" : forBuffers ? "default for buffer objects" : "default");
 	if (!mapMemory(runtimeHeap, B2L_RT_HEAP_VA, B2L_RT_HEAP_BYTES, false)) {
 		return false;
 	}
 	flushTables();
-	if (!b2l_mali_soft_reset(&io)) {
+	if (!resetGPU(forBuffers, true)) {
 		return false;
 	}
 	coresOn = false;
@@ -1194,6 +1239,16 @@ B2LMali::coresUp()
 		return true;
 	}
 	uint64_t begin = nowNS();
+	/* Nothing here cycles the G3D power domain, so the register should hold
+	 * across a core power-down. If it ever does not, put it back and say so. */
+	if (coherencyMode <= 31 && b2l_mali_r(&io, B2L_MALI_COHERENCY_ENABLE) != coherencyMode) {
+		uint32_t found = b2l_mali_r(&io, B2L_MALI_COHERENCY_ENABLE);
+		uint32_t now = b2l_mali_set_coherency(&io, coherencyMode);
+		if (coherencyLost++ < 4) {
+			b2l_diag_record("B2L GPU: coherency enable was 0x%x at power-up %u, written again: 0x%x\n",
+			    found, powerUps, now);
+		}
+	}
 	if (b2l_mali_power_on(&io) != NULL || !b2l_mali_set_as0(&io, pt.tables_pa)) {
 		b2l_mali_power_off(&io);
 		return false;
@@ -1551,7 +1606,7 @@ B2LMali::submit(const struct b2l_mali_submit *request, uint64_t *out)
 	if (status != B2L_MALI_STATUS_DONE) {
 		reportFault((unsigned)submits);
 		/* A faulted address space stays stopped until the GPU is reset. */
-		if (b2l_mali_soft_reset(&io) && b2l_mali_power_on(&io) == NULL) {
+		if (resetGPU(boMode, false) && b2l_mali_power_on(&io) == NULL) {
 			b2l_mali_set_as0(&io, pt.tables_pa);
 		}
 	} else if (request->target) {
@@ -2048,7 +2103,7 @@ B2LMali::boSubmit(const struct b2l_mali_bo_submit *request, const uint32_t *hand
 			    b2l_mali_r(&io, B2L_MALI_GPU_FAULTSTATUS), bo.heap_pages >> 8);
 		}
 		/* A faulted address space stays stopped until the GPU is reset. */
-		if (b2l_mali_soft_reset(&io) && b2l_mali_power_on(&io) == NULL) {
+		if (resetGPU(boMode, false) && b2l_mali_power_on(&io) == NULL) {
 			b2l_mali_set_as0(&io, pt.tables_pa);
 		}
 		tlbStale = true;

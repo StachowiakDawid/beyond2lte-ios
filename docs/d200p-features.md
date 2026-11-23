@@ -15,7 +15,8 @@ Everything that writes to hardware, changes what the GPU or the storage path
 does, or changes an answer given to iOS is off until its argument is set.
 "Plan" means a test plan's `bootarg` step can set it; "loader" means it is read
 before the disk is up and has to be on the loader's command line
-(`uefi/XnuLoader/XnuLoader.c`).
+(`uefi/XnuLoader/XnuLoader.c`). On a boot with an SD card, both kinds can come
+from the card's `b2largs` partition ([sd-card.md](sd-card.md)).
 
 | Argument | Default | Set from | Effect |
 | --- | --- | --- | --- |
@@ -23,7 +24,8 @@ before the disk is up and has to be on the loader's command line
 | `b2l_fb_blank=1` | off | plan | IOMobileFramebuffer selector 12 (0 off, 1 on) blanks the panel to black and restores it |
 | `b2l_gpu_idle_ms=N` | 50 | plan | Time without a job before the Mali cores go off (10–5000) |
 | `b2l_gpu_as_flush=1` | off | plan | Whole-space GPU TLB flush after every power-up |
-| `b2l_gpu_pt_sh=N` | 0 | plan | Shareability bits (0–3) of runtime GPU page entries |
+| `b2l_gpu_pt_sh=N` | 0 (3 for the GLES client) | plan | Shareability bits (0–3) of runtime GPU page entries |
+| `b2l_gpu_coherency=N` | reset value (31 for the GLES client) | loader or card | `COHERENCY_ENABLE` after every GPU reset: 31 none, 0 ACE-Lite, 1 ACE, other values keep the reset value. Also used by the boot self-test |
 | `b2l_charge_keepalive=1` | off | plan | Restart the MAX77705 charger watchdog every poll; re-enable the charger after a watchdog stop |
 | `b2l_hfs_class_ack=1` | off | plan | Acknowledge protection classes 1–7 on the unencrypted volume (reads still report None) |
 | `b2l_ufs_read_batch=1` | off | loader | Whole-block reads as up to 64 KiB commands, after an on-device comparison |

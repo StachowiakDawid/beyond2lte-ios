@@ -57,7 +57,8 @@
 #define B2L_MALI_SHADER_PWRTRANS   0x200
 #define B2L_MALI_TILER_PWRTRANS    0x210
 #define B2L_MALI_L2_PWRTRANS       0x220
-#define B2L_MALI_COHERENCY         0x300
+#define B2L_MALI_COHERENCY         0x300       /* COHERENCY_FEATURES: bit n = protocol n offered */
+#define B2L_MALI_COHERENCY_ENABLE  0x304       /* the protocol in use, a number */
 #define B2L_MALI_THREAD_TLS_ALLOC  0x310
 #define B2L_MALI_JM_CONFIG         0xf00
 #define B2L_MALI_SHADER_CONFIG     0xf04
@@ -361,6 +362,66 @@ b2l_mali_soft_reset(const struct b2l_mali_io *io)
 	b2l_mali_w(io, B2L_MALI_JM_CONFIG,
 	    b2l_mali_r(io, B2L_MALI_JM_CONFIG) | B2L_MALI_IDVS_GROUP_DEFAULT);
 	return 1;
+}
+
+/*
+ * Bus coherency protocol, COHERENCY_ENABLE. A reset leaves 0 there, ACE-Lite:
+ * the GPU then expects the interconnect to keep its caches and the CPUs'
+ * coherent, which this SoC does not do. The vendor driver writes 31 ("none")
+ * after every reset, and Panfrost on this phone lost its job faults after G3D
+ * power-ups when it did the same. A mode above 31 leaves the register alone.
+ * Returns the register as read back.
+ */
+#define B2L_MALI_COHERENCY_ACE_LITE 0u
+#define B2L_MALI_COHERENCY_ACE      1u
+#define B2L_MALI_COHERENCY_NONE     31u
+#define B2L_MALI_COHERENCY_KEEP     0xffffffffu
+
+static inline uint32_t
+b2l_mali_set_coherency(const struct b2l_mali_io *io, uint32_t mode)
+{
+	if (mode <= 31) {
+		b2l_mali_w(io, B2L_MALI_COHERENCY_ENABLE, mode);
+	}
+	return b2l_mali_r(io, B2L_MALI_COHERENCY_ENABLE);
+}
+
+/*
+ * What to write, from boot argument b2l_gpu_coherency (given: was it on the
+ * command line). 0, 1 and 31 are the protocols; any other value asks for the
+ * reset value. Without the argument the drawing client and the boot self-test
+ * keep the reset value, as they always have, and the buffer-object client
+ * (for_buffers) takes "none" as Panfrost does on this phone.
+ */
+static inline uint32_t
+b2l_mali_coherency_choice(int given, uint32_t argument, int for_buffers)
+{
+	if (given) {
+		return argument == B2L_MALI_COHERENCY_ACE_LITE || argument == B2L_MALI_COHERENCY_ACE ||
+		       argument == B2L_MALI_COHERENCY_NONE ? argument : B2L_MALI_COHERENCY_KEEP;
+	}
+	return for_buffers ? B2L_MALI_COHERENCY_NONE : B2L_MALI_COHERENCY_KEEP;
+}
+
+/*
+ * Shareability of runtime page entries from boot argument b2l_gpu_pt_sh.
+ * Every mapping uses memory attribute 0x88: write-back, with the field that
+ * makes an inner-shareable page (3) mean Mali's own internal sharing between
+ * its cores. That is what Panfrost's pages are on this phone, so it is the
+ * buffer-object client's default. Outer-shareable (2) asks for sharing with
+ * the CPUs, which write-back memory may not have while coherency is off. The
+ * drawing client keeps 0, the value all its device results were taken with.
+ */
+#define B2L_MALI_SHARE_BUFFERS      3u
+#define B2L_MALI_SHARE_DRAWING      0u
+
+static inline uint32_t
+b2l_mali_share_choice(int given, uint32_t argument, int for_buffers)
+{
+	if (given && argument <= 3) {
+		return argument;
+	}
+	return for_buffers ? B2L_MALI_SHARE_BUFFERS : B2L_MALI_SHARE_DRAWING;
 }
 
 /* L2 first and off last, as the hardware requires. 0 names the block that failed. */

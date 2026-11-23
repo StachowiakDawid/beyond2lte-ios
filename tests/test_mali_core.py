@@ -28,7 +28,7 @@ static uint8_t *pa_ptr(uint64_t pa) {
 struct gpu {
  uint32_t regs[0x5000 / 4], l2, tiler, shader, irq, job_irq, reset_seen, jobs, tiler_jobs;
  uint64_t transtab; int as_valid, hang, fault_va, ignore_reset, ignore_shader;
- uint32_t reads_before_ready, locks, flushes; uint64_t locked;
+ uint32_t reads_before_ready, locks, flushes, coherency_writes; uint64_t locked;
 } g;
 static int walk(uint64_t va, uint64_t *pa, int write) {
  uint64_t table = g.transtab;
@@ -93,8 +93,10 @@ static uint32_t r(void *c, uint32_t o) {
 }
 static void w(void *c, uint32_t o, uint32_t v) {
  (void)c; assert(o < 0x5000 && !(o & 3));
+ assert(o != 0x300);                         /* COHERENCY_FEATURES is read-only */
  g.regs[o / 4] = v;
  switch (o) {
+ case 0x304: assert(v <= 31); g.coherency_writes++; break;
  case B2L_MALI_GPU_COMMAND:
   if (v == B2L_MALI_CMD_SOFT_RESET) {
    memset(g.regs, 0, sizeof g.regs); g.l2 = g.tiler = g.shader = 0; g.as_valid = 0;
@@ -207,7 +209,33 @@ int main(void) {
  assert(b2l_mali_soft_reset(&io));
  assert(g.regs[B2L_MALI_SHADER_CONFIG / 4] & B2L_MALI_SC_TLS_HASH);
  assert((g.regs[B2L_MALI_JM_CONFIG / 4] >> 16) == 0xf);
+ /* Coherency protocol: a reset leaves 0 (ACE-Lite); only 0..31 are written,
+  * and to COHERENCY_ENABLE, not to the read-only features register. */
+ assert(B2L_MALI_COHERENCY_ENABLE == 0x304 && B2L_MALI_COHERENCY == 0x300);
+ assert(b2l_mali_set_coherency(&io, B2L_MALI_COHERENCY_KEEP) == 0 && g.coherency_writes == 0);
+ assert(b2l_mali_set_coherency(&io, 32) == 0 && g.coherency_writes == 0);
+ assert(b2l_mali_set_coherency(&io, B2L_MALI_COHERENCY_NONE) == 31 && g.coherency_writes == 1);
+ assert(g.regs[0x300 / 4] == 0);
+ assert(b2l_mali_set_coherency(&io, B2L_MALI_COHERENCY_KEEP) == 31 && g.coherency_writes == 1);
+ assert(b2l_mali_soft_reset(&io) && g.regs[0x304 / 4] == 0);  /* gone with a reset: write it after each */
+ assert(b2l_mali_set_coherency(&io, B2L_MALI_COHERENCY_NONE) == 31);
+ /* The policy: an argument wins for both clients; without one the drawing
+  * client keeps the reset value and buffer objects run without coherency. */
+ assert(b2l_mali_coherency_choice(0, 0, 0) == B2L_MALI_COHERENCY_KEEP);
+ assert(b2l_mali_coherency_choice(0, 31, 0) == B2L_MALI_COHERENCY_KEEP);
+ assert(b2l_mali_coherency_choice(0, 0, 1) == 31);
+ assert(b2l_mali_coherency_choice(1, 31, 0) == 31 && b2l_mali_coherency_choice(1, 31, 1) == 31);
+ assert(b2l_mali_coherency_choice(1, 0, 1) == 0 && b2l_mali_coherency_choice(1, 1, 1) == 1);
+ assert(b2l_mali_coherency_choice(1, 255, 1) == B2L_MALI_COHERENCY_KEEP);
+ assert(b2l_mali_coherency_choice(1, 2, 0) == B2L_MALI_COHERENCY_KEEP);
+ /* Shareability: inner-shareable for buffer objects, 0 for the drawing
+  * client, the argument (0..3) for both, a value out of range ignored. */
+ assert(b2l_mali_share_choice(0, 0, 0) == 0 && b2l_mali_share_choice(0, 0, 1) == 3);
+ for (unsigned n = 0; n < 4; n++)
+  assert(b2l_mali_share_choice(1, n, 0) == n && b2l_mali_share_choice(1, n, 1) == n);
+ assert(b2l_mali_share_choice(1, 4, 0) == 0 && b2l_mali_share_choice(1, 4, 1) == 3);
  assert(b2l_mali_power_on(&io) == NULL);
+ assert(g.regs[0x304 / 4] == 31);            /* core power does not touch it */
  assert(b2l_mali_set_as0(&io, tables));
  for (unsigned i = 0; i < pages * 4096 / 4; i++) ((uint32_t *)pa_ptr(rtpa))[i] = 0x5aa55aa5;
  b2l_mali_clear_job(pa_ptr(jobpa), JOB, RT, W, H, S, 0xff2040c0);
@@ -263,4 +291,15 @@ source = (CORE / "B2LMali.cpp").read_text()
 assert "kIODirectionIn)" in source and "B2L_GPU_PMU_PAGE, 4096, kIODirectionIn)" in source
 for forbidden in ("0x18400000", "0x1A240000", "0x1a240000", "smc #", "__smc"):
     assert forbidden not in source, forbidden
+# Every reset in the driver goes through resetGPU(), which writes the coherency
+# protocol again; the arguments are read where the comments say they are.
+assert source.count("b2l_mali_soft_reset(&io)") == 1 and source.count("resetGPU(") == 7, source.count("resetGPU(")
+reset = source[source.index("B2LMali::resetGPU(bool forBuffers, bool report)"):source.index("B2LMali::selfTest()")]
+assert reset.index("b2l_mali_soft_reset(&io)") < reset.index("b2l_mali_set_coherency(&io, mode)")
+assert 'PE_parse_boot_argn("b2l_gpu_coherency", &argument, sizeof(argument))' in reset
+assert "b2l_mali_coherency_choice(given, argument, forBuffers)" in reset
+assert "resetGPU(false, true)" in source and "resetGPU(forBuffers, true)" in source
+assert source.count("resetGPU(boMode, false)") == 2
+assert "share = b2l_mali_share_choice(shareGiven, share, forBuffers);" in source
+assert "B2L_BO_SHARE" not in source
 print("mali core tests passed")
