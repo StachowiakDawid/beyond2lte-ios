@@ -134,7 +134,9 @@ b2l_gpu_drain(void)
 #define B2L_RT_SLOTS           128
 #define B2L_RT_MAPPED_LIMIT    (256ull << 20)
 #define B2L_RT_JOB_TIMEOUT_US  1000000
-#define B2L_RT_IDLE_MS         50
+#define B2L_RT_IDLE_MS         50      /* default; b2l_gpu_idle_ms overrides it */
+#define B2L_RT_IDLE_MS_MIN     10
+#define B2L_RT_IDLE_MS_MAX     5000
 #define B2L_GPU_BOOST_KHZ      433000          /* the stock tree's sustainable level */
 #define B2L_GPU_UNGUARDED_KHZ  325000          /* the most without a temperature */
 #define B2L_GPU_MAX_KHZ        702000
@@ -198,6 +200,14 @@ class B2LMali : public IOService {
 	bool selfTestPassed, runtimeReady, clientOpen, coresOn;
 	thread_call_t idleCall;
 	uint64_t lastJobNS;
+	/* Options read when a client starts the runtime, so a test plan's
+	 * bootarg step can set them. All default to the behaviour before they
+	 * existed:
+	 *   b2l_gpu_idle_ms    time without a job before the cores go off. At a
+	 *                      few frames a second 50 ms makes nearly every frame
+	 *                      pay a power-up and a clock change. */
+	uint32_t idleMS, powerUps;
+	uint64_t powerUpNS;
 
 	/* ACPM; also under runtimeLock. */
 	IOMemoryMap *acpmMailbox, *acpmSram;
@@ -236,7 +246,7 @@ class B2LMali : public IOService {
 	IOReturn createBuffer(uint64_t bytes, uint64_t flags, uint64_t *va, uint64_t *type);
 	IOReturn mapSurface(uint32_t id, uint64_t *out);
 	IOReturn mapRange(task_t task, uint64_t va, uint64_t bytes, uint64_t *gpu_va);
-	static uint64_t lastJobTimeout();
+	uint64_t lastJobTimeout();
 	IOReturn submit(const struct b2l_mali_submit *request, uint64_t *out);
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -702,8 +712,17 @@ B2LMali::runtimeBegin()
 	}
 	addr64_t tables_pa = runtimeTables->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
 	if (!tables_pa || length < B2L_RT_TABLES * 4096 ||
-	    !b2l_mali_pt_init(&pt, (uint64_t *)runtimeTables->getBytesNoCopy(), tables_pa, B2L_RT_TABLES) ||
-	    !mapMemory(runtimeHeap, B2L_RT_HEAP_VA, B2L_RT_HEAP_BYTES, false)) {
+	    !b2l_mali_pt_init(&pt, (uint64_t *)runtimeTables->getBytesNoCopy(), tables_pa, B2L_RT_TABLES)) {
+		return false;
+	}
+	idleMS = B2L_RT_IDLE_MS;
+	PE_parse_boot_argn("b2l_gpu_idle_ms", &idleMS, sizeof(idleMS));
+	if (idleMS < B2L_RT_IDLE_MS_MIN) idleMS = B2L_RT_IDLE_MS_MIN;
+	if (idleMS > B2L_RT_IDLE_MS_MAX) idleMS = B2L_RT_IDLE_MS_MAX;
+	powerUps = 0;
+	powerUpNS = 0;
+	b2l_diag_record("B2L GPU: runtime options idle_ms=%u\n", idleMS);
+	if (!mapMemory(runtimeHeap, B2L_RT_HEAP_VA, B2L_RT_HEAP_BYTES, false)) {
 		return false;
 	}
 	flushTables();
@@ -1110,11 +1129,13 @@ B2LMali::coresUp()
 	if (coresOn) {
 		return true;
 	}
+	uint64_t begin = nowNS();
 	if (b2l_mali_power_on(&io) != NULL || !b2l_mali_set_as0(&io, pt.tables_pa)) {
 		b2l_mali_power_off(&io);
 		return false;
 	}
 	coresOn = true;
+	powerUps++;
 	if (!clockChecked && acpmReady) {
 		b2l_diag_record("B2L ACPM: first change, %u to %u kHz\n", gpuBaseKHz, gpuBoostKHz);
 		b2l_gpu_drain();
@@ -1126,6 +1147,11 @@ B2LMali::coresUp()
 		b2l_diag_record("B2L ACPM: change took %llu ns\n", nowNS() - before);
 		measureClock();
 	}
+	powerUpNS += nowNS() - begin;
+	if (powerUps % 500 == 0) {
+		b2l_diag_record("B2L GPU: %u power-ups took %llu ms in all (idle_ms=%u)\n", powerUps,
+		    powerUpNS / 1000000, idleMS);
+	}
 	return true;
 }
 
@@ -1136,7 +1162,7 @@ B2LMali::idleExpired(thread_call_param_t owner, thread_call_param_t unused __unu
 	B2LMali *self = (B2LMali *)owner;
 
 	IOLockLock(self->runtimeLock);
-	if (self->coresOn && nowNS() - self->lastJobNS >= B2L_RT_IDLE_MS * 1000000ull) {
+	if (self->coresOn && nowNS() - self->lastJobNS >= self->idleMS * 1000000ull) {
 		self->gpuClock(false);
 		b2l_mali_power_off(&self->io);
 		self->coresOn = false;
@@ -1477,7 +1503,7 @@ uint64_t
 B2LMali::lastJobTimeout()
 {
 	uint64_t deadline = 0;
-	clock_interval_to_deadline(B2L_RT_IDLE_MS + 1, kMillisecondScale, &deadline);
+	clock_interval_to_deadline(idleMS + 1, kMillisecondScale, &deadline);
 	return deadline;
 }
 
