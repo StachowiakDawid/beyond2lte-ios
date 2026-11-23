@@ -38,6 +38,9 @@ static _Thread_local unsigned long long host_mpidr;
 void b2l_smp_dump(void) { b2l_early_putc('S'); b2l_early_putc('\n'); }
 static uint64_t host_log_count;static unsigned char host_log_last;
 void b2l_log_append(char c){++host_log_count;host_log_last=(unsigned char)c;}
+/* The first panic asks the persistent log to catch up, once, after its lines. */
+static unsigned host_panic_drains;static uint64_t host_drain_log_count;
+void b2l_log_panic_drain(void){++host_panic_drains;host_drain_log_count=host_log_count;}
 unsigned char iso_font[256*16];
 static volatile uint32_t *host_framebuffer;
 void b2l_early_putc(char c);
@@ -82,7 +85,9 @@ int main(void) {
  b2l_early_fault("first",0x1234,0x5678,0xabcd,4);
  b2l_early_fault("second",0,0,0,0);
  assert(b2l_first_fault.ready&&b2l_first_fault.pc==0x1234&&b2l_first_fault.lr==0x5678);
+ assert(!host_panic_drains);
  panic_format("test %u",17U);
+ assert(host_panic_drains==1&&host_drain_log_count==host_log_count);
  canaries(second,size,width,height,stride);
  /* The first panic owns output; a second CPU cannot modify scanout or log.
   * Later output by the owner may wrap, but cannot erase the retained header. */
@@ -93,7 +98,7 @@ int main(void) {
  logged=host_log_count;host_mpidr=1;
  b2l_early_putc('X');b2l_early_trace("foreign CPU\n");panic_format("nested foreign");
  assert(host_log_count==logged&&memcmp(snapshot,second+64,size)==0);
- host_mpidr=0;panic_format("nested owner");
+ host_mpidr=0;panic_format("nested owner");assert(host_panic_drains==1);
  assert(memcmp(snapshot,second+64,size)==0);
  for(unsigned i=0;i<200;++i)b2l_early_trace("later panic detail %u\n",i);
  assert(memcmp(header,second+64,band)==0);

@@ -189,6 +189,7 @@ b2l_early_panic(const char *fmt, va_list *args)
     b2l_panic_floor = b2l_row + 2 < b2l_rows / 2 ? b2l_row + 2 : b2l_rows / 2;
     b2l_row = b2l_panic_floor; b2l_col = 0;
     __asm__ volatile("dsb sy" ::: "memory");
+    b2l_log_panic_drain();
 }
 
 void b2l_early_relocate(uint64_t base)
