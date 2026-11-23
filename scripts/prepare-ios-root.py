@@ -102,6 +102,33 @@ class Root:
             if os.path.exists(temp):
                 os.unlink(temp)
 
+    def file(self, relative, data, uid=0, gid=0, mode=0o644):
+        """A file with exactly these bytes: written through a temporary
+        name, compared in --verify, only recorded in --dry-run."""
+        path = self.path(relative)
+        self.record('file', relative, uid=uid, gid=gid, mode=oct(mode), bytes=len(data))
+        if self.verify:
+            self.metadata(path, uid, gid, mode)
+            if path.read_bytes() != data:
+                raise ValueError(f'File verification failed: {relative}')
+            return
+        if self.dry_run:
+            return
+        if not path.parent.is_dir():
+            raise ValueError(f'Missing prepared parent for {relative}')
+        fd, temp = tempfile.mkstemp(prefix='.b2l-', dir=path.parent)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chown(temp, uid, gid)
+            os.chmod(temp, mode)
+            os.replace(temp, path)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+
     def pref(self, name, values):
         relative = f'private/var/mobile/Library/Preferences/{name}.plist'
         path = self.path(relative)
@@ -233,6 +260,26 @@ def cryptex_links(root):
     return linked
 
 
+GLES_LIBRARY = 'usr/local/lib/libb2l-gles.dylib'   # B2L_GLES_ROOT_LIBRARY in b2l_gles_seed.h
+
+
+def gles_library(root, library, uid=0, gid=0):
+    """Put the GLES compositor library (scripts/build-gles.py, docs/gpu-compositor.md)
+    where a kernel that carries none looks for it. The kernel takes it only as
+    root's own file that nobody else can write, and backboardd gets it only with
+    boot argument b2l_gles=1."""
+    data = Path(library).read_bytes()
+    # Thin 64-bit Mach-O dylib for arm64e, as backboardd needs.
+    if len(data) < 32 or data[:4] != bytes.fromhex('cffaedfe') or \
+            int.from_bytes(data[4:8], 'little') != 0x0100000c or \
+            int.from_bytes(data[8:12], 'little') & 0xffffff != 2 or int.from_bytes(data[12:16], 'little') != 6:
+        raise ValueError(f'Not an arm64e dynamic library: {library}')
+    root.directory('usr/local')
+    root.directory('usr/local/lib')
+    root.file(GLES_LIBRARY, data, uid, gid, 0o755)
+    return len(data)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mounted_root', type=Path)
@@ -242,6 +289,8 @@ def main():
     parser.add_argument('--no-cryptex-links', action='store_true',
                         help='Only for a root whose cryptex fallback links are already supplied')
     parser.add_argument('--report', type=Path, help='Write local preparation receipt JSON')
+    parser.add_argument('--gles-library', type=Path,
+                        help='Also install this libb2l-gles.dylib as /' + GLES_LIBRARY)
     args = parser.parse_args()
     if not (args.dry_run or args.verify) and os.geteuid() != 0:
         parser.error('Run as root on a writable image with volume ownership enabled')
@@ -284,11 +333,13 @@ def main():
     root.pref('com.apple.Accessibility', {'EnhancedBackgroundContrastEnabled': True})
     ark = activation_ark(root, build, product)
     links = 0 if args.no_cryptex_links else cryptex_links(root)
+    gles = gles_library(root, args.gles_library) if args.gles_library else None
     report = {
         'product_version': product, 'build_version': build, 'dry_run': args.dry_run,
         'verification_only': args.verify,
         'setup_preferences': 'A5-derived keys; iOS runtime acceptance unverified',
-        'activation_ark': ark, 'cryptex_fallback_links': links, 'actions': root.actions,
+        'activation_ark': ark, 'cryptex_fallback_links': links, 'gles_library_bytes': gles,
+        'actions': root.actions,
         'activation_runtime_verified': False,
         'apple_executables_modified': False,
     }
