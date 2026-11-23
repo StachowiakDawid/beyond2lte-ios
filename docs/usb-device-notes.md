@@ -399,6 +399,62 @@ Log lines: `B2L USB: MUIC before the pull-up: switched to AP USB; CTRL1 before
 0x3f after 0x09 ...`, then `connect done, speed 0 (high)`, `setup 80 06 ...`
 and `configured at high speed; ADB interface up`.
 
+## A new boot image over ADB (`flashboot`)
+
+With the system running from the SD card, the next boot image can be written
+from the host, without recovery or another system:
+
+```sh
+shasum -a 256 boot.img
+adb exec-in bootimg < boot.img        # the image into kernel memory
+adb shell flashboot                   # optional: what is staged, its sha256, the target
+adb shell flashboot <sha256>          # check, write, read back, compare
+adb reboot                            # only after "result: ok"
+```
+
+- `bootimg` is not run as a command: its stream is an upload
+  (`ops->upload` in `common/usb/b2l_adb.h`). The image is staged whole, at
+  most 64 MiB, in kernel memory. For this the host may send 16 KiB per write;
+  the phone still sends 4 KiB.
+- `flashboot <sha256>` writes only if the staged image is an Android v1 image
+  with the `B2LXNU02` trailer the loader needs (and a sound Wi-Fi firmware
+  block, if one follows the kernel), its SHA-256 is the one given, and the
+  card has exactly one GPT partition named `BOOT`, inside the card, clear of
+  the partition tables and of every other partition, and large enough. The
+  partition is found by its name in the table read at start, never by a
+  fixed block number.
+- After the write the card is asked to finish, the whole range is read back,
+  compared with the copy in memory and hashed again.
+- Only that partition can be written: `common/boot/b2l_flashboot.h` checks
+  every write against its bounds, and `b2l_sd_flash_write` in the disk layer
+  refuses on its own anything outside it, inside the root's extent or inside
+  another partition. `b2lroot`, `b2llog`, `b2largs`, the partition tables
+  and UFS are out of reach of this command.
+- Nothing restarts the phone. The running system does not read `BOOT` after
+  the loader, so it is unaffected whatever the outcome.
+- The command runs on the ADB thread: while it writes and reads back (some
+  tens of seconds for 40 MiB) no other ADB command is answered.
+
+Lines go to the kernel log as `B2L FLASH:` and to the host:
+
+```
+image 41991052 bytes: Android v1, B2LXNU02 kernel 36110472 bytes, Wi-Fi firmware 1297036 bytes; sha256 9f32...
+target: card partition 1 "BOOT", lba 2048, 131072 blocks (67108864 bytes)
+82014 blocks written; reading them back
+ok: 41991052 bytes in BOOT (partition 1, lba 2048), read back, sha256 9f32...
+result: ok; BOOT holds the new image, the running system is unchanged; `adb reboot` starts it
+```
+
+`result: FAILED: ...; nothing written` leaves the card as it was. `result:
+FAILED: ... (BOOT WAS WRITTEN TO; ...)` means a write, the final status
+check or the read-back failed: the partition may hold a partial image, the
+image stays staged, and `flashboot <sha256>` should be repeated before any
+restart. `adb shell flashboot drop` frees a staged image.
+
+Host tests: `python3 tests/test_flashboot.py` (image checks, partition choice,
+card errors, and that nothing outside `BOOT` is written), `tests/test_adb.py`
+(the upload stream). Not yet run on the phone.
+
 ## Other changes with the switch
 
 - With the root on the SD card (`rd=b2l-sd`) stage 2 is the default: no test

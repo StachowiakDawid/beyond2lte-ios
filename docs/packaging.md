@@ -91,6 +91,11 @@ python3 scripts/package-boot.py \
 python3 scripts/package-boot.py --verify out/first-boot/boot.img
 ```
 
+`--wifi-firmware FILE --wifi-nvram FILE [--wifi-clm FILE]` (all local, never
+committed) append the Wi-Fi chip's firmware, its converted NVRAM and its
+regulatory blob as one checksummed block after the kernel; see [wifi-notes](wifi-notes.md). `--verify` reports it as
+`wifi_firmware`.
+
 The ceiling in this example is an offline packaging constraint; it is **not a
 claim that the connected phone's BOOT partition has that capacity**. Pass
 `--boot-partition-bytes` only after reading the real beyond2lte partition size.
