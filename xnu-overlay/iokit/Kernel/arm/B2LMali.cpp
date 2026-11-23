@@ -209,7 +209,8 @@ class B2LMali : public IOService {
 	 *   b2l_gpu_as_flush=1 drop the whole GPU TLB after each power-up.
 	 *                      evictSlot() can only flush while the cores are on,
 	 *                      so a slot evicted while they were off could leave
-	 *                      a stale translation for the next draw. */
+	 *                      a stale translation for the next draw.
+	 *   b2l_gpu_pt_sh=N    shareability (0..3) of runtime page entries. */
 	uint32_t idleMS, powerUps, flushFailures;
 	bool flushOnPowerUp;
 	uint64_t powerUpNS;
@@ -720,16 +721,19 @@ B2LMali::runtimeBegin()
 	    !b2l_mali_pt_init(&pt, (uint64_t *)runtimeTables->getBytesNoCopy(), tables_pa, B2L_RT_TABLES)) {
 		return false;
 	}
-	uint32_t flush = 0;
+	uint32_t share = 0, flush = 0;
 	idleMS = B2L_RT_IDLE_MS;
 	PE_parse_boot_argn("b2l_gpu_idle_ms", &idleMS, sizeof(idleMS));
 	if (idleMS < B2L_RT_IDLE_MS_MIN) idleMS = B2L_RT_IDLE_MS_MIN;
 	if (idleMS > B2L_RT_IDLE_MS_MAX) idleMS = B2L_RT_IDLE_MS_MAX;
 	PE_parse_boot_argn("b2l_gpu_as_flush", &flush, sizeof(flush));
 	flushOnPowerUp = flush == 1;
+	PE_parse_boot_argn("b2l_gpu_pt_sh", &share, sizeof(share));
+	pt.share = share <= 3 ? B2L_MALI_PT_SHARE(share) : 0;   /* before the first runtime mapping */
 	powerUps = flushFailures = 0;
 	powerUpNS = 0;
-	b2l_diag_record("B2L GPU: runtime options idle_ms=%u as_flush=%d\n", idleMS, flushOnPowerUp);
+	b2l_diag_record("B2L GPU: runtime options idle_ms=%u as_flush=%d pt_sh=%u\n", idleMS, flushOnPowerUp,
+	    (unsigned)(pt.share >> 8));
 	if (!mapMemory(runtimeHeap, B2L_RT_HEAP_VA, B2L_RT_HEAP_BYTES, false)) {
 		return false;
 	}

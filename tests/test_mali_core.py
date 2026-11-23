@@ -185,6 +185,19 @@ int main(void) {
  leaf = ct + 3 * 512;
  assert(leaf[1] & B2L_MALI_PT_EXECUTE && !(leaf[2] & B2L_MALI_PT_EXECUTE));
  assert((leaf[2] | B2L_MALI_PT_EXECUTE) == (0x6000 | B2L_MALI_PT_PAGE));
+ /* Shareability: 0 unless asked for, then on data and code pages alike, and
+  * nothing else in the entry moves. */
+ assert(!(leaf[1] & B2L_MALI_PT_SHARE_MASK) && !(leaf[2] & B2L_MALI_PT_SHARE_MASK) && code.share == 0);
+ assert(B2L_MALI_PT_SHARE(2) == 0x200 && B2L_MALI_PT_SHARE(3) == 0x300 && B2L_MALI_PT_SHARE(7) == 0x300);
+ for (unsigned n = 0; n < 4; n++) {
+  code.share = B2L_MALI_PT_SHARE(n);
+  assert(b2l_mali_pt_map(&code, 0x3000, 0x8000) && b2l_mali_pt_map_code(&code, 0x4000, 0x9000));
+  assert(leaf[3] == (0x8000 | B2L_MALI_PT_PAGE | ((uint64_t)n << 8)));
+  assert(leaf[4] == (0x9000 | (B2L_MALI_PT_PAGE & ~B2L_MALI_PT_EXECUTE) | ((uint64_t)n << 8)));
+ }
+ code.share = ~0ull;                         /* stray bits never reach an entry */
+ assert(b2l_mali_pt_map(&code, 0x3000, 0x8000) && leaf[3] == (0x8000 | B2L_MALI_PT_PAGE | 0x300));
+ code.share = 0;
  unsigned tables_before = code.used;
  b2l_mali_pt_unmap(&code, 0x2000);
  assert(!leaf[2] && leaf[1]);

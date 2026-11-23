@@ -173,6 +173,13 @@ b2l_mali_clear_job(void *page, uint64_t page_va, uint64_t rt_va, uint32_t width,
 	(3ull | (1ull << 6) | (1ull << 10) | (1ull << 54)) /* RW, AF, no execute */
 #define B2L_MALI_PT_EXECUTE        (1ull << 54)       /* clear this for shaders */
 #define B2L_MALI_PT_ADDRESS        0x0000fffffffff000ull
+/* Shareability field of a page entry (bits 9:8), 0..3. The entries built here
+ * have always carried 0 (non-shareable). A job chain whose tiler job reads
+ * what its vertex job has just written needs the two to share one coherency
+ * domain; Linux's io-pgtable gives Mali LPAE pages a shareable encoding for
+ * that. pt->share selects the value for pages mapped afterwards. */
+#define B2L_MALI_PT_SHARE(n)       (((uint64_t)(n) & 3) << 8)
+#define B2L_MALI_PT_SHARE_MASK     B2L_MALI_PT_SHARE(3)
 /* The translation tables cover 48 bits of GPU address. */
 #define B2L_MALI_VA_BITS           48u
 
@@ -180,6 +187,7 @@ struct b2l_mali_pt {
 	uint64_t *tables;
 	uint64_t tables_pa;
 	unsigned used, capacity;
+	uint64_t share;         /* B2L_MALI_PT_SHARE(n), 0 after init */
 };
 
 static inline int
@@ -198,6 +206,7 @@ b2l_mali_pt_init(struct b2l_mali_pt *pt, uint64_t *tables, uint64_t tables_pa,
 	pt->tables_pa = tables_pa;
 	pt->used = 1;
 	pt->capacity = capacity;
+	pt->share = 0;
 	return 1;
 }
 
@@ -251,13 +260,14 @@ b2l_mali_pt_unmap(struct b2l_mali_pt *pt, uint64_t va)
 static inline int
 b2l_mali_pt_map(struct b2l_mali_pt *pt, uint64_t va, uint64_t pa)
 {
-	return b2l_mali_pt_map_flags(pt, va, pa, B2L_MALI_PT_PAGE);
+	return b2l_mali_pt_map_flags(pt, va, pa, B2L_MALI_PT_PAGE | (pt->share & B2L_MALI_PT_SHARE_MASK));
 }
 
 static inline int
 b2l_mali_pt_map_code(struct b2l_mali_pt *pt, uint64_t va, uint64_t pa)
 {
-	return b2l_mali_pt_map_flags(pt, va, pa, B2L_MALI_PT_PAGE & ~B2L_MALI_PT_EXECUTE);
+	return b2l_mali_pt_map_flags(pt, va, pa,
+	           (B2L_MALI_PT_PAGE & ~B2L_MALI_PT_EXECUTE) | (pt->share & B2L_MALI_PT_SHARE_MASK));
 }
 
 /* Register access and bounded wait, supplied by the caller. */
