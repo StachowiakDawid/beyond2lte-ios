@@ -308,21 +308,7 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         Print(L"Unsupported CurrentEL: EL1 is required.\r\n");
         return EFI_UNSUPPORTED;
     }
-    Status = B2lLoadBootPayload(&Kernel, &KernelSize, Dt.random_seed, Dt.wifi_mac, &Run);
-    if (!EFI_ERROR(Status)) {
-        PayloadSeed = TRUE;
-        Dt.has_wifi_mac = b2l_wifi_mac_valid(Dt.wifi_mac);
-        if (Dt.has_wifi_mac) Print(L"B2L: private WiFi address metadata supplied to /chosen\r\n");
-        if (!EFI_ERROR(B2lGetBootUfsLun(&Dt.boot_ufs_lun))) Dt.has_boot_ufs_lun = 1;
-        else Print(L"B2L: BOOT UFS device path unrecognized; native storage will remain unavailable.\r\n");
-    }
-    else if (Status == EFI_NOT_FOUND || Status == EFI_UNSUPPORTED) {
-        Status = OpenRoot(ImageHandle, &Root);
-        if (!EFI_ERROR(Status))
-            Status = ReadFile(Root, L"\\EFI\\B2L\\kernel", B2L_MAX_KERNEL, &Kernel, &KernelSize);
-    }
-    if (EFI_ERROR(Status)) { Print(L"Cannot read XNU payload: %r\r\n", Status); goto Fail; }
-    /* A card is handed to XNU only if firmware brought it up and it carries a
+    /* (diag: before the payload search) A card is handed to XNU only if firmware brought it up and it carries a
      * b2lroot partition. An HFS volume there makes it the root; without the
      * card (or without that volume) the root stays UFS USERDATA as before. */
     if (!EFI_ERROR(B2lSdFirmwareReport(Dt.sd_report))) {
@@ -339,7 +325,22 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             gBS->Stall(60000000);
             Status = EFI_ABORTED; goto Fail;
         }
+    } else Print(L"B2L: no SD firmware report (board library did not run)\r\n");
+    Status = B2lLoadBootPayload(&Kernel, &KernelSize, Dt.random_seed, Dt.wifi_mac, &Run);
+    if (EFI_ERROR(Status)) Print(L"B2L: no BOOT trailer payload on any disk: %r\r\n", Status);
+    if (!EFI_ERROR(Status)) {
+        PayloadSeed = TRUE;
+        Dt.has_wifi_mac = b2l_wifi_mac_valid(Dt.wifi_mac);
+        if (Dt.has_wifi_mac) Print(L"B2L: private WiFi address metadata supplied to /chosen\r\n");
+        if (!EFI_ERROR(B2lGetBootUfsLun(&Dt.boot_ufs_lun))) Dt.has_boot_ufs_lun = 1;
+        else Print(L"B2L: BOOT UFS device path unrecognized; native storage will remain unavailable.\r\n");
     }
+    else if (Status == EFI_NOT_FOUND || Status == EFI_UNSUPPORTED) {
+        Status = OpenRoot(ImageHandle, &Root);
+        if (!EFI_ERROR(Status))
+            Status = ReadFile(Root, L"\\EFI\\B2L\\kernel", B2L_MAX_KERNEL, &Kernel, &KernelSize);
+    }
+    if (EFI_ERROR(Status)) { Print(L"Cannot read XNU payload: %r\r\n", Status); goto Fail; }
     if (!EFI_ERROR(B2lFindSdCard(&SdBlocks, &SdRoot))) {
         Dt.sd_blocks = SdBlocks;
         Print(L"B2L: SD card %lu MiB handed over; root on %a\r\n", SdBlocks >> 11,

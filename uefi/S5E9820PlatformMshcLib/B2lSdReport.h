@@ -29,6 +29,7 @@
 
 #define B2L_SD_FLAG_PROBE_ONLY    0x1
 #define B2L_SD_FLAG_TRAY_IN       0x2
+#define B2L_SD_FLAG_PLL_NO_LOCK   0x4   // PLL_MMC enabled and selected, lock flag clear
 
 #pragma pack(1)
 typedef struct {

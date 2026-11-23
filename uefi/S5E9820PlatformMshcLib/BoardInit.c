@@ -184,9 +184,27 @@ MshcCheckClocks (IN OUT MSHC_HOST *Host)
 {
   UINT32 Pll = MmioRead32 (PLL_CON0_PLL_MMC);
 
-  if ((Pll & (CMU_PLL_ENABLE | CMU_PLL_STABLE)) != (CMU_PLL_ENABLE | CMU_PLL_STABLE)) {
+  if (!(Pll & CMU_PLL_ENABLE)) {
     DEBUG ((EFI_D_ERROR, "%a: PLL_MMC is not Running! PLL_CON0 = 0x%08X\n", __FUNCTION__, Pll));
     return EFI_NOT_READY;
+  }
+
+  // Enabled but the lock flag clear: seen after U-Boot (the PLL idles while
+  // nothing requests its clock). Give it 20 ms; then, if the PLL output is
+  // selected, go on and let card identification decide. The PLL is never
+  // programmed here.
+  for (UINTN Wait = 0; !(Pll & CMU_PLL_STABLE) && Wait < 20; Wait++) {
+    gBS->Stall (1000);
+    Pll = MmioRead32 (PLL_CON0_PLL_MMC);
+  }
+
+  if (!(Pll & CMU_PLL_STABLE)) {
+    if (!(MmioRead32 (CLK_CON_MUX_CLK_FSYS1_MMC_CARD) & CMU_MUX_SEL_PLL_MMC)) {
+      return EFI_NOT_READY;
+    }
+    if (mReport != NULL) {
+      mReport->Flags |= B2L_SD_FLAG_PLL_NO_LOCK;
+    }
   }
 
   if (!(MmioRead32 (CLK_CON_MUX_CLK_FSYS1_MMC_CARD) & CMU_MUX_SEL_PLL_MMC)) {
