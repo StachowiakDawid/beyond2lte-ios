@@ -23,6 +23,14 @@ struct b2l_sd_handoff {
     uint32_t version;
 };
 #define B2L_SD_HANDOFF_VERSION 1U
+/* /chosen "b2l,sd-firmware": the firmware board library's record of the slot
+ * bring-up (uefi/S5E9820PlatformMshcLib/B2lSdReport.h), logged as is. */
+struct b2l_sd_firmware_report {
+    uint32_t magic, version, stage, status, flags, pll_con0, mux, div, gpa1_dat, gpf1_con;
+    uint8_t ldo15_before, ldo2_before, ldo15_after, ldo2_after;
+    uint32_t power_cycles;
+};
+_Static_assert(sizeof(struct b2l_sd_firmware_report) == 48, "firmware SD report layout");
 static inline int b2l_sd_handoff_valid(const struct b2l_sd_handoff *h)
 {
     return h && h->version == B2L_SD_HANDOFF_VERSION && h->block_size == 512U &&

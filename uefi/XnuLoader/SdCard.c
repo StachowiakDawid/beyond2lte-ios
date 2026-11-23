@@ -6,10 +6,26 @@
 #include <Protocol/DiskIo.h>
 #include <Protocol/PartitionInfo.h>
 #include <Protocol/DevicePath.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/DevicePathLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
+
+EFI_STATUS B2lSdFirmwareReport(UINT8 Report[B2L_SD_REPORT_BYTES]) {
+  STATIC CONST EFI_GUID Guid = { 0x6f0b3a52, 0x1d87, 0x4c3e, { 0xa9, 0x14, 0x7b, 0x2e, 0x5c, 0x80, 0xd3, 0x61 } };
+  if (Report == NULL) return EFI_INVALID_PARAMETER;
+  for (UINTN Index = 0; Index < gST->NumberOfTableEntries; Index++) {
+    CONST UINT32 *Words = gST->ConfigurationTable[Index].VendorTable;
+    if (!CompareGuid(&gST->ConfigurationTable[Index].VendorGuid, &Guid) || Words == NULL) continue;
+    // "B2SD", layout version 1.
+    if (Words[0] != 0x44533242 || Words[1] != 1) return EFI_INCOMPATIBLE_VERSION;
+    CopyMem(Report, Words, B2L_SD_REPORT_BYTES);
+    return EFI_SUCCESS;
+  }
+  return EFI_NOT_FOUND;
+}
 
 STATIC EFI_DISK_IO_PROTOCOL *mRootDisk;
 STATIC UINT32 mRootMedia;

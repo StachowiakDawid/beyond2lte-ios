@@ -84,8 +84,17 @@ int b2l_sd_transport_init(struct b2l_sd_geometry *out)
     lck_mtx_lock(&b2l_sd_mutex);
     if(host.initialized) { error=host.error;goto done; }
     host.initialized=1;
-    if(SecureDTLookupEntry(NULL,"/chosen",&chosen)!=kSuccess ||
-        SecureDTGetProperty(chosen,"b2l,sd-card",&property,&size)!=kSuccess) {
+    if(SecureDTLookupEntry(NULL,"/chosen",&chosen)!=kSuccess) { error=ENOENT;goto done; }
+    /* What firmware did with the slot, whether or not a card came of it. */
+    if(SecureDTGetProperty(chosen,"b2l,sd-firmware",&property,&size)==kSuccess &&
+        size==sizeof(struct b2l_sd_firmware_report)) {
+        struct b2l_sd_firmware_report r;
+        memcpy(&r,property,sizeof(r));
+        printf("B2L SD: firmware stage=%u status=0x%x flags=0x%x PLL_CON0=0x%x MUX=0x%x DIV=0x%x GPA1=0x%x GPF1=0x%x LDO15=%02x->%02x LDO2=%02x->%02x cycles=%u\n",
+            r.stage,r.status,r.flags,r.pll_con0,r.mux,r.div,r.gpa1_dat,r.gpf1_con,
+            r.ldo15_before,r.ldo15_after,r.ldo2_before,r.ldo2_after,r.power_cycles);
+    }
+    if(SecureDTGetProperty(chosen,"b2l,sd-card",&property,&size)!=kSuccess) {
         error=ENOENT;goto done;
     }
     if(size!=sizeof(handoff)) { error=EINVAL;goto done; }

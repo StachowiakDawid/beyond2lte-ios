@@ -26,6 +26,7 @@
 #include <Library/BaseLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/IoLib.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Library/MemoryMapHelperLib.h>
 #include <Library/MshcHostBridge.h>
@@ -36,12 +37,53 @@
 #include "Cmu.h"
 #include "MshcExynos.h"
 #include "B2lSdPolicy.h"
+#include "B2lSdReport.h"
 
 //
 // Global Variables
 //
 STATIC EFI_GPIO_PROTOCOL   *mGpioProtocol   = NULL;
 STATIC EFI_SPEEDY_PROTOCOL *mSpeedyProtocol = NULL;
+STATIC B2L_SD_REPORT       *mReport         = NULL;
+STATIC B2L_SD_REPORT        mScratchReport;
+
+/**
+  The Release Firmware Prints nothing, so the Outcome goes into a
+  Configuration Table that the Loader Shows and Hands to the Kernel.
+**/
+STATIC
+VOID
+MshcReportCreate (VOID)
+{
+  STATIC EFI_GUID ReportGuid = B2L_SD_REPORT_GUID;
+
+  mReport = &mScratchReport;
+
+  if (!EFI_ERROR (gBS->AllocatePool (EfiBootServicesData, sizeof (B2L_SD_REPORT), (VOID **)&mReport))) {
+    if (EFI_ERROR (gBS->InstallConfigurationTable (&ReportGuid, mReport))) {
+      gBS->FreePool (mReport);
+      mReport = &mScratchReport;
+    }
+  } else {
+    mReport = &mScratchReport;
+  }
+
+  SetMem (mReport, sizeof (B2L_SD_REPORT), 0);
+
+  mReport->Magic       = B2L_SD_REPORT_MAGIC;
+  mReport->Version     = B2L_SD_REPORT_VERSION;
+  mReport->Flags       = B2L_SD_PROBE_ONLY ? B2L_SD_FLAG_PROBE_ONLY : 0;
+  mReport->Ldo15Before = mReport->Ldo2Before = 0xFF;
+  mReport->Ldo15After  = mReport->Ldo2After  = 0xFF;
+}
+
+STATIC
+EFI_STATUS
+MshcReportStop (IN EFI_STATUS Status)
+{
+  mReport->Status = (UINT32)Status;
+  return Status;
+}
 
 STATIC
 EFI_STATUS
@@ -222,7 +264,7 @@ MshcSetupCardDetect (VOID)
 **/
 STATIC
 VOID
-MshcReportState (VOID)
+MshcReportState (IN BOOLEAN After)
 {
   UINT8 Vmmc  = 0xFF;
   UINT8 Vqmmc = 0xFF;
@@ -252,6 +294,23 @@ MshcReportState (VOID)
   DEBUG ((EFI_D_ERROR,
           "B2L SD: LDO15 vmmc=%02X (%r) LDO2 vqmmc=%02X (%r); 2.8 V on is E8\n",
           Vmmc, VmmcStatus, Vqmmc, VqmmcStatus));
+
+  if (After) {
+    mReport->Ldo15After = EFI_ERROR (VmmcStatus) ? 0xFF : Vmmc;
+    mReport->Ldo2After  = EFI_ERROR (VqmmcStatus) ? 0xFF : Vqmmc;
+  } else {
+    mReport->PllCon0     = MmioRead32 (PLL_CON0_PLL_MMC);
+    mReport->Mux         = MmioRead32 (CLK_CON_MUX_CLK_FSYS1_MMC_CARD);
+    mReport->Div         = MmioRead32 (CLK_CON_DIV_CLK_FSYS1_MMC_CARD);
+    mReport->Gpa1Dat     = MmioRead32 (GPA1_BASE + GPIO_DAT);
+    mReport->Gpf1Con     = MmioRead32 (GPF1_BASE + GPIO_CON);
+    mReport->Ldo15Before = EFI_ERROR (VmmcStatus) ? 0xFF : Vmmc;
+    mReport->Ldo2Before  = EFI_ERROR (VqmmcStatus) ? 0xFF : Vqmmc;
+
+    if (!(mReport->Gpa1Dat & (1U << SD_CARD_DETECT_PIN))) {
+      mReport->Flags |= B2L_SD_FLAG_TRAY_IN;
+    }
+  }
 }
 
 EFI_STATUS
@@ -285,6 +344,10 @@ MshcBoardPowerCycle (IN OUT MSHC_HOST *Host)
   }
 
   DEBUG ((EFI_D_ERROR, "%a: Power Cycling the Card.\n", __FUNCTION__));
+
+  if (mReport != NULL) {
+    mReport->PowerCycles++;
+  }
 
   MshcLdoSet (SD_LDO_VQMMC, FALSE);
   MshcLdoSet (SD_LDO_VMMC, FALSE);
@@ -339,32 +402,44 @@ MshcBoardInit (
     return Status;
   }
 
-  MshcReportState ();
+  MshcReportCreate ();
+  MshcReportState (FALSE);
+
+  mReport->Stage = B2L_SD_STAGE_ENTERED;
 
   if (B2L_SD_PROBE_ONLY) {
     DEBUG ((EFI_D_ERROR, "B2L SD: Probe Only, the Slot is left Untouched.\n"));
-    return EFI_UNSUPPORTED;
+    return MshcReportStop (EFI_UNSUPPORTED);
   }
 
   Status = MshcCheckClocks (Host);
   if (EFI_ERROR (Status)) {
-    return Status;
+    return MshcReportStop (Status);
   }
+
+  mReport->Stage = B2L_SD_STAGE_CLOCKS;
 
   MshcSetupCardDetect ();
 
   // An Empty Tray gets no Power and no Pin Change.
   if (!MshcBoardIsCardPresent (Host)) {
+    mReport->Stage = B2L_SD_STAGE_NO_TRAY;
     return EFI_SUCCESS;
   }
 
   Status = MshcPowerOn ();
+
+  MshcReportState (TRUE);
+
   if (EFI_ERROR (Status)) {
-    return Status;
+    return MshcReportStop (Status);
   }
 
+  mReport->Stage = B2L_SD_STAGE_POWERED;
+
   MshcSetupPins ();
-  MshcReportState ();
+
+  mReport->Stage = B2L_SD_STAGE_READY;
 
   return EFI_SUCCESS;
 }

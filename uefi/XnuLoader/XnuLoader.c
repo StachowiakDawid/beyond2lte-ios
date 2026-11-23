@@ -325,6 +325,21 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     /* A card is handed to XNU only if firmware brought it up and it carries a
      * b2lroot partition. An HFS volume there makes it the root; without the
      * card (or without that volume) the root stays UFS USERDATA as before. */
+    if (!EFI_ERROR(B2lSdFirmwareReport(Dt.sd_report))) {
+        CONST UINT32 *R = (CONST UINT32 *)(VOID *)Dt.sd_report;
+        Dt.has_sd_report = 1;
+        Print(L"B2L: SD firmware stage %u status 0x%x flags 0x%x PLL 0x%x mux 0x%x div 0x%x CD 0x%x\r\n",
+              R[2], R[3], R[4], R[5], R[6], R[7], R[8]);
+        Print(L"B2L: SD supplies LDO15 %02x->%02x LDO2 %02x->%02x (2.8 V on is e8), power cycles %u\r\n",
+              Dt.sd_report[40], Dt.sd_report[42], Dt.sd_report[41], Dt.sd_report[43], R[11]);
+        /* The probe build exists to be read off the screen: it changed
+         * nothing and brought up no card, so there is nothing to boot. */
+        if (R[4] & 1U) {
+            Print(L"B2L: SD probe firmware. Note the two lines above, then force a reset.\r\n");
+            gBS->Stall(60000000);
+            Status = EFI_ABORTED; goto Fail;
+        }
+    }
     if (!EFI_ERROR(B2lFindSdCard(&SdBlocks, &SdRoot))) {
         Dt.sd_blocks = SdBlocks;
         Print(L"B2L: SD card %lu MiB handed over; root on %a\r\n", SdBlocks >> 11,

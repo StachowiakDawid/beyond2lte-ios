@@ -18,6 +18,7 @@
   Cmu.h
   MshcExynos.h
   B2lSdPolicy.h
+  B2lSdReport.h
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -26,6 +27,7 @@
 
 [LibraryClasses]
   BaseLib
+  BaseMemoryLib
   UefiBootServicesTableLib
   MemoryMapHelperLib
   DebugLib

@@ -165,6 +165,14 @@ int main(void)
         c.sd_blocks=bad;assert(b2l_build_device_tree(small,sizeof(small),&c,&used)<0);
     }
     c.sd_blocks=0;assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
+    assert(!memmem(small,used,"b2l,sd-firmware",15));
+    c.has_sd_report=1;for(unsigned i=0;i<sizeof(c.sd_report);i++)c.sd_report[i]=(unsigned char)(i+3);
+    assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
+    {
+        const unsigned char *at=memmem(small,used,"b2l,sd-firmware",16);
+        assert(at && read32(at+32)==48 && !memcmp(at+36,c.sd_report,48));
+    }
+    c.has_sd_report=0;assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
     for(size_t capacity=0;capacity<used;++capacity) {
         size_t ignored=0; memset(small,0x5a,sizeof(small));
         assert(b2l_build_device_tree(small,capacity,&c,&ignored)<0);

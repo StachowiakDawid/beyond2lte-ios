@@ -105,6 +105,7 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
         struct { b2l_u64 blocks; b2l_u32 block_size, version; } card={c->sd_blocks,512,1};
         prop(&w,&chosen,"b2l,sd-card",&card,sizeof(card));
     }
+    if(c->has_sd_report)prop(&w,&chosen,"b2l,sd-firmware",c->sd_report,sizeof(c->sd_report));
     if(c->native_cache_size){
         b2l_u64 cache_range[2]={c->native_cache_base,c->native_cache_size};
         prop(&w,&chosen,"b2l,native-cache",cache_range,sizeof(cache_range));
