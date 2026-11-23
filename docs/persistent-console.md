@@ -110,6 +110,19 @@ The decoder selects the latest valid epoch, reports ignored pages, truncation,
 missing positions and the producer-drop lower bound. It inserts explicit gap
 markers instead of silently joining text across missing positions.
 
+## The same region on the microSD card
+
+The card's `b2llog` partition holds several of these regions, one per boot,
+behind a small superblock; see [microSD card](sd-card.md#console-log-on-the-card-b2llog).
+Unlike the `SYSTEM` tail, that partition is initialized by the kernel when it
+is blank. `scripts/pull-b2l-log.py --raw PARTITION_OR_IMAGE` decodes every
+boot in it with the decoder above.
+
+The worker writes a backlog out in up to 16 consecutive batches instead of one
+batch per wait, and `b2l_log_panic_drain()` lets the first panic wait up to
+2 s for the worker when the panicking context allows it. Both apply to
+either medium.
+
 ## Verification and limits
 
 `bash tests/test-persistent-log.sh` runs actual-source ASan/UBSan tests with a reduced ring size:

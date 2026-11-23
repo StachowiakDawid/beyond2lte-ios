@@ -125,12 +125,98 @@ take the card out.
 
 With the root on the card:
 
-- the persistent log tail and the native cache stay on UFS `SYSTEM`, if that
-  partition is the port's provisioned HFS volume (both HFS headers must match
-  the partition size minus the 16 MiB tail). They need the UFS transport,
-  which needs the boot payload to come from UFS `BOOT`;
+- the persistent console log goes to the card's own `b2llog` partition when
+  there is a usable one (next section), also when the boot image came from
+  the card and there is no UFS transport at all;
+- the native cache stays on UFS `SYSTEM`, and so does the log tail when the
+  card has no usable `b2llog`, if that partition is the port's provisioned
+  HFS volume (both HFS headers must match the partition size minus the 16 MiB
+  tail). They need the UFS transport, which needs the boot payload to come
+  from UFS `BOOT`;
 - the test-plan capture region is UFS `userdata` only and stays off, so
   `b2l-device.py test` plans do not run from an SD root yet.
+
+### Console log on the card (`b2llog`)
+
+A boot from the card has no UFS transport, so the `SYSTEM` log tail is out of
+reach. The card can carry the log itself, in a dedicated GPT partition:
+
+| | |
+| --- | --- |
+| Name | `b2llog`, any letter case, exactly one on the card |
+| Size | 17 MiB to 4 GiB, a multiple of 4096 bytes; **256 MiB** recommended (15 boots) |
+| Type GUID | not examined; use Linux "reserved" `8DA63339-0007-60C0-C436-083AC8230908` so nothing mounts or formats it |
+| Contents | all zero before the first use (at least the first 1 MiB, the first 8 KiB of every 16 MiB step after that, and the last 4 KiB) |
+
+Layout (`xnu-overlay/bsd/dev/b2l_sd_log.h`): two superblock copies in the
+first 8 KiB (`B2LSDLG1`, boot counter, CRC32), then from 1 MiB on one 16 MiB
+**slot** per boot, `(size - 1 MiB) / 16 MiB` of them (at most 64). A slot is
+exactly the framed region of [the persistent console](persistent-console.md),
+so the writer, the worker and the record format are the ones the `SYSTEM` tail
+uses. Boot *n* takes slot `(n - 1) % slots`; the oldest boot is overwritten.
+A slot holds about 14.6 MiB of text; a longer boot keeps its newest text.
+
+Rules the kernel follows (`b2l_start_sd_log` in `b2l_ufs_disk.c`):
+
+- The partition is used only if exactly one partition has the name, its
+  extent lies on the card, overlaps no other partition and not the authorized
+  root, and its size fits the table above.
+- A valid superblock makes it ours. Without one it is initialized only if it
+  is **blank** (the zero check above); anything else is left untouched and
+  reported. To reuse a partition that held something else, or after resizing
+  it, zero it from Linux.
+- Writes go through a private window: the whole partition while it is being
+  validated, then only this boot's slot. No BSD node of the card becomes
+  writable for it; `/dev/b2lsd0pN` of the log stays read-only.
+- Order at start: slot header, flush, superblock, flush, then the log writer.
+  A boot number is never reused: if the newest superblock is lost, the slot
+  headers show which numbers were taken.
+- One log per boot. Root on the card: `b2llog` first, the `SYSTEM` tail if it
+  is not usable. Root on UFS: the `SYSTEM` tail first, `b2llog` if that is not
+  usable. `b2l_system_log=1` (set by the loader) enables both;
+  `b2l_sd_log=0` keeps the card out of it.
+
+Kernel lines:
+
+```
+B2L LOG: SD b2llog p3 persistent console enabled; boot 7 slot 6 of 15; log bytes=16777216
+B2L LOG: SD b2llog p3 persistent console enabled; boot 1 slot 0 of 15 (blank partition initialized); log bytes=16777216
+B2L LOG: the card has no b2llog partition
+B2L LOG: SD b2llog partition rejected error=17 (more than one)
+B2L LOG: SD b2llog partition rejected error=22 (size, alignment or overlap)
+B2L LOG: SD b2llog p3 rejected error=66 (holds foreign data, nothing written; zero it to use it)
+B2L LOG: SD b2llog p3 rejected error=5 (I/O error, not used)
+B2L LOG: SD b2llog p3 overlaps the root; refused
+B2L LOG: SD b2llog p3 slot 6 rejected error=...
+B2L LOG: SYSTEM p25 log tail left alone, the console is on the card; HFS cache bytes=...
+```
+
+After an I/O error a slot header may already have been written, never
+anything outside the partition.
+
+What reaches the card and when: everything printed since the kernel started
+is written in one go when the log starts (the worker no longer stops after
+128 pages while a backlog remains), then every second for the first 300 s
+and every 5 s after that, each batch followed by a status check of the card.
+On the first panic the panicking thread waits up to 2 s for the worker to
+write what is in the ring, which includes the `B2L FIRST PANIC` / `B2L PANIC
+FORMAT` lines, provided it panicked with interrupts and preemption enabled
+and not inside the storage path. The native panic text printed after that,
+and anything in the last 1 s (5 s) before a hard hang or watchdog reset, is
+not on the card.
+
+Reading it, on the phone under postmarketOS (needs `python3`; copy
+`scripts/pull-b2l-log.py` and `scripts/b2l-log-region.py` into one directory):
+
+```sh
+sudo python3 pull-b2l-log.py --raw /dev/disk/by-partlabel/b2llog --list          # boots found
+sudo python3 pull-b2l-log.py --raw /dev/disk/by-partlabel/b2llog --boot last     # newest boot to stdout
+sudo python3 pull-b2l-log.py --raw /dev/disk/by-partlabel/b2llog --output ios-log.txt   # all boots
+```
+
+or from a copy (`sudo dd if=/dev/disk/by-partlabel/b2llog of=b2llog.img bs=1M`,
+then `--raw b2llog.img` anywhere). The path is opened read-only. Each boot
+starts with `===== B2L boot N (slot S, B bytes) =====`.
 
 ## UHS-I and DMA
 
@@ -265,7 +351,8 @@ Host tests:
 scripts/test-sd-transport.sh                 # data path model, two-disk adapter
 scripts/test-loader.sh                       # /chosen properties
 scripts/test-ufs-transport.sh                # device paths
-bash tests/test-persistent-log.sh            # detached SYSTEM layout
+bash tests/test-persistent-log.sh            # detached SYSTEM layout, b2llog
+python3 tests/test_sd_log.py                 # b2llog alone: C code + the reader
 python3 tests/test_import_sd_firmware.py     # importer on a synthetic tree
 python3 tests/test_hfs_provider.py "$XNU"    # rd=b2l-sd in the patched root hook
 ```
@@ -339,7 +426,10 @@ both SD supplies.
    native write programmed and verified by card status`, then the usual boot to
    SpringBoard. Any `B2L SD: read|write ... first error=` line is a transfer
    error with the raw interrupt status; `card disabled` means recovery failed.
-   The persistent log (if `SYSTEM` is provisioned) is pulled from TWRP as today.
+   With a `b2llog` partition on the card: `B2L LOG: SD b2llog pN persistent
+   console enabled; boot 1 slot 0 of 15 (blank partition initialized)`, and the
+   log is read from Linux with `pull-b2l-log.py --raw`. Otherwise the
+   persistent log (if `SYSTEM` is provisioned) is pulled from TWRP as today.
 4. **Soak.** Journal replay after a forced reset during writes; a long copy
    inside iOS; a second card brand. Count retry lines.
 
@@ -396,6 +486,13 @@ replaced. It is the natural next step once the card works.
 9. **Card errors after a write** are detected by one status read once busy has
    ended. A card that reports a programming error later than that is not
    caught until the next command.
+10. **The log shares the card with the root.** Every batch is small (4 KiB
+   pages, one command each, then a status check) and holds the disk lock, so
+   root I/O waits behind it; the first batch after start is the largest. A
+   card error in the log path goes through the same retry and recovery as the
+   root's, and a card that cannot be recovered is disabled for both. The blank
+   check samples the partition (see the table), it does not read all of it.
+   None of this has run on the phone yet.
 
 ## Not done
 
