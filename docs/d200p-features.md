@@ -65,6 +65,10 @@ Each line names the log text that shows the feature ran.
 
 ## Not taken over
 
+(The first item, the OpenGL ES compositor, has since been written,
+host-side only and off by default: see
+[GPU compositor](gpu-compositor.md).)
+
 The Mesa/Panfrost OpenGL ES compositor, real panel sleep over DSIM, the scaled
 render size, the Wi-Fi PCIe probes, the app samplers, the keyboard dictation
 library, the S10 board support and the GitHub workflows were left out: none can

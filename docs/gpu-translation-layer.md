@@ -19,7 +19,7 @@ Metal.
 | Option | Why not, or why |
 | --- | --- |
 | Metal driver bundle for Mali | Covers apps too, but `CA::OGL::MetalContext` alone has about 290 methods (heaps, memoryless textures, tile pipelines, shared events), and every shader arrives as Metal IR that would need a translator to Bifrost. It is all-or-nothing: the screen is black until it all works. |
-| `CA::OGL::GLESContext` over a GLES driver | The class ships, but this has not been shown to be reachable, and iOS's own GLES runs on Metal, so a full GLES stack would still have to be supplied. |
+| `CA::OGL::GLESContext` over a GLES driver | The class ships, but this has not been shown to be reachable, and iOS's own GLES runs on Metal, so a full GLES stack would still have to be supplied. (Since written, host-side only and off by default: [GPU compositor](gpu-compositor.md).) |
 | **`SWContext::draw_elements`** | One function that is handed everything: `(PrimitiveMode, count, const unsigned short *indices, const Vertex *vertices, unsigned, unsigned, ...)`, with blend and texture state on the context. A draw the layer cannot translate falls through to the CPU code, so the UI keeps working throughout and coverage grows one draw type at a time. |
 
 The cost of this choice: it accelerates only Core Animation compositing. Apps
