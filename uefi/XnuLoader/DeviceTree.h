@@ -15,6 +15,8 @@ struct b2l_dt_config {
     b2l_u64 touch_status[24];
     b2l_u32 counter_frequency;
     b2l_u32 boot_ufs_lun, has_boot_ufs_lun;
+    /* 512-byte blocks of the SD card that firmware left running; 0: none. */
+    b2l_u64 sd_blocks;
     unsigned char random_seed[B2L_SEED_BYTES];
     unsigned char wifi_mac[B2L_WIFI_MAC_BYTES];
     b2l_u32 has_wifi_mac;

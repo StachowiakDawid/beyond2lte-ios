@@ -38,10 +38,13 @@ static EFI_STATUS partition(const CHAR16*upper,const CHAR16*lower,struct disk_re
  }
  FreePool(handles);return found==1?EFI_SUCCESS:EFI_NOT_FOUND;
 }
-UINTN B2lStageNativeCache(VOID*destination,UINTN capacity){
+/* The cache is keyed to the root volume: UFS USERDATA, or the card's b2lroot
+ * when the root is on the SD card. SYSTEM itself is always on UFS. */
+UINTN B2lStageNativeCache(VOID*destination,UINTN capacity,BOOLEAN sd_root){
  struct disk_reader system,root;uint8_t vh[512],id[12],headers[8192];struct b2l_cache_fork fork;struct b2l_io view;
- if(capacity<B2L_NC_HEADER||EFI_ERROR(partition(L"SYSTEM",L"system",&system))||
-    EFI_ERROR(partition(L"USERDATA",L"userdata",&root)))return 0;
+ if(capacity<B2L_NC_HEADER||EFI_ERROR(partition(L"SYSTEM",L"system",&system)))return 0;
+ if(sd_root){VOID*disk;if(EFI_ERROR(B2lSdRootDisk(&disk,&root.media,&root.bytes)))return 0;root.disk=disk;}
+ else if(EFI_ERROR(partition(L"USERDATA",L"userdata",&root)))return 0;
  if(read_disk(&root,1024,vh,sizeof(vh))||vh[0]!='H'||(vh[1]!='+'&&vh[1]!='X'))return 0;
  CopyMem(id,vh+104,8);CopyMem(id+8,vh+16,4);
  struct b2l_hfs*h=AllocateZeroPool(sizeof(*h));struct b2l_hfs_file file;

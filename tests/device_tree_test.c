@@ -151,6 +151,20 @@ int main(void)
     assert(development_security_properties==4);
     assert(cpu_nodes==8 && cpu_ids==0xff);
     assert(product_nodes==1 && manifest_nodes==1);
+    /* No card handed over: no property, so the kernel never touches the slot. */
+    assert(!memmem(buf,used,"b2l,sd-card",11));
+    c.sd_blocks=124735488ULL;
+    assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
+    {
+        /* Kernel struct b2l_sd_handoff: 64-bit blocks, block size, version. */
+        const unsigned char *at=memmem(small,used,"b2l,sd-card",12);
+        assert(at && read32(at+32)==16 && read32(at+36)==124735488U && read32(at+40)==0 &&
+            read32(at+44)==512 && read32(at+48)==1);
+    }
+    for(b2l_u64 bad=1;bad;bad=bad==1?8388608ULL:bad==8388608ULL?4294967297ULL:0){
+        c.sd_blocks=bad;assert(b2l_build_device_tree(small,sizeof(small),&c,&used)<0);
+    }
+    c.sd_blocks=0;assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
     for(size_t capacity=0;capacity<used;++capacity) {
         size_t ignored=0; memset(small,0x5a,sizeof(small));
         assert(b2l_build_device_tree(small,capacity,&c,&ignored)<0);

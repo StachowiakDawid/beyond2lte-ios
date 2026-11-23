@@ -12,4 +12,11 @@ EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_B
 // Public LUN identity from the actual loaded BOOT partition's parent path.
 // Returns NOT_FOUND for filesystem fallback or an unrecognized controller.
 EFI_STATUS B2lGetBootUfsLun(UINT32 *Lun);
+// The microSD card that MshcDxe brought up, if it carries exactly one GPT
+// partition labelled b2lroot. Blocks is the whole card in 512-byte blocks.
+// RootIsHfs tells whether that partition starts with an HFS+/HFSX volume.
+// Read-only; NOT_FOUND leaves the card alone for the rest of the boot.
+EFI_STATUS B2lFindSdCard(UINT64 *Blocks, BOOLEAN *RootIsHfs);
+// Byte reader over that b2lroot partition after a successful B2lFindSdCard.
+EFI_STATUS B2lSdRootDisk(VOID **DiskIo, UINT32 *MediaId, UINT64 *Bytes);
 #endif

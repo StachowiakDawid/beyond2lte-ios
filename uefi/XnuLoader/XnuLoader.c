@@ -24,7 +24,7 @@
 extern const UINT8 B2LSecondaryTemplate[], B2LSecondaryTemplateEnd[];
 #include "b2l_cache_core.h"
 #include "b2l_wdt.h"
-UINTN B2lStageNativeCache(VOID*,UINTN);
+UINTN B2lStageNativeCache(VOID*,UINTN,BOOLEAN);
 VOID B2lTouchHandoff(UINT64[24]);
 STATIC_ASSERT(B2L_SEED_BYTES == B2L_BOOT_SEED_SIZE, "BOOT payload and XNU seed sizes must match");
 
@@ -292,7 +292,8 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     EFI_PHYSICAL_ADDRESS Allocation = 0, SecondaryAllocation = 0;
     UINT64 Base, ArenaSize=0, DtPhysical, ArgsPhysical, Used, Entry, Stack;
     struct b2l_handoff_info Handoff;
-    BOOLEAN PayloadSeed = FALSE;
+    BOOLEAN PayloadSeed = FALSE, SdRoot = FALSE;
+    UINT64 SdBlocks = 0;
     struct b2l_run_control Run = { 0, 0, 0 };
     UINT32 WdtCal = 0, WdtCount = 0, WdtStart;
     CHAR8 RunArgs[96];
@@ -321,6 +322,14 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             Status = ReadFile(Root, L"\\EFI\\B2L\\kernel", B2L_MAX_KERNEL, &Kernel, &KernelSize);
     }
     if (EFI_ERROR(Status)) { Print(L"Cannot read XNU payload: %r\r\n", Status); goto Fail; }
+    /* A card is handed to XNU only if firmware brought it up and it carries a
+     * b2lroot partition. An HFS volume there makes it the root; without the
+     * card (or without that volume) the root stays UFS USERDATA as before. */
+    if (!EFI_ERROR(B2lFindSdCard(&SdBlocks, &SdRoot))) {
+        Dt.sd_blocks = SdBlocks;
+        Print(L"B2L: SD card %lu MiB handed over; root on %a\r\n", SdBlocks >> 11,
+              SdRoot ? "SD b2lroot" : "UFS USERDATA (b2lroot holds no HFS volume)");
+    }
     ParseResult = b2l_parse_macho(Kernel, KernelSize, &Mach);
     if (ParseResult != 0) {
         Print(L"Refusing Mach-O: parser error %d\r\n", ParseResult);
@@ -367,7 +376,7 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     UINTN CacheSize=0;
     if(CachePhysical>=Base && CachePhysical-Base<=ArenaSize &&
        B2L_NC_HEADER+B2L_DT_SPACE+sizeof(*Args)+8192<=ArenaSize-(CachePhysical-Base))
-        CacheSize=B2lStageNativeCache((VOID*)(UINTN)CachePhysical,B2L_NC_HEADER);
+        CacheSize=B2lStageNativeCache((VOID*)(UINTN)CachePhysical,B2L_NC_HEADER,SdRoot);
     if(CacheSize){Dt.native_cache_base=CachePhysical;Dt.native_cache_size=CacheSize;}
     DtPhysical = ALIGN_VALUE(CachePhysical+CacheSize, 4096);
     B2lTouchHandoff(Dt.touch_status);
@@ -390,10 +399,11 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     CopyMem(&Args->video, &Dt.video, sizeof(Dt.video));
     /* Bit zero requests a physical framebuffer mapping even after VM init. */
     Args->video.base |= 1;
-    AsciiStrCpyS(Args->command_line, sizeof(Args->command_line),
+    AsciiSPrint(Args->command_line, sizeof(Args->command_line),
                 "-v debug=0x14e serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam "
-                "rd=b2l-userdata b2l_root_rw=1 b2l_unsealed_root=1 b2l_arm64e_compat=1 b2l_pacga_siphash=1 b2l_pacga_pair=1 cs_enforcement_disable=1 "
-                "launchd_unsecure_cache=1 b2l_system_log=1 b2l_native_cache=1 b2l_precompiled=1 b2l_pacga_keyless=1 b2l_userspace_bootstrap=1 exception_log_max_pid=4096");
+                "rd=%a b2l_root_rw=1 b2l_unsealed_root=1 b2l_arm64e_compat=1 b2l_pacga_siphash=1 b2l_pacga_pair=1 cs_enforcement_disable=1 "
+                "launchd_unsecure_cache=1 b2l_system_log=1 b2l_native_cache=1 b2l_precompiled=1 b2l_pacga_keyless=1 b2l_userspace_bootstrap=1 exception_log_max_pid=4096",
+                SdRoot ? "b2l-sd" : "b2l-userdata");
     /* Measure the watchdog tick first: a gated clock or a block the normal
      * world cannot drive leaves the counter still, and then nothing is armed. */
     if (Run.wdt_seconds) {

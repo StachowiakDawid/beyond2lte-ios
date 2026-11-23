@@ -56,6 +56,7 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     static const char *const cpu_names[] = {"cpu0","cpu1","cpu2","cpu3","cpu4","cpu5","cpu6","cpu7"};
     if (!buffer || !c || !used || !c->counter_frequency || capacity < 8 ||
         (c->has_boot_ufs_lun && c->boot_ufs_lun > 7) ||
+        (c->sd_blocks && (c->sd_blocks <= 8388608ULL || c->sd_blocks > 4294967296ULL)) ||
         (c->has_wifi_mac && !b2l_wifi_mac_valid(c->wifi_mac))) return -1;
     cpu_reg = (b2l_u32)(c->mpidr & 0x0000ffffULL);
     /* This isolated SMP target only supports the proven boot MPIDR 0. */
@@ -98,6 +99,12 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     prop(&w, &chosen, "kernel-ctrr-to-be-enabled", &zero, sizeof(zero));
     if(c->has_boot_ufs_lun)
         prop(&w, &chosen, "b2l,boot-ufs-lun", &c->boot_ufs_lun, sizeof(c->boot_ufs_lun));
+    if(c->sd_blocks){
+        /* struct b2l_sd_handoff in the kernel: blocks, block size, version 1.
+         * Only a block-addressed card (above 4 GiB, at most 2 TiB) is named. */
+        struct { b2l_u64 blocks; b2l_u32 block_size, version; } card={c->sd_blocks,512,1};
+        prop(&w,&chosen,"b2l,sd-card",&card,sizeof(card));
+    }
     if(c->native_cache_size){
         b2l_u64 cache_range[2]={c->native_cache_base,c->native_cache_size};
         prop(&w,&chosen,"b2l,native-cache",cache_range,sizeof(cache_range));

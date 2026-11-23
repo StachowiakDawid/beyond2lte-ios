@@ -37,4 +37,25 @@ static inline int b2l_boot_ufs_lun(const void *data,b2l_size size,b2l_u32 *lun)
     }
     return -1;
 }
+/* The SD card behind Mu-Silicium's MshcDxe: its HW_VENDOR_DP (public driver
+ * identity plus one controller byte), then either the end node (the whole
+ * card) or exactly one GPT hard-drive node (a partition of it). Only
+ * controller 0, the single microSD slot, is accepted. */
+static inline int b2l_boot_sd_path(const void *data,b2l_size size,int *partition)
+{
+    static const unsigned char guid[16]={0x8e,0x5d,0x2d,0x1e,0x4a,0x7c,0x19,0x4f,
+        0x9a,0x6b,0x30,0x88,0x21,0x4d,0xc1,0x02};
+    const unsigned char *p=data;
+    b2l_size off=21;
+    int hard_drive=0;
+    if(!p || !partition || size<25 || size>4096)return -1;
+    if(p[0]!=1 || p[1]!=4 || p[2]!=21 || p[3]!=0 || p[20]!=0)return -1;
+    for(unsigned i=0;i<16;i++)if(p[4+i]!=guid[i])return -1;
+    if(p[off]==4 && p[off+1]==1) {
+        if(size-off<42+4 || p[off+2]!=42 || p[off+3]!=0 || p[off+40]!=2 || p[off+41]!=2)return -1;
+        hard_drive=1;off+=42;
+    }
+    if(size-off!=4 || p[off]!=0x7f || p[off+1]!=0xff || p[off+2]!=4 || p[off+3]!=0)return -1;
+    *partition=hard_drive;return 0;
+}
 #endif
