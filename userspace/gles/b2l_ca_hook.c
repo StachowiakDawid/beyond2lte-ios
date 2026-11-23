@@ -329,6 +329,10 @@ make_gles_context(void)
 		b2l_drm_logf("hook: self-test failed; staying on the software renderer");
 		return NULL;
 	}
+	if (info != NULL && (info->options & B2L_EAGL_OPTION_GIVE_UP)) {
+		b2l_drm_logf("hook: asked to give up (b2l_gles_flags bit 8); staying on the software renderer");
+		return NULL;
+	}
 	arguments.api = B2L_CA_GLES_API;
 	arguments.unused = 0;
 	arguments.context = make_object();

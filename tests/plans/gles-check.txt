@@ -1,0 +1,14 @@
+# First GLES compositor run: does the window server come up on the GLES
+# context, and do the lock and home screens appear? The log says how far it
+# got (docs/gpu-compositor.md, "Device test plan").
+bootarg b2l_gles=1
+frames 8 420000
+sleep 15000
+key home
+settle 1500 20000
+shot lock
+swipe 720 2903 720 1300 180
+settle 2000 20000
+shot home
+sleep 5000
+restart

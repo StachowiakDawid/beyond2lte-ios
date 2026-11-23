@@ -20,6 +20,7 @@ extern "C" {
 #define B2L_EAGL_OPTION_LOG_SHADERS     (1u << 3)       /* log the first shader sources even when they compile */
 #define B2L_EAGL_OPTION_NO_FETCH        (1u << 4)       /* do not offer GL_EXT_shader_framebuffer_fetch */
 /* Bits 5 to 7 are the driver's: B2L_GL_OPTION_* in b2l_gl.h. */
+#define B2L_EAGL_OPTION_GIVE_UP         (1u << 8)       /* open everything, then stay on software: tests the way back */
 
 #define B2L_EAGL_MAX_PLANES             4
 

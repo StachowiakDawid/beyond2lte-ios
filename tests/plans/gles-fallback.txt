@@ -1,0 +1,15 @@
+# The way back: the library is loaded and opens the GPU, then gives up on
+# purpose (256). The window server must stay on the software renderer and the
+# shots must match gles-check.txt run without b2l_gles (or tour-cpu.txt).
+bootarg b2l_gles=1
+bootarg b2l_gles_flags=256
+frames 8 420000
+sleep 15000
+key home
+settle 1500 20000
+shot lock
+swipe 720 2903 720 1300 180
+settle 2000 20000
+shot home
+sleep 5000
+restart
