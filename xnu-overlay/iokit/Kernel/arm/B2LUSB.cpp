@@ -4,14 +4,23 @@
  *
  * Staged by the b2l_usb boot argument, read about 60 s after boot so a test
  * plan's `bootarg b2l_usb=N` reaches it:
- *   0  nothing (default)
+ *   0  nothing (default with the root on UFS)
  *   1  read-only probe: power domain, PHY isolation, clock selects, the PHY
  *      link block, and the controller ID only if the power domain is on
  *   2  bring-up: power, HS PHY, controller in device mode at high speed,
  *      enumeration as an ADB interface (0xff/0x42/0x01), ADB over bulk 1
+ *      (default with the root on the SD card, rd=b2l-sd: no test plan can
+ *      set a boot argument there, and ADB is the only way to the log)
  * Events are polled every millisecond by one kernel thread, which also runs
  * the ADB shell commands. Touching the controller with its power domain off
  * hangs the bus; the hardware watchdog then brings the phone back to TWRP.
+ *
+ * The data lines pass through the MAX77705's switch, which a warm reset
+ * leaves open (b2l_muic.h). Stage 2 closes it towards the PHY before the
+ * pull-up and checks it again every 5 s while no host has configured the
+ * gadget. b2l_usb_muic: 0 never talks to the MAX77705, 1 only reads and
+ * logs, 2 (default) also writes CTRL1 when it is not 0x09.
+ * b2l_usb_slow=1 sleeps 6 s after each bring-up step (0162's hang tracing).
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -20,12 +29,16 @@
 #include <pexpert/pexpert.h>
 #include <arm64/b2l_diag.h>
 #include "b2l_adb.h"
+#include "b2l_muic.h"
+#include "b2l_usb_desc.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern "C" void b2l_usb_start(void);
 extern "C" size_t b2l_plan_command(const char *line, char *out, size_t cap);
 extern "C" void b2l_power_request_recovery(const char *why);
 extern "C" int reboot_kernel(int, char *);
+extern "C" int b2l_pmic_i2c_write(uint8_t addr, const uint8_t *bytes, unsigned n);
+extern "C" int b2l_pmic_i2c_read(uint8_t addr, uint8_t reg, uint8_t *out, unsigned n);
 
 #define B2L_USB_PMU        0x15860000ull
 #define B2L_USB_CMU_FSYS0A 0x10A00000ull
@@ -112,6 +125,10 @@ static struct b2l_adb adb;
 static struct { uint32_t len; uint8_t data[B2L_ADB_MAXDATA]; } *queue;
 static uint32_t queue_head, queue_tail;
 static uint32_t events_seen;
+static uint32_t xfer_resource[4];    /* resource index + 1 of a started transfer */
+static bool high_speed = true;
+static uint32_t slow_marks, muic_mode = 2, muic_checks, muic_blind_writes, muic_logs;
+static uint32_t in_len;
 
 /* Logged, then 6 s for the log to reach disk: after a hang, the last mark
  * found in the log names the step that hung. */
@@ -119,7 +136,7 @@ static void
 mark(const char *step)
 {
 	b2l_diag_record("B2L USB: step %s\n", step);
-	IOSleep(6000);
+	IOSleep(slow_marks ? 6000 : 50);
 }
 
 static inline uint32_t rd(volatile uint8_t *b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
@@ -270,7 +287,20 @@ start_trb(unsigned ep, uint32_t offset, uint32_t len, uint32_t type)
 	t->ctrl = type | TRB_LST | TRB_IOC | TRB_HWO | (ep == 2 ? TRB_ISP : 0);
 	__builtin_arm_dsb(15);
 	uint64_t tpa = dma_pa + DMA_TRB(ep);
-	depcmd(ep, DEPCMD_STRTXFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
+	if (depcmd(ep, DEPCMD_STRTXFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0) == 0) {
+		xfer_resource[ep] = ((rd(dwc, DWC3_DEP(ep) + 12) >> 16) & 0x7f) + 1;
+	}
+}
+
+/* End a started transfer so the endpoint can be started again (ForceRM
+ * clear, as the newer programming guides ask for DWC_usb31). */
+static void
+end_xfer(unsigned ep)
+{
+	if (xfer_resource[ep] == 0) return;
+	depcmd(ep, DEPCMD_ENDXFER | ((xfer_resource[ep] - 1) << 16), 0, 0, 0);
+	xfer_resource[ep] = 0;
+	IODelay(200);
 }
 
 static void
@@ -283,35 +313,10 @@ ep0_setup(void)
 static void
 ep0_stall(void)
 {
+	end_xfer(1);
+	end_xfer(0);
 	depcmd(0, DEPCMD_SETSTALL, 0, 0, 0);
 	ep0_setup();
-}
-
-static const uint8_t device_desc[18] = {
-	18, 1, 0x00, 0x02, 0, 0, 0, 64, 0xd1, 0x18, 0xe7, 0x4e, 0x00, 0x01, 1, 2, 3, 1,
-};
-static const uint8_t config_desc[32] = {
-	9, 2, 32, 0, 1, 1, 0, 0x80, 250,
-	9, 4, 0, 0, 2, 0xff, 0x42, 0x01, 4,
-	7, 5, 0x01, 2, 0x00, 0x02, 0,
-	7, 5, 0x81, 2, 0x00, 0x02, 0,
-};
-static const uint8_t qualifier_desc[10] = { 10, 6, 0x00, 0x02, 0, 0, 0, 64, 1, 0 };
-
-static uint32_t
-string_desc(uint8_t index, uint8_t *out)
-{
-	static const char *const strings[] = { NULL, "B2L", "XNU on Galaxy S10+", "b2l-beyond2lte", "ADB Interface" };
-	if (index == 0) {
-		out[0] = 4; out[1] = 3; out[2] = 0x09; out[3] = 0x04;
-		return 4;
-	}
-	if (index >= sizeof(strings) / sizeof(strings[0])) return 0;
-	uint32_t n = (uint32_t)strlen(strings[index]);
-	out[0] = (uint8_t)(2 + 2 * n);
-	out[1] = 3;
-	for (uint32_t i = 0; i < n; i++) { out[2 + 2 * i] = (uint8_t)strings[index][i]; out[3 + 2 * i] = 0; }
-	return 2 + 2 * n;
 }
 
 static void
@@ -325,19 +330,32 @@ bulk_arm(void)
 	start_trb(2, DMA_BULK_OUT, want, TRB_NORMAL);
 }
 
+/* Bulk endpoints off: on a bus reset, a disconnect and SET_CONFIGURATION 0. */
+static void
+bulk_unconfigure(void)
+{
+	end_xfer(2);
+	end_xfer(3);
+	clrb(dwc, DWC3_DALEPENA, (1u << 2) | (1u << 3));
+	configured = false;
+	in_busy = false;
+	queue_head = queue_tail = 0;
+	b2l_adb_reset(&adb);
+}
+
 static void
 bulk_configure(void)
 {
 	if (configured) return;
-	ep_config(2, 2, 512, 0, 0);
-	ep_config(3, 2, 512, 1, 0);
+	ep_config(2, 2, b2l_usb_bulk_mps(high_speed), 0, 0);
+	ep_config(3, 2, b2l_usb_bulk_mps(high_speed), 1, 0);
 	setb(dwc, DWC3_DALEPENA, (1u << 2) | (1u << 3));
 	configured = true;
 	in_busy = false;
 	queue_head = queue_tail = 0;
 	b2l_adb_reset(&adb);
 	bulk_arm();
-	b2l_diag_record("B2L USB: configured; ADB interface up\n");
+	b2l_diag_record("B2L USB: configured at %s speed; ADB interface up\n", high_speed ? "high" : "full");
 }
 
 static void
@@ -348,7 +366,8 @@ in_pump(void)
 	memcpy(dma + DMA_BULK_IN, queue[i].data, queue[i].len);
 	queue_head++;
 	in_busy = true;
-	start_trb(3, DMA_BULK_IN, queue[i].len, TRB_NORMAL);
+	in_len = queue[i].len;
+	start_trb(3, DMA_BULK_IN, in_len, TRB_NORMAL);
 }
 
 static void
@@ -398,7 +417,8 @@ ep0_handle_setup(void)
 {
 	const uint8_t *s = dma + DMA_SETUP;
 	uint8_t type = s[0], req = s[1];
-	uint16_t value = (uint16_t)(s[2] | s[3] << 8), length = (uint16_t)(s[6] | s[7] << 8);
+	uint16_t value = (uint16_t)(s[2] | s[3] << 8), index = (uint16_t)(s[4] | s[5] << 8);
+	uint16_t length = (uint16_t)(s[6] | s[7] << 8);
 	uint8_t *buf = dma + DMA_EP0;
 	uint32_t n = 0;
 	bool in = type & 0x80, ok = true;
@@ -406,22 +426,31 @@ ep0_handle_setup(void)
 	if ((type & 0x60) != 0) {
 		ok = false;                                    /* class/vendor requests: none */
 	} else if (req == 6 && in) {                       /* GET_DESCRIPTOR */
-		switch (value >> 8) {
-		case 1: memcpy(buf, device_desc, n = sizeof(device_desc)); break;
-		case 2: memcpy(buf, config_desc, n = sizeof(config_desc)); break;
-		case 3: n = string_desc((uint8_t)value, buf); ok = n != 0; break;
-		case 6: memcpy(buf, qualifier_desc, n = sizeof(qualifier_desc)); break;
-		default: ok = false;
-		}
+		n = b2l_usb_get_descriptor(value, high_speed, buf);
+		ok = n != 0;
 	} else if (req == 5 && !in) {                      /* SET_ADDRESS */
 		pending_address = (uint8_t)(value & 0x7f);
 		wr(dwc, DWC3_DCFG, (rd(dwc, DWC3_DCFG) & ~(0x7fu << 3)) | ((uint32_t)pending_address << 3));
 	} else if (req == 9 && !in) {                      /* SET_CONFIGURATION */
 		if (value == 1) bulk_configure();
+		else if (value == 0) bulk_unconfigure();
+		else ok = false;
 	} else if (req == 8 && in) {                       /* GET_CONFIGURATION */
 		buf[0] = configured ? 1 : 0; n = 1;
 	} else if (req == 0 && in) {                       /* GET_STATUS */
 		buf[0] = 0; buf[1] = 0; n = 2;
+	} else if (req == 1 && (type & 0x1f) == 2 && value == 0) {   /* CLEAR_FEATURE(ENDPOINT_HALT) */
+		/* adb on macOS clears both pipes when it opens the interface and
+		 * starts again at DATA0: the endpoint's sequence has to follow. */
+		int phys = b2l_usb_physical_ep(index);
+		ok = phys >= 0;
+		if (phys >= 2 && configured) {
+			bool sending = phys == 3 && xfer_resource[3] != 0;
+			end_xfer((unsigned)phys);
+			depcmd((unsigned)phys, DEPCMD_CLEARSTALL, 0, 0, 0);
+			if (phys == 2) bulk_arm();
+			else if (sending) start_trb(3, DMA_BULK_IN, in_len, TRB_NORMAL);
+		}
 	} else if (req == 1 || req == 3 || req == 11) {    /* CLEAR/SET_FEATURE, SET_INTERFACE */
 		ok = true;
 	} else {
@@ -454,22 +483,19 @@ handle_event(uint32_t e)
 		if (events_seen < 400 || type != 3) b2l_diag_record("B2L USB: device event %u (0x%x)\n", type, e);
 		if (type == 0) {                               /* disconnect */
 			connected = false;
-			configured = false;
-			b2l_adb_reset(&adb);
+			bulk_unconfigure();
 		} else if (type == 1) {                        /* USB reset */
 			setb(con, CON_HSP, 1u << 12);              /* as Samsung's reset handler */
 			wr(dwc, DWC3_DCFG, rd(dwc, DWC3_DCFG) & ~(0x7fu << 3));
-			if (configured) {
-				clrb(dwc, DWC3_DALEPENA, (1u << 2) | (1u << 3));
-				configured = false;
-			}
-			b2l_adb_reset(&adb);
+			bulk_unconfigure();
+			if (ep0_state != EP0_SETUP) ep0_stall();   /* a control transfer cut short */
 		} else if (type == 2) {                        /* connect done */
 			uint32_t speed = rd(dwc, DWC3_DSTS) & 7;
 			connected = true;
+			high_speed = b2l_usb_speed_is_high(speed);
 			ep_config(0, 0, 64, 0, 2);
 			ep_config(1, 0, 64, 0, 2);
-			b2l_diag_record("B2L USB: connect done, speed %u\n", speed);
+			b2l_diag_record("B2L USB: connect done, speed %u (%s)\n", speed, high_speed ? "high" : "full");
 		}
 		return;
 	}
@@ -477,6 +503,7 @@ handle_event(uint32_t e)
 	if (events_seen < 400) b2l_diag_record("B2L USB: ep%u event %u status %u\n", ep, type, status);
 	if (ep <= 1) {
 		if (type == 1) {                               /* XferComplete */
+			xfer_resource[ep] = 0;
 			if (ep == 0 && ep0_state == EP0_SETUP) {
 				ep0_handle_setup();
 			} else if (ep == 1 && ep0_state == EP0_DATA_IN) {
@@ -488,13 +515,15 @@ handle_event(uint32_t e)
 			if (ep0_state == EP0_WAIT_STATUS2 && ep == 1) {
 				ep0_state = EP0_STATUS;
 				start_trb(1, DMA_EP0, 0, TRB_STATUS2);
-			} else if (ep0_state == EP0_WAIT_STATUS3 && ep == 0) {
+			} else if ((ep0_state == EP0_WAIT_STATUS3 || ep0_state == EP0_DATA_IN) && ep == 0) {
+				end_xfer(1);                           /* the host went on before reading it all */
 				ep0_state = EP0_STATUS;
 				start_trb(0, DMA_EP0, 0, TRB_STATUS3);
 			}
 		}
 		return;
 	}
+	if (ep < 4 && type == 1) xfer_resource[ep] = 0;
 	if (ep == 2 && type == 1) {                        /* bulk OUT complete */
 		volatile struct trb *t = (volatile struct trb *)(dma + DMA_TRB(2));
 		uint32_t got = out_armed - (t->size & 0xffffff);
@@ -504,6 +533,34 @@ handle_event(uint32_t e)
 		in_busy = false;
 		in_pump();
 	}
+}
+
+static int muic_write(void *ctx __unused, const uint8_t *bytes, unsigned n) { return b2l_pmic_i2c_write(B2L_MUIC_ADDR, bytes, n); }
+static int muic_read(void *ctx __unused, uint8_t reg, uint8_t *out, unsigned n) { return b2l_pmic_i2c_read(B2L_MUIC_ADDR, reg, out, n); }
+static void muic_wait(void *ctx __unused, unsigned ms) { IOSleep(ms); }
+static const struct b2l_muic_io muic_io = { NULL, muic_write, muic_read, muic_wait };
+
+/* Route the socket's D+/D- to the PHY (b2l_muic.h). Unconfirmed writes are
+ * repeated a few times only; every change and the first results are logged. */
+static void
+usb_muic(const char *when)
+{
+	struct b2l_muic_result r;
+	uint8_t st[B2L_MUIC_STATUS_LEN] = {};
+
+	if (muic_mode == 0) return;
+	/* Unconfirmed writes: the first six checks, then one check in twelve. */
+	bool write = muic_mode >= 2 && (muic_blind_writes < 6 || muic_checks % 12 == 0);
+	muic_checks++;
+	b2l_muic_route_usb(&muic_io, write, &r);
+	if (r.outcome == B2L_MUIC_WRITTEN_BLIND || r.outcome == B2L_MUIC_NO_BUS) muic_blind_writes++;
+	if (r.outcome == B2L_MUIC_ALREADY_USB && muic_logs >= 2) return;
+	if (muic_logs++ >= 40) return;
+	int status = b2l_pmic_i2c_read(B2L_MUIC_ADDR, B2L_MUIC_REG_STATUS, st, sizeof(st));
+	b2l_diag_record("B2L USB: MUIC %s: %s; CTRL1 before %s0x%02x after %s0x%02x (0x09 = AP USB, 0x3f = open); "
+	    "status %d usbc %02x %02x bc %02x fw %02x cc %02x %02x pd %02x %02x\n",
+	    when, b2l_muic_outcome_name(r.outcome), r.before_valid ? "" : "unread ", r.before,
+	    r.after_valid ? "" : "unread ", r.after, status, st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
 }
 
 static bool
@@ -534,6 +591,8 @@ usb_bringup(void)
 	for (uint32_t i = 0; i < DMA_BYTES / 8; i++) ((volatile uint64_t *)dma)[i] = 0;
 	b2l_diag_record("B2L USB: DMA block at 0x%llx\n", dma_pa);
 	usb_phy();
+	mark("MUIC");
+	usb_muic("before the pull-up");
 	mark("core soft reset");
 	setb(dwc, DWC3_DCTL, 1u << 30);                    /* core soft reset */
 	if (!wait_bit(dwc, DWC3_DCTL, 1u << 30, 0, 100000)) {
@@ -585,8 +644,19 @@ usb_bringup(void)
 static void
 usb_loop(void)
 {
-	uint32_t idle = 0;
+	uint32_t idle = 0, quiet = 0, ticks = 0;
 	for (;;) {
+		/* A suspended or disconnected bus with nothing happening is what
+		 * an open switch looks like (and an unplugged cable, with VBUS
+		 * forced valid): check it. Never while a host is talking, since
+		 * the check sleeps and enumeration has deadlines. */
+		if (++ticks >= 5000 && quiet >= 1000) {
+			uint32_t link = (rd(dwc, DWC3_DSTS) >> 18) & 0xf;
+			if (link == 3 || link == 4 || link == 5) {
+				ticks = 0;
+				usb_muic("while idle");
+			}
+		}
 		uint32_t count = rd(dwc, DWC3_GEVNTCOUNT) & 0xfffc;
 		if (count) {
 			for (uint32_t i = 0; i < count; i += 4) {
@@ -595,11 +665,14 @@ usb_loop(void)
 				handle_event(e);
 			}
 			wr(dwc, DWC3_GEVNTCOUNT, count);
-			idle = 0;
-		} else if (++idle == 60000 || (idle == 2000 && events_seen < 8)) {
-			b2l_diag_record("B2L USB: idle 60 s; events %u connected %d configured %d dsts=0x%x linestate %u hsp=0x%x\n",
-			    events_seen, connected, configured, rd(dwc, DWC3_DSTS), (rd(con, CON_HSP_TEST) >> 20) & 3, rd(con, CON_HSP));
-			idle = 0;
+			idle = quiet = 0;
+		} else {
+			quiet++;
+			if (++idle == 60000 || (idle == 2000 && events_seen < 8)) {
+				b2l_diag_record("B2L USB: idle 60 s; events %u connected %d configured %d dsts=0x%x linestate %u hsp=0x%x\n",
+				    events_seen, connected, configured, rd(dwc, DWC3_DSTS), (rd(con, CON_HSP_TEST) >> 20) & 3, rd(con, CON_HSP));
+				idle = 0;
+			}
 		}
 		IOSleep(1);
 	}
@@ -610,8 +683,12 @@ usb_thread(void *unused __unused, wait_result_t result __unused)
 {
 	IOSleep(60000);
 	uint32_t stage = 0;
+	char root[32] = "";
+	if (PE_parse_boot_argn("rd", root, sizeof(root)) && !strcmp(root, "b2l-sd")) stage = 2;
 	PE_parse_boot_argn("b2l_usb", &stage, sizeof(stage));
-	b2l_diag_record("B2L USB: stage %u\n", stage);
+	PE_parse_boot_argn("b2l_usb_muic", &muic_mode, sizeof(muic_mode));
+	PE_parse_boot_argn("b2l_usb_slow", &slow_marks, sizeof(slow_marks));
+	b2l_diag_record("B2L USB: stage %u muic %u root %s\n", stage, muic_mode, root);
 	if (stage >= 1 && map_blocks()) {
 		usb_probe();
 		if (stage >= 2 && usb_power() && usb_bringup()) {

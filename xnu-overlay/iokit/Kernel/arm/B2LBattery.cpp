@@ -13,6 +13,10 @@
  * platform UEFI HsI2cDxe does (pins GPM12-0/GPM13-0 function 2, USI mode I2C,
  * reset, 400 kHz timing from the 200 MHz input clock) unless the boot chain
  * already left it configured. Boot argument b2l_battery=0 disables the driver.
+ *
+ * The bus is also lent to the USB driver for the MAX77705's USB-C block
+ * (b2l_pmic_i2c_write/_read below, serialized with the polls on the work
+ * loop); what is written there is that driver's business (b2l_muic.h).
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -118,7 +122,9 @@ class B2LBattery : public IOService {
 	const char *bringUpBus();
 	void sample();
 	static void poll(OSObject *owner, IOTimerEventSource *sender);
+	static IOReturn lend(OSObject *owner, void *addr, void *bytes, void *count, void *reg);
 public:
+	IOReturn transfer(uint8_t addr, uint8_t *bytes, unsigned n, const uint8_t *reg);
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(B2LBattery, IOService);
@@ -327,6 +333,46 @@ B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 	sender->setTimeoutMS(B2L_BAT_POLL_MS);
 }
 
+/* The bus, lent: with reg a register read into bytes, without a plain write. */
+static B2LBattery *lender;
+
+IOReturn
+B2LBattery::lend(OSObject *owner, void *addr, void *bytes, void *count, void *reg)
+{
+	B2LBattery *me = (B2LBattery *)owner;
+	uint8_t a = (uint8_t)(uintptr_t)addr;
+	unsigned n = (unsigned)(uintptr_t)count;
+	bool ok = reg ? me->readRegs(a, *(uint8_t *)reg, (uint8_t *)bytes, n) : me->message(a, (uint8_t *)bytes, n, false);
+	return ok ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+IOReturn
+B2LBattery::transfer(uint8_t addr, uint8_t *bytes, unsigned n, const uint8_t *reg)
+{
+	return loop->runAction(&B2LBattery::lend, this, (void *)(uintptr_t)addr, bytes, (void *)(uintptr_t)n, (void *)reg);
+}
+
+/* 0 on success, -1 on a transfer error, -2 when the bus is not up
+ * (b2l_battery=0, or the driver has not started yet). At most 8 bytes. */
+extern "C" int
+b2l_pmic_i2c_write(uint8_t addr, const uint8_t *bytes, unsigned n)
+{
+	B2LBattery *b = __atomic_load_n(&lender, __ATOMIC_ACQUIRE);
+	uint8_t copy[8];
+	if (b == NULL) return -2;
+	if (n == 0 || n > sizeof(copy)) return -1;
+	memcpy(copy, bytes, n);
+	return b->transfer(addr, copy, n, NULL) == kIOReturnSuccess ? 0 : -1;
+}
+
+extern "C" int
+b2l_pmic_i2c_read(uint8_t addr, uint8_t reg, uint8_t *out, unsigned n)
+{
+	B2LBattery *b = __atomic_load_n(&lender, __ATOMIC_ACQUIRE);
+	if (b == NULL) return -2;
+	return b->transfer(addr, out, n, &reg) == kIOReturnSuccess ? 0 : -1;
+}
+
 bool
 B2LBattery::start(IOService *provider)
 {
@@ -348,5 +394,6 @@ B2LBattery::start(IOService *provider)
 	timer = IOTimerEventSource::timerEventSource(this, &B2LBattery::poll);
 	if (!loop || !timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
 	timer->setTimeoutMS(1);
+	__atomic_store_n(&lender, this, __ATOMIC_RELEASE);
 	return true;
 }
