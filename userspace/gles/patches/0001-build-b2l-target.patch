@@ -1,0 +1,45 @@
+Add the beyond2lte GLES compositor target to the build (Mesa 25.0.7).
+
+scripts/build-gles.py copies userspace/gles into src/gallium/targets/b2l.
+The option selects the kernel interface the library is built on: the B2LMali
+buffer-object client on the phone, or a stand-in for host tests.
+
+--- a/meson.build
++++ b/meson.build
+@@ -1706,7 +1706,8 @@
+ endforeach
+ 
+ with_gallium_drisw_kms = false
+-if system_has_kms_drm
++# beyond2lte: no kernel DRM, but a libdrm of our own (userspace/gles/b2l_drm.c)
++if system_has_kms_drm or get_option('b2l-backend') != 'none'
+   dep_libdrm = dependency(
+     'libdrm', version : '>=' + _drm_ver,
+     required : with_dri2 or with_dri or with_gbm
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -795,4 +795,12 @@
+   type : 'boolean',
+   value : false,
+   description : 'Install the drivers internal shader compilers (if needed for cross builds).'
++)
++
++option(
++  'b2l-backend',
++  type : 'combo',
++  value : 'none',
++  choices : ['none', 'iokit', 'fake'],
++  description : 'Build the beyond2lte GLES compositor target (src/gallium/targets/b2l) on this kernel interface.'
+ )
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -233,6 +233,9 @@
+   subdir('frontends/osmesa')
+   subdir('targets/osmesa')
+ endif
++if get_option('b2l-backend') != 'none'
++  subdir('targets/b2l')
++endif
+ if with_gallium_xa
+   subdir('frontends/xa')
+   subdir('targets/xa')

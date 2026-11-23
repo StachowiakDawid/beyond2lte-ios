@@ -1,0 +1,42 @@
+Panfrost: map buffer objects through b2l_drm.c (Mesa 25.0.7).
+
+Mesa maps a buffer object with mmap() on the DRM descriptor. The B2LMali
+device is not a file, so the two calls that map and unmap a buffer object go
+to the library, which hands out the IOKit mapping of the buffer.
+
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -601,6 +601,10 @@
+ 
+    return true;
+ }
++
++void *b2l_drm_mmap(void *address, size_t length, int prot, int flags, int fd,
++                   long long offset);
++int b2l_drm_munmap(void *address, size_t length);
+ 
+ static inline void *
+ pan_kmod_bo_mmap(struct pan_kmod_bo *bo, off_t bo_offset, size_t size, int prot,
+@@ -615,8 +619,9 @@
+    if (mmap_offset < 0)
+       return MAP_FAILED;
+ 
+-   host_addr = os_mmap(host_addr, size, prot, flags, bo->dev->fd,
+-                       mmap_offset + bo_offset);
++   /* beyond2lte: the device is not a file; b2l_drm.c maps the buffer. */
++   host_addr = b2l_drm_mmap(host_addr, size, prot, flags, bo->dev->fd,
++                            mmap_offset + bo_offset);
+    if (host_addr == MAP_FAILED) {
+       mesa_loge("mmap(..., size=%zu, prot=%d, flags=0x%x) failed: %s",
+                 size, prot, flags, strerror(errno));
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -355,7 +355,7 @@
+    if (!bo->ptr.cpu)
+       return;
+ 
+-   if (os_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
++   if (b2l_drm_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
+       mesa_loge("munmap failed: %s", strerror(errno));
+       abort();
+    }
