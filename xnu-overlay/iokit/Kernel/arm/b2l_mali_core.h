@@ -33,8 +33,15 @@
 #define B2L_MALI_GPU_STATUS        0x034
 #define B2L_MALI_GPU_FAULTSTATUS   0x03c
 #define B2L_MALI_GPU_FAULTADDRESS  0x040
+#define B2L_MALI_AFBC_FEATURES     0x04c
 #define B2L_MALI_CYCLE_COUNT_LO    0x090
 #define B2L_MALI_CYCLE_COUNT_HI    0x094
+#define B2L_MALI_THREAD_MAX_THREADS 0x0a0
+#define B2L_MALI_THREAD_MAX_WORKGROUP 0x0a4
+#define B2L_MALI_THREAD_MAX_BARRIER 0x0a8
+#define B2L_MALI_THREAD_FEATURES   0x0ac
+#define B2L_MALI_TEXTURE_FEATURES0 0x0b0       /* four registers */
+#define B2L_MALI_JS_FEATURES0      0x0c0       /* sixteen registers */
 #define B2L_MALI_SHADER_PRESENT    0x100
 #define B2L_MALI_TILER_PRESENT     0x110
 #define B2L_MALI_L2_PRESENT        0x120
@@ -51,6 +58,7 @@
 #define B2L_MALI_TILER_PWRTRANS    0x210
 #define B2L_MALI_L2_PWRTRANS       0x220
 #define B2L_MALI_COHERENCY         0x300
+#define B2L_MALI_THREAD_TLS_ALLOC  0x310
 #define B2L_MALI_JM_CONFIG         0xf00
 #define B2L_MALI_SHADER_CONFIG     0xf04
 
@@ -257,6 +265,26 @@ b2l_mali_pt_unmap(struct b2l_mali_pt *pt, uint64_t va)
 	table[(va >> 12) & (B2L_MALI_PT_ENTRIES - 1)] = 0;
 }
 
+/* The page entry for va, or NULL while its walk tables do not exist. Lets a
+ * caller clean just the table lines it changed. */
+static inline uint64_t *
+b2l_mali_pt_entry(struct b2l_mali_pt *pt, uint64_t va)
+{
+	uint64_t *table = pt->tables;
+	int level;
+
+	for (level = 0; level < 3; level++) {
+		uint64_t entry = table[(va >> (39 - 9 * level)) & (B2L_MALI_PT_ENTRIES - 1)];
+
+		if (!entry) {
+			return NULL;
+		}
+		table = pt->tables +
+		    ((entry & B2L_MALI_PT_ADDRESS) - pt->tables_pa) / sizeof(uint64_t);
+	}
+	return &table[(va >> 12) & (B2L_MALI_PT_ENTRIES - 1)];
+}
+
 static inline int
 b2l_mali_pt_map(struct b2l_mali_pt *pt, uint64_t va, uint64_t pa)
 {
@@ -443,6 +471,44 @@ b2l_mali_run_job(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, u
 	if (b2l_mali_r(io, B2L_MALI_JOB_IRQ_RAWSTAT) & finished) {
 		status = b2l_mali_r(io, js + B2L_MALI_JS_STATUS);
 		return status ? status : 1;
+	}
+	b2l_mali_w(io, js + B2L_MALI_JS_COMMAND, B2L_MALI_JS_HARD_STOP);
+	b2l_mali_wait(io, B2L_MALI_JOB_IRQ_RAWSTAT, finished, finished, 100000);
+	return 0;
+}
+
+/*
+ * As b2l_mali_run_job(), for chains somebody else built: a chain that fails is
+ * reported as soon as the hardware says so, not when the time runs out.
+ */
+static inline uint32_t
+b2l_mali_run_chain(const struct b2l_mali_io *io, unsigned slot, uint64_t job_va, uint32_t timeout_us)
+{
+	const uint32_t js = B2L_MALI_JS0 + slot * B2L_MALI_JS_STRIDE;
+	const uint32_t finished = B2L_MALI_JOB_DONE(slot) | B2L_MALI_JOB_FAILED(slot);
+	uint32_t shader = b2l_mali_r(io, B2L_MALI_SHADER_READY);
+	uint32_t waited, raw = 0, status;
+
+	b2l_mali_w(io, B2L_MALI_JOB_IRQ_CLEAR, 0xffffffffu);
+	b2l_mali_w(io, js + B2L_MALI_JS_HEAD_NEXT_LO, (uint32_t)job_va);
+	b2l_mali_w(io, js + B2L_MALI_JS_HEAD_NEXT_HI, (uint32_t)(job_va >> 32));
+	b2l_mali_w(io, js + B2L_MALI_JS_AFFINITY_NEXT_LO, shader);
+	b2l_mali_w(io, js + B2L_MALI_JS_AFFINITY_NEXT_HI, 0);
+	b2l_mali_w(io, js + B2L_MALI_JS_CONFIG_NEXT, B2L_MALI_JS_CONFIG);
+	b2l_mali_w(io, js + B2L_MALI_JS_COMMAND_NEXT, B2L_MALI_JS_START);
+	for (waited = 0; waited <= timeout_us; waited += 10) {
+		raw = b2l_mali_r(io, B2L_MALI_JOB_IRQ_RAWSTAT) & finished;
+		if (raw) {
+			break;
+		}
+		io->delay_us(io->ctx, 10);
+	}
+	if (raw == B2L_MALI_JOB_DONE(slot)) {
+		return 1;
+	}
+	if (raw) {
+		status = b2l_mali_r(io, js + B2L_MALI_JS_STATUS);
+		return status > 1 ? status : 0x40;      /* failed without a code: "unknown" */
 	}
 	b2l_mali_w(io, js + B2L_MALI_JS_COMMAND, B2L_MALI_JS_HARD_STOP);
 	b2l_mali_wait(io, B2L_MALI_JOB_IRQ_RAWSTAT, finished, finished, 100000);

@@ -34,4 +34,63 @@ struct b2l_mali_submit {
 /* status: 1 done; 0 timeout; otherwise the JS_STATUS exception code. */
 #define B2L_MALI_STATUS_DONE    1u
 
+/*
+ * The buffer-object client: open the B2LMali service with type 1. It is what
+ * a Mesa Panfrost driver needs from a kernel (docs/gpu-compositor.md) and it
+ * opens only with boot argument b2l_gles=1. It and the drawing client above
+ * exclude each other.
+ *
+ * A buffer object is wired, zeroed memory at a GPU address the kernel picks.
+ * Map it with IOConnectMapMemory64(connection, handle, ...). An import is an
+ * IOSurface mapped whole at such an address and held until its handle is
+ * freed; importing a surface that is still imported returns the handle it
+ * already has, and the first free ends it. Jobs are synchronous here as well:
+ * a submit returns when its chain has finished, and its job number can be
+ * asked about later.
+ */
+#define B2L_MALI_CLIENT_DRAW    0u
+#define B2L_MALI_CLIENT_BO      1u
+#define B2L_MALI_BO_ABI         1u
+
+enum {
+	kB2LMaliBoLog         = 0,      /* struct in: text, logged with a prefix */
+	kB2LMaliBoInfo        = 1,      /* struct out: struct b2l_mali_bo_info */
+	kB2LMaliBoCreate      = 2,      /* in: bytes, B2L_BO_* create flags; out: handle, GPU VA, backed bytes */
+	kB2LMaliBoFree        = 3,      /* in: handle */
+	kB2LMaliBoImport      = 4,      /* in: surface id; out: handle, GPU VA, bytes, 1 if newly mapped */
+	kB2LMaliBoSetFlags    = 5,      /* in: handle, B2L_BO_TARGET or 0 */
+	kB2LMaliBoSubmit      = 6,      /* struct in: struct b2l_mali_bo_submit, then the handles;
+	                                 * out: status, job number, run ns, cache ns */
+	kB2LMaliBoWait        = 7,      /* in: job number; out: status (see b2l_mali_bo.h) */
+};
+
+#define B2L_MALI_BO_MAX_HANDLES 4096u   /* live handles, and handles in one submit */
+#define B2L_MALI_BO_FRAGMENT    1u      /* submit flag: fragment job (slot 0); otherwise slot 1 */
+
+struct b2l_mali_bo_submit {
+	uint64_t job;                   /* GPU address of the first job header */
+	uint32_t flags;
+	uint32_t handle_count;          /* uint32_t handles follow the structure */
+};
+
+/* The identification registers a userspace driver sizes itself by, as read
+ * from the GPU, and this client's limits. */
+struct b2l_mali_bo_info {
+	uint32_t abi;
+	uint32_t gpu_id;
+	uint32_t l2_features, core_features, tiler_features, mem_features, mmu_features;
+	uint32_t as_present, js_present;
+	uint32_t thread_max_threads, thread_max_workgroup_size, thread_max_barrier_size;
+	uint32_t thread_features, thread_tls_alloc;
+	uint32_t texture_features[4];
+	uint32_t js_features[16];
+	uint32_t coherency_features, afbc_features;
+	uint64_t shader_present, tiler_present, l2_present;
+	uint64_t arena_base, arena_bytes;
+	uint64_t memory_limit, heap_backed;
+	uint32_t options;               /* b2l_gles_flags, for the library */
+	uint32_t reserved;
+};
+
+
 #endif /* _B2L_MALI_UAPI_H */
