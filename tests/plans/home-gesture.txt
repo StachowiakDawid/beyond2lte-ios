@@ -1,0 +1,25 @@
+# Swipe up from the bottom edge inside an app: "home" must show the home screen
+# again, not the app. With "bootarg b2l_touch_edge_um=0" as the first step the
+# touch is not marked as coming from the edge (the behaviour before the mark).
+# The log says "edge" after each touch-down that was marked. Display is 1440x2904.
+frames 8 420000
+sleep 15000
+key home
+settle 1500 20000
+swipe 720 2903 720 1300 180
+settle 2000 20000
+shot unlocked
+tap 720 1450
+settle 2000 30000
+shot app
+swipe 720 2903 720 1500 220
+settle 2000 20000
+shot home
+tap 720 1450
+settle 2000 30000
+swipe 720 2903 720 1700 900
+sleep 1500
+shot switcher
+key home
+settle 2000 20000
+restart
