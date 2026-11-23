@@ -81,6 +81,43 @@ static int b2l_apps_publish(const char *final,const char *staging,const unsigned
  * file and the existing-files-must-match rule above still holds. A failure
  * here leaves backboardd unchanged and nothing else affected. */
 #include "b2l_gpu_payload.h"
+/* A directory a user's processes expect to find and may not be able to make
+ * themselves: created with the given owner when absent, left exactly as it
+ * is when present (whatever its owner or mode). The parent must exist. */
+static int b2l_user_directory(const char *path,uid_t uid,gid_t gid,vfs_context_t ctx)
+{
+    struct nameidata nd;struct vnode_attr va;vnode_t vp=NULL;
+    NDINIT(&nd,CREATE,OP_MKDIR,LOCKPARENT,UIO_SYSSPACE,CAST_USER_ADDR_T(path),ctx);
+    nd.ni_flag|=NAMEI_NOFOLLOW_ANY;nd.ni_cnd.cn_flags|=WILLBEDIR;
+    int error=namei(&nd);if(error)return error;
+    if(!root_type(nd.ni_dvp,VDIR)){error=EXDEV;goto out;}
+    if(nd.ni_vp){error=root_type(nd.ni_vp,VDIR)?EEXIST:ENOTDIR;goto out;}
+    VATTR_INIT(&va);VATTR_SET(&va,va_type,VDIR);VATTR_SET(&va,va_mode,0755);
+    VATTR_SET(&va,va_uid,uid);VATTR_SET(&va,va_gid,gid);
+    error=vn_mkdir(nd.ni_dvp,&vp,&nd,&va,ctx);
+    if(!error){
+        vnode_update_identity(vp,nd.ni_dvp,nd.ni_cnd.cn_nameptr,nd.ni_cnd.cn_namelen,nd.ni_cnd.cn_hash,VNODE_UPDATE_NAME|VNODE_UPDATE_PARENT);
+        error=VNOP_FSYNC(vp,MNT_WAIT,ctx);if(!error)error=VNOP_FSYNC(nd.ni_dvp,MNT_WAIT,ctx);
+    }
+    if(vp)vnode_put(vp);
+out:lookup_done(&nd);return error;
+}
+/* TextInput keeps rendered key images under the mobile user's caches. The
+ * prepared root has no such directory, and without it every key image is
+ * rendered again on each use. Both levels are made for mobile (501); a
+ * failure only costs typing speed, so it is logged and never stops the boot. */
+#define B2L_MOBILE_ID 501
+static void b2l_keyboard_cache_directories(vfs_context_t ctx)
+{
+    static const char *const dirs[]={"/private/var/mobile/Library/Caches/com.apple.keyboards",
+        "/private/var/mobile/Library/Caches/com.apple.keyboards/images"};
+    int result[2]={0,0};
+    for(unsigned i=0;i<2;i++){
+        result[i]=b2l_user_directory(dirs[i],B2L_MOBILE_ID,B2L_MOBILE_ID,ctx);
+        if(result[i]&&result[i]!=EEXIST)break;      /* no parent: the next level cannot work either */
+    }
+    printf("B2L KEYBOARD: key image cache directories keyboards=%d images=%d (0 made, %d present)\n",result[0],result[1],EEXIST);
+}
 static int b2l_gpu_ui_ready;
 int b2l_gpu_ui_is_ready(void){return b2l_gpu_ui_ready;}
 const char b2l_gpu_ui_setting[]="DYLD_INSERT_LIBRARIES=" B2L_GPU_UI_LIBRARY;
@@ -101,6 +138,7 @@ static void b2l_userspace_before_init(void)
     if(requested!=1||!b2l_amfi_active()||!rootvnode||vfs_isrdonly(vnode_mount(rootvnode))||strcmp(vfs_statfs(vnode_mount(rootvnode))->f_fstypename,"hfs"))return;
     vfs_context_t ctx=vfs_context_current();int error=b2l_profile_cache_refresh(ctx);
     printf("B2L PROFILE: MobileGestalt refresh error=%d\n",error);
+    b2l_keyboard_cache_directories(ctx);
     error=0;
     static const char *const dirs[]={"/usr/local","/usr/local/libexec","/System/Library/LaunchDaemons","/private/var/db"};
     for(unsigned i=0;i<sizeof(dirs)/sizeof(dirs[0]);i++)if((error=b2l_apps_directory(dirs[i],ctx)))goto out;
