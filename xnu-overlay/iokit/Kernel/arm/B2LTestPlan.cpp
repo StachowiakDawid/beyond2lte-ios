@@ -31,6 +31,7 @@ void b2l_plan_start(void);
 size_t b2l_plan_command(const char *line, char *out, size_t cap);
 size_t b2l_log_tail(char *out, size_t cap, size_t want);
 size_t b2l_wifi_command(const char *line, char *out, size_t cap);
+size_t b2l_flash_command(const char *line, char *out, size_t cap);
 }
 
 #define B2L_PLAN_FRAME_BYTES   (24u << 20)     /* 1440x3040 BGRA with room to spare */
@@ -355,6 +356,7 @@ b2l_plan_command(const char *line, char *out, size_t cap)
 	    "commands: help | uptime | log [bytes] | tap X Y | hold X Y MS | swipe X1 Y1 X2 Y2 MS |\n"
 	    "  key power|volup|voldown|home [MS] | sleep MS | settle QUIET TIMEOUT | frames N TIMEOUT\n"
 	    "wifi [0-5]: Wi-Fi chip; 1 survey, 2 link and power down, 3 link left up, 4 chip and cores, 5 firmware\n"
+	    "flashboot [SHA256 | drop]: the image sent with `adb exec-in bootimg < boot.img`, to the card's BOOT\n"
 	    "adb reboot | adb reboot recovery restart the phone\n";
 	int n;
 
@@ -383,6 +385,9 @@ b2l_plan_command(const char *line, char *out, size_t cap)
 	}
 	if (!strncmp(line, "wifi", 4) && (line[4] == 0 || line[4] == ' ')) {
 		return b2l_wifi_command(line, out, cap);
+	}
+	if (!strncmp(line, "flashboot", 9) && (line[9] == 0 || line[9] == ' ')) {
+		return b2l_flash_command(line, out, cap);
 	}
 	/* A plan step: reuse the parser, so the syntax is exactly the plan's. */
 	char text[300];

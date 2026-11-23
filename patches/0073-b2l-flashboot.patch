@@ -1,0 +1,8 @@
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -194,3 +194,5 @@
+ iokit/Kernel/arm/B2LUSB.cpp optional iokitcpp b2l
+ 
+ iokit/Kernel/arm/B2LWifi.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LFlash.cpp optional iokitcpp b2l

@@ -35,6 +35,7 @@
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern "C" void b2l_usb_start(void);
 extern "C" size_t b2l_plan_command(const char *line, char *out, size_t cap);
+extern "C" int b2l_flash_upload(int what, const void *data, size_t n);
 extern "C" void b2l_power_request_recovery(const char *why);
 extern "C" int reboot_kernel(int, char *);
 extern "C" int b2l_pmic_i2c_write(uint8_t addr, const uint8_t *bytes, unsigned n);
@@ -438,7 +439,14 @@ adb_reboot(void *ctx __unused, enum b2l_adb_reboot how)
 	}
 }
 
-static const struct b2l_adb_ops adb_ops = { NULL, adb_send, adb_run, adb_reboot };
+/* `adb exec-in bootimg < boot.img`: the stream's bytes go to B2LFlash.cpp. */
+static int
+adb_upload(void *ctx __unused, int what, const void *data, size_t n)
+{
+	return b2l_flash_upload(what, data, n);
+}
+
+static const struct b2l_adb_ops adb_ops = { NULL, adb_send, adb_run, adb_reboot, adb_upload };
 
 static void
 ep0_handle_setup(void)

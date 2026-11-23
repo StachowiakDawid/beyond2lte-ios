@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive the device-side ADB core as the adb host would: connect, one-shot and
-interactive shells, flow control across WRTE/OKAY, reboot, unknown services
-and malformed transfers."""
+interactive shells, flow control across WRTE/OKAY, reboot, an upload stream
+(adb exec-in), unknown services and malformed transfers."""
 from pathlib import Path
 import subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +24,16 @@ static size_t run(void *c, const char *line, char *out, size_t cap) {
  return (size_t)snprintf(out, cap, "ran[%s]\n", line);
 }
 static void reboot(void *c, enum b2l_adb_reboot how) { (void)c; rebooted = (int)how; }
-static const struct b2l_adb_ops ops = { NULL, tx, run, reboot };
+static char up[64]; static size_t up_len; static int up_begun, up_ended, up_lost;
+static int upload(void *c, int what, const void *data, size_t n) {
+ (void)c;
+ if (what == B2L_ADB_UPLOAD_BEGIN) { if (strcmp((const char *)data, "bootimg")) return 0; assert(n == 7); up_begun++; up_len = 0; return 1; }
+ if (what == B2L_ADB_UPLOAD_DATA) { assert(up_len + n <= sizeof up); memcpy(up + up_len, data, n); up_len += n; }
+ if (what == B2L_ADB_UPLOAD_END) up_ended++;
+ if (what == B2L_ADB_UPLOAD_LOST) up_lost++;
+ return 0;
+}
+static const struct b2l_adb_ops ops = { NULL, tx, run, reboot, upload };
 static struct b2l_adb a;
 static void put32(unsigned char *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (unsigned char)(v >> (8 * i)); }
 static void host(uint32_t cmd, uint32_t a0, uint32_t a1, const char *data, size_t n, int split) {
@@ -38,7 +47,7 @@ int main(void) {
  b2l_adb_init(&a, &ops);
  /* Connect: banner back, no AUTH. */
  host(B2L_ADB_CNXN, 0x01000001, 256 * 1024, "host::\0", 7, 1);
- assert(nsent == 1 && sent[0].command == B2L_ADB_CNXN && sent[0].arg0 == B2L_ADB_VERSION && sent[0].arg1 == B2L_ADB_MAXDATA);
+ assert(nsent == 1 && sent[0].command == B2L_ADB_CNXN && sent[0].arg0 == B2L_ADB_VERSION && sent[0].arg1 == B2L_ADB_MAXDATA_IN);
  assert(!memcmp(sent_data[0], "device::", 8));
  /* One-shot shell: OKAY, WRTE with the output, then CLSE after the host's OKAY. */
  nsent = 0; host(B2L_ADB_OPEN, 7, 0, "shell:echo hi\0", 14, 1);
@@ -66,6 +75,21 @@ int main(void) {
  /* Host-side close of an open interactive stream is answered. */
  nsent = 0; host(B2L_ADB_OPEN, 10, 0, "shell:", 6, 0); local = sent[0].arg0;
  nsent = 0; host(B2L_ADB_CLSE, 10, local, NULL, 0, 0); assert(nsent == 1 && sent[0].command == B2L_ADB_CLSE);
+ /* An upload (adb exec-in bootimg): opened, not run; every write handed over and acknowledged; the host's
+  * close ends it and is answered. Other commands on exec: still run. */
+ nsent = 0; host(B2L_ADB_OPEN, 14, 0, "exec:bootimg", 12, 1); local = sent[0].arg0;
+ assert(nsent == 1 && sent[0].command == B2L_ADB_OKAY && up_begun == 1);
+ nsent = 0; host(B2L_ADB_WRTE, 14, local, "ANDROID!", 8, 1); host(B2L_ADB_WRTE, 14, local, "rest", 4, 0);
+ assert(nsent == 2 && sent[0].command == B2L_ADB_OKAY && sent[1].command == B2L_ADB_OKAY && up_len == 12 && !memcmp(up, "ANDROID!rest", 12));
+ nsent = 0; host(B2L_ADB_CLSE, 14, local, NULL, 0, 0);
+ assert(nsent == 1 && sent[0].command == B2L_ADB_CLSE && up_ended == 1 && up_lost == 0);
+ nsent = 0; host(B2L_ADB_WRTE, 14, local, "late", 4, 0); assert(nsent == 0 && up_len == 12);
+ nsent = 0; host(B2L_ADB_OPEN, 15, 0, "exec:bootimg2", 13, 0); assert(up_begun == 1 && nsent == 2 && !strcmp(sent_data[1], "ran[bootimg2]\n"));
+ host(B2L_ADB_OKAY, 15, sent[0].arg0, NULL, 0, 0);
+ /* An upload cut off by the link going away is reported as lost, not as ended. */
+ host(B2L_ADB_OPEN, 16, 0, "shell:bootimg", 13, 0); assert(up_begun == 2);
+ b2l_adb_reset(&a); assert(up_lost == 1 && up_ended == 1);
+ host(B2L_ADB_CNXN, 0x01000001, 256 * 1024, "host::\0", 7, 1);
  /* Reboot services. */
  nsent = 0; host(B2L_ADB_OPEN, 11, 0, "reboot:recovery", 15, 0);
  assert(rebooted == B2L_ADB_REBOOT_RECOVERY && sent[0].command == B2L_ADB_OKAY && sent[1].command == B2L_ADB_CLSE);
@@ -83,7 +107,7 @@ int main(void) {
  b2l_adb_reset(&a); nsent = 0;
  unsigned char op[24 + 6]; put32(op, B2L_ADB_OPEN); put32(op + 4, 1); put32(op + 8, 0); put32(op + 12, 6); put32(op + 16, 0);
  put32(op + 20, B2L_ADB_OPEN ^ 0xffffffffu); memcpy(op + 24, "shell:", 6); assert(b2l_adb_receive(&a, op, 30) == -1 && nsent == 0);
- puts("ADB core: connect, one-shot and interactive shells, flow control, reboot, refusals and malformed input passed");
+ puts("ADB core: connect, one-shot and interactive shells, flow control, reboot, upload, refusals and malformed input passed");
  return 0;
 }
 '''

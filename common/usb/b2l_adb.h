@@ -10,6 +10,9 @@
  *                    command per line, "exit" closes
  *   reboot: / reboot:recovery / reboot:bootloader
  *   exec:CMD         as shell:CMD (adb exec-out)
+ * A command the kernel claims as an upload (ops->upload, used by
+ * `adb exec-in bootimg < boot.img`) is not run: every byte the host writes
+ * to its stream is handed over, and the host's close ends it.
  * Command words themselves are the kernel's business (B2LADB.cpp).
  */
 #ifndef _B2L_ADB_H
@@ -26,7 +29,8 @@
 #define B2L_ADB_AUTH 0x48545541u
 
 #define B2L_ADB_VERSION   0x01000001u
-#define B2L_ADB_MAXDATA   4096u         /* what we accept and send per WRTE */
+#define B2L_ADB_MAXDATA   4096u         /* what we send per WRTE */
+#define B2L_ADB_MAXDATA_IN 16384u       /* what the host may send per WRTE: one bulk-OUT buffer */
 #define B2L_ADB_STREAMS   4u
 #define B2L_ADB_LINE      256u
 #define B2L_ADB_OUT       16384u        /* one command's output */
@@ -45,11 +49,16 @@ struct b2l_adb_ops {
 	/* Run one command line; write at most cap bytes of output; return length. */
 	size_t (*run)(void *ctx, const char *line, char *out, size_t cap);
 	void (*reboot)(void *ctx, enum b2l_adb_reboot how);
+	/* Optional. BEGIN with the command line: nonzero claims the stream as an
+	 * upload. DATA: bytes from the host, in order. END: the host closed the
+	 * stream, or the link went away (then the upload is not complete). */
+	int (*upload)(void *ctx, int what, const void *data, size_t n);
 };
+enum { B2L_ADB_UPLOAD_BEGIN, B2L_ADB_UPLOAD_DATA, B2L_ADB_UPLOAD_END, B2L_ADB_UPLOAD_LOST };
 
 struct b2l_adb_stream {
 	uint32_t local, remote;
-	int open, interactive, awaiting_okay, close_after;
+	int open, interactive, upload, awaiting_okay, close_after;
 	size_t pending, sent;            /* output not yet acknowledged */
 	char line[B2L_ADB_LINE];
 	size_t line_len;
@@ -105,6 +114,9 @@ static inline void
 b2l_adb_reset(struct b2l_adb *a)
 {
 	const struct b2l_adb_ops *ops = a->ops;
+	for (unsigned i = 0; i < B2L_ADB_STREAMS; i++) {
+		if (a->stream[i].open && a->stream[i].upload && ops->upload) ops->upload(ops->ctx, B2L_ADB_UPLOAD_LOST, NULL, 0);
+	}
 	b2l_adb_init(a, ops);
 }
 
@@ -217,6 +229,10 @@ b2l_adb_open(struct b2l_adb *a, uint32_t remote, const char *dest, size_t n)
 	if (len >= sizeof(cmd)) len = sizeof(cmd) - 1;
 	for (size_t i = 0; i < len; i++) cmd[i] = dest[skip + i];
 	cmd[len] = 0;
+	if (a->ops->upload && a->ops->upload(a->ops->ctx, B2L_ADB_UPLOAD_BEGIN, cmd, len)) {
+		s->upload = 1;                   /* the host writes, then closes */
+		return;
+	}
 	s->close_after = 1;
 	b2l_adb_run(a, s, cmd);
 	b2l_adb_pump(a, s);
@@ -284,7 +300,7 @@ b2l_adb_receive(struct b2l_adb *a, const uint8_t *data, size_t n)
 		b2l_adb_reset(a);
 		a->connected = 1;
 		a->host_maxdata = m.arg1 ? m.arg1 : B2L_ADB_MAXDATA;
-		b2l_adb_send(a, B2L_ADB_CNXN, B2L_ADB_VERSION, B2L_ADB_MAXDATA, B2L_ADB_BANNER, sizeof(B2L_ADB_BANNER) - 1);
+		b2l_adb_send(a, B2L_ADB_CNXN, B2L_ADB_VERSION, B2L_ADB_MAXDATA_IN, B2L_ADB_BANNER, sizeof(B2L_ADB_BANNER) - 1);
 		return 0;
 	case B2L_ADB_OPEN:
 		if (!a->connected || !payload) return -1;
@@ -299,12 +315,14 @@ b2l_adb_receive(struct b2l_adb *a, const uint8_t *data, size_t n)
 		struct b2l_adb_stream *s = b2l_adb_find(a, m.arg1);
 		if (!s) return 0;
 		b2l_adb_send(a, B2L_ADB_OKAY, s->local, s->remote, NULL, 0);
-		if (s->interactive && payload) b2l_adb_typed(a, s, payload, m.length);
+		if (s->upload && payload) a->ops->upload(a->ops->ctx, B2L_ADB_UPLOAD_DATA, payload, m.length);
+		else if (s->interactive && payload) b2l_adb_typed(a, s, payload, m.length);
 		return 0;
 	}
 	case B2L_ADB_CLSE: {
 		struct b2l_adb_stream *s = b2l_adb_find(a, m.arg1);
 		if (s) {
+			if (s->upload) a->ops->upload(a->ops->ctx, B2L_ADB_UPLOAD_END, NULL, 0);
 			if (!s->close_after) b2l_adb_send(a, B2L_ADB_CLSE, s->local, s->remote, NULL, 0);
 			s->open = 0;
 		}

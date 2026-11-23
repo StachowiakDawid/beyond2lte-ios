@@ -772,6 +772,94 @@ b2l_disk_partitions(struct b2l_disk *d)
 	}
 }
 
+/* flashboot (iokit/Kernel/arm/B2LFlash.cpp): the card's partition table as
+ * read at start, raw reads of the card, and writes that are confined, here
+ * and independently of the caller's own checks, to the one partition whose
+ * name is exactly BOOT. Never the root, the log, the arguments, a partition
+ * table, or anything on UFS. */
+static const struct b2l_gpt_partition *
+b2l_sd_boot_partition(const struct b2l_disk *d)
+{
+	const struct b2l_gpt_partition *boot = NULL;
+	for (unsigned i = 0; i < d->partitions.partition_count; i++) {
+		const struct b2l_gpt_partition *p = &d->partitions.partitions[i];
+		if (strcmp(p->name, "BOOT")) continue;
+		if (boot) return NULL;
+		boot = p;
+	}
+	return boot;
+}
+
+int
+b2l_sd_flash_blocks(uint64_t *blocks)
+{
+	struct b2l_disk *d = &b2l_disks[B2L_DISK_SD];
+	uint64_t capacity;
+	if (!blocks || !d->reader.read || d->reader.block_size != 512 || b2l_ufs_capacity(&d->reader, &capacity)) return ENXIO;
+	*blocks = capacity / 512;
+	return 0;
+}
+
+int
+b2l_sd_flash_partition(unsigned i, uint64_t *first_lba, uint64_t *blocks, unsigned *index, char *name, size_t cap)
+{
+	struct b2l_disk *d = &b2l_disks[B2L_DISK_SD];
+	if (!d->reader.read || !first_lba || !blocks || !index || !name || !cap) return ENXIO;
+	if (i >= d->partitions.partition_count) return ENOENT;
+	const struct b2l_gpt_partition *p = &d->partitions.partitions[i];
+	*first_lba = p->first_lba; *blocks = p->block_count; *index = p->index;
+	strlcpy(name, p->name, cap);
+	return 0;
+}
+
+int
+b2l_sd_flash_read(uint64_t lba, uint32_t blocks, void *out)
+{
+	struct b2l_disk *d = &b2l_disks[B2L_DISK_SD];
+	if (!d->reader.read) return ENXIO;
+	lck_mtx_lock(&b2l_ufs_disk_lock);
+	int error = b2l_sd_transport_read(lba, blocks, out);
+	lck_mtx_unlock(&b2l_ufs_disk_lock);
+	return error;
+}
+
+int
+b2l_sd_flash_write(uint64_t lba, uint32_t blocks, const void *in)
+{
+	struct b2l_disk *d = &b2l_disks[B2L_DISK_SD];
+	uint64_t capacity;
+	if (!d->reader.read || d->reader.block_size != 512 || b2l_ufs_capacity(&d->reader, &capacity)) return ENXIO;
+	const struct b2l_gpt_partition *boot = b2l_sd_boot_partition(d);
+	int inside = boot && blocks && lba >= boot->first_lba && blocks <= boot->block_count &&
+	    lba - boot->first_lba <= boot->block_count - blocks &&
+	    boot->first_lba >= 34 && boot->block_count <= capacity / 512 && boot->first_lba <= capacity / 512 - boot->block_count;
+	/* Not the extent the root may write, and no other partition's blocks. */
+	if (inside && d->reader.writable_size && lba * 512 < d->reader.writable_base + d->reader.writable_size &&
+	    d->reader.writable_base < (lba + blocks) * 512) inside = 0;
+	for (unsigned i = 0; inside && i < d->partitions.partition_count; i++) {
+		const struct b2l_gpt_partition *p = &d->partitions.partitions[i];
+		if (p != boot && p->first_lba < lba + blocks && lba < p->first_lba + p->block_count) inside = 0;
+	}
+	if (!inside) {
+		printf("B2L FLASH: write lba=%llu blocks=%u is not inside the card's one BOOT partition; refused\n", lba, blocks);
+		return EPERM;
+	}
+	lck_mtx_lock(&b2l_ufs_disk_lock);
+	int error = b2l_sd_transport_write(lba, blocks, in);
+	lck_mtx_unlock(&b2l_ufs_disk_lock);
+	return error;
+}
+
+int
+b2l_sd_flash_sync(void)
+{
+	if (!b2l_disks[B2L_DISK_SD].reader.read) return ENXIO;
+	lck_mtx_lock(&b2l_ufs_disk_lock);
+	int error = b2l_sd_transport_sync();
+	lck_mtx_unlock(&b2l_ufs_disk_lock);
+	return error;
+}
+
 void
 b2l_ufs_disk_init(void)
 {
