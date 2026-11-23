@@ -39,6 +39,7 @@ static LCK_GRP_DECLARE(b2l_ufs_disk_group, "b2l-ufs-disk");
 static LCK_MTX_DECLARE(b2l_ufs_disk_lock, &b2l_ufs_disk_group);
 static struct b2l_ufs_reader b2l_reader;
 static unsigned char b2l_read_scratch[B2L_UFS_MAX_BLOCK_SIZE];
+static unsigned char b2l_batch_probe[B2L_UFS_MAX_IO_BYTES];
 static struct b2l_gpt b2l_partitions;
 static struct b2l_ufs_view b2l_views[B2L_GPT_MAX_ENTRIES + 1];
 static int b2l_block_major = -1, b2l_char_major = -1;
@@ -495,6 +496,39 @@ int b2l_capture_io(int write,uint64_t off,void *buf,size_t count)
 }
 int b2l_capture_sync(void){return b2l_capture_ready?b2l_aux_log_sync(NULL):ENXIO;}
 
+/*
+ * Opt-in batched reads (boot argument b2l_ufs_read_batch=1; it has to be on
+ * the loader's command line, a test plan is read from this disk). Without it
+ * every read stays one block per command. With it, the start of each
+ * partition is read both ways until one populated region agrees; only then
+ * are whole-block reads sent as up to 64 KiB commands. Any difference or
+ * read error leaves batching off for the boot. Called with the disk lock.
+ */
+static void
+b2l_enable_read_batch(void)
+{
+	int enabled = 0;
+	if (!PE_parse_boot_argn("b2l_ufs_read_batch", &enabled, sizeof(enabled)) || enabled != 1) {
+		return;
+	}
+	uint32_t blocks = B2L_UFS_MAX_IO_BYTES / b2l_reader.block_size;
+	unsigned tried = 0;
+	int error = EAGAIN;
+	for (unsigned i = 0; i < b2l_partitions.partition_count && tried < 24 && error == EAGAIN; i++) {
+		const struct b2l_gpt_partition *p = &b2l_partitions.partitions[i];
+		if (p->block_count < blocks) continue;
+		tried++;
+		error = b2l_ufs_read_batch_check(&b2l_reader, p->first_lba, blocks, b2l_batch_probe);
+		if (error != EAGAIN) {
+			printf("B2L UFS: batched read check p%u blocks=%u error=%d\n", p->index, blocks, error);
+		}
+	}
+	if (!error) {
+		b2l_reader.read_batch_bytes = B2L_UFS_MAX_IO_BYTES;
+	}
+	printf("B2L UFS: batched reads %s (regions tried=%u, result=%d)\n", error ? "off" : "on, 64 KiB", tried, error);
+}
+
 void
 b2l_ufs_disk_init(void)
 {
@@ -540,6 +574,7 @@ b2l_ufs_disk_init(void)
 	printf("B2L UFS: primary+backup GPT CRC verified entries=%u partitions=%u\n",
 	    b2l_partitions.entry_count, b2l_partitions.partition_count);
 	lck_mtx_lock(&b2l_ufs_disk_lock);
+	b2l_enable_read_batch();
 	b2l_probe_selected();
 	lck_mtx_unlock(&b2l_ufs_disk_lock);
 	b2l_start_system_log();

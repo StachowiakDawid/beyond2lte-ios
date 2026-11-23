@@ -49,6 +49,23 @@ b2l_ufs_capacity(const struct b2l_ufs_reader *r, uint64_t *bytes)
 	return 0;
 }
 
+/*
+ * How many whole blocks one command may read straight into the caller's
+ * buffer for a request with `left` bytes outstanding at byte position pos.
+ * 0 means the single-block scratch path: batching is off, pos is inside a
+ * block, or less than one block is left.
+ */
+static uint32_t
+b2l_ufs_direct_blocks(const struct b2l_ufs_reader *r, uint64_t pos, size_t left)
+{
+	size_t limit = r->read_batch_bytes < B2L_UFS_MAX_IO_BYTES ?
+	    r->read_batch_bytes : B2L_UFS_MAX_IO_BYTES;
+	if (pos % r->block_size) {
+		return 0;
+	}
+	return (uint32_t)((left < limit ? left : limit) / r->block_size);
+}
+
 int
 b2l_ufs_read_bytes(struct b2l_ufs_reader *r, uint64_t offset, size_t count,
     void *out, size_t *done)
@@ -72,6 +89,17 @@ b2l_ufs_read_bytes(struct b2l_ufs_reader *r, uint64_t offset, size_t count,
 		if (n > count - *done) {
 			n = count - *done;
 		}
+		uint32_t direct = b2l_ufs_direct_blocks(r, pos, count - *done);
+		if (direct) {
+			/* No copy through scratch; the edges of an unaligned request
+			 * still take the single-block path below. */
+			error = r->read(pos / r->block_size, direct, (unsigned char *)out + *done);
+			if (error) {
+				return error;
+			}
+			*done += (size_t)direct * r->block_size;
+			continue;
+		}
 		error = r->read(pos / r->block_size, 1, r->scratch);
 		if (error) {
 			return error;
@@ -80,6 +108,50 @@ b2l_ufs_read_bytes(struct b2l_ufs_reader *r, uint64_t offset, size_t count,
 		*done += n;
 	}
 	return 0;
+}
+
+/*
+ * Before batched reads are trusted on a device: read `blocks` blocks at lba
+ * with one command into batch (blocks * block_size bytes), then each of them
+ * alone, and compare. Returns 0 when all agree and the evidence is strong
+ * (the last block and at least half of them hold data: a transfer that
+ * stopped early leaves zeros and must not pass on an empty region), EAGAIN
+ * when they agree but the region is too empty to prove anything, EIO on any
+ * difference, or the error of a failed read. Uses scratch; serialize.
+ */
+int
+b2l_ufs_read_batch_check(struct b2l_ufs_reader *r, uint64_t lba, uint32_t blocks,
+    unsigned char *batch)
+{
+	uint64_t capacity;
+	uint32_t filled = 0;
+	int error, last_filled = 0;
+	if ((error = b2l_ufs_capacity(r, &capacity)) != 0) {
+		return error;
+	}
+	if (!batch || blocks < 2 || blocks > B2L_UFS_MAX_IO_BYTES / r->block_size ||
+	    lba > r->block_count || blocks > r->block_count - lba) {
+		return EINVAL;
+	}
+	if ((error = r->read(lba, blocks, batch)) != 0) {
+		return error;
+	}
+	for (uint32_t i = 0; i < blocks; i++) {
+		const unsigned char *got = batch + (size_t)i * r->block_size;
+		int data = 0;
+		if ((error = r->read(lba + i, 1, r->scratch)) != 0) {
+			return error;
+		}
+		if (memcmp(got, r->scratch, r->block_size) != 0) {
+			return EIO;
+		}
+		for (uint32_t b = 0; b < r->block_size && !data; b++) {
+			data = r->scratch[b] != 0;
+		}
+		filled += (uint32_t)data;
+		last_filled = data;
+	}
+	return (last_filled && filled * 2 >= blocks) ? 0 : EAGAIN;
 }
 
 int

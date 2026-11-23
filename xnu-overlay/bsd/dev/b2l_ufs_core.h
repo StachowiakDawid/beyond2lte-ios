@@ -19,6 +19,11 @@ struct b2l_ufs_reader {
 	int (*write)(uint64_t lba, uint32_t blocks, const void *in);
 	uint64_t writable_base;
 	uint64_t writable_size;
+	/* 0: every read is one block through scratch, as it always was.
+	 * Otherwise whole blocks at a block boundary are read straight into the
+	 * caller's buffer, at most this many bytes (and B2L_UFS_MAX_IO_BYTES) by
+	 * one command. Set only after b2l_ufs_read_batch_check() agreed. */
+	uint32_t read_batch_bytes;
 };
 
 struct b2l_gpt_partition {
@@ -36,6 +41,7 @@ struct b2l_gpt {
 
 int b2l_ufs_capacity(const struct b2l_ufs_reader *, uint64_t *);
 int b2l_ufs_read_bytes(struct b2l_ufs_reader *, uint64_t, size_t, void *, size_t *);
+int b2l_ufs_read_batch_check(struct b2l_ufs_reader *, uint64_t, uint32_t, unsigned char *);
 int b2l_ufs_read_view(struct b2l_ufs_reader *, uint64_t, uint64_t,
     uint64_t, size_t, int, void *, size_t *);
 int b2l_ufs_write_view(struct b2l_ufs_reader *, uint64_t, uint64_t,
