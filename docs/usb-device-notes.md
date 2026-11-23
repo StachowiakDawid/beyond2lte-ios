@@ -352,16 +352,73 @@ Then add SET_CONFIGURATION, two bulk endpoints (DEPCFG/DEPXFERCFG for EP1 IN/OUT
 | 0165 | Full PHY and core bring-up, controller running. Only link-state events (on, early suspend, suspend). |
 | 0166 | After a `VBUSVLDEXT` (HSP bit 12) edge, line state J (pull-up visible), then USB reset and connect-done at **full speed**. Then no setup packets and no endpoint-0 events, and the bus suspends. Line state stays J for minutes and the Mac logs no USB 2.0 enumeration. |
 
-## Next suspect: the MAX77705 MUIC switch
+## Why 0166 saw a reset and no host
 
-The USB-C data lines pass through the MAX77705's MUIC switch, which can route
-them to AP USB, AP UART, CP or open. Android sets it with the USB-C
-microcontroller's mailbox command `COMMAND_CONTROL1_WRITE`, value `COM_USB`
-(`drivers/muic/max77705-muic.c` `max77705_switch_path`, `com_to_usb_ap`).
-Constants are in `include/linux/muic/max77705-muic.h`.
+The 0166 sequence needs no host at all. Lowering `VBUSVLDEXT` for 100 ms drops
+the pull-up, so the controller sees SE0 with VBUS (forced) valid, which is a
+bus reset to it. It chirps, nothing answers, it falls back to full speed and
+reports connect-done; the pull-up returns (line state J), nothing sends a
+start of frame, and the bus suspends after 3 ms. That is exactly the log:
+reset, connect-done at full speed, suspend, J for minutes. A Mac on the lines
+would have reset the port again and sent SETUP within a second, and it logged
+nothing. So D+/D- did not reach the socket.
 
-Before writing anything, read it: `USBC_STATUS1` (0x06), `BC_STATUS` (0x08),
-`CC_STATUS0/1` (0x0a/0x0b) on the USB-C block, and a `COMMAND_CONTROL1_READ`.
-The mailbox protocol is in `max77705_usbc_opcode_write`/`_read` (drivers/ccic or
-drivers/usb/typec of the same tree). XNU already reaches the MAX77705 over
-HSI2C45 for the battery (read-only).
+## The MAX77705 switch (`common/usb/b2l_muic.h`)
+
+D+/D- of the socket go through the MAX77705's switch, owned by its USB-C
+microcontroller (I2C 0x25 on HSI2C45, the bus the battery driver already
+runs). The postmarketOS port of this phone found the same symptom: after a
+warm reset the switch is open (`CTRL1 = 0x3f`) and the gadget stays
+unattached until `CTRL1 = 0x09` is written. The usual ways into iOS are warm
+resets (TWRP `reboot`, systemd-boot's iOS entry), and nothing between the
+reset and XNU sets the switch: U-Boot has no driver for this I2C controller.
+The value CTRL1 holds on an iOS boot has not been read yet; the first log
+line below reports it.
+
+| | |
+| --- | --- |
+| Command | write opcode and data at 0x21, then 0x00 to 0x41 |
+| Answer | 0x51 echoes the opcode, data from 0x52; about 100 ms later |
+| Read CTRL1 | opcode 0x05 |
+| Write CTRL1 | opcode 0x06, one data byte |
+| CTRL1 | [5:3] D+ switch, [2:0] D- switch; 1 = AP USB, 7 = open |
+
+The interrupt registers 0x02–0x05 clear on read and are not touched; the
+status block 0x06–0x0d is logged with each result.
+
+Stage 2 now reads CTRL1 after the PHY is up and before the pull-up, and
+writes 0x09 if it holds anything else. While the bus is suspended or
+disconnected with no events for a second, it checks again every 5 s: an
+unplugged cable looks the same with VBUS forced valid, and the
+microcontroller may open the switch again on a new attach. `b2l_usb_muic=1`
+only reads and logs, `=0` leaves the MAX77705 alone. The battery driver lends
+the bus (`b2l_pmic_i2c_write/_read`), serialized with its polls; with
+`b2l_battery=0` there is no bus and the switch is not set.
+
+Log lines: `B2L USB: MUIC before the pull-up: switched to AP USB; CTRL1 before
+0x3f after 0x09 ...`, then `connect done, speed 0 (high)`, `setup 80 06 ...`
+and `configured at high speed; ADB interface up`.
+
+## Other changes with the switch
+
+- With the root on the SD card (`rd=b2l-sd`) stage 2 is the default: no test
+  plan can set `b2l_usb` there, and ADB is the way to the kernel log
+  (`adb shell log 20000`). `b2l_usb=0` on the command line still wins.
+- Bulk endpoints are 64 bytes when the link comes up at full speed
+  (`common/usb/b2l_usb_desc.h`); 512 at full speed is refused by hosts.
+- A bus reset, a disconnect and `SET_CONFIGURATION 0` end the bulk transfers
+  (End Transfer, ForceRM clear). Before, the armed bulk OUT transfer survived
+  a reset and the next Start Transfer on it failed, so ADB worked only until
+  the first re-enumeration.
+- `CLEAR_FEATURE(ENDPOINT_HALT)` restarts the endpoint with Clear Stall. adb
+  on macOS clears both pipes when it opens the interface and starts again at
+  DATA0.
+- A control transfer cut short by a reset, or by the host starting the status
+  stage early, is ended and endpoint 0 is re-armed.
+- The 6 s pause after each bring-up step is now opt-in (`b2l_usb_slow=1`).
+
+Host test: `python3 tests/test_usb_muic.py` (a model of the microcontroller:
+open, other and USB states, read-only mode, slow, silent and failing chip;
+the descriptors at both speeds).
+
+Not yet run on the phone.
