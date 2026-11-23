@@ -346,8 +346,38 @@ OSDefineMetaClassAndStructors(B2LHIDButtons, IOHIDEventService);
  * Touch screen: digitizer collection events with finger children,
  * coordinates normalized to 0..1 like IOHIDEventDriver produces for
  * absolute digitizers.
+ *
+ * iPhone touch firmware tells UIKit which touches came in over a screen
+ * edge; the system gestures that start there (home, app switcher) only
+ * follow touches marked that way. sec_ts has no such report, so a touch
+ * whose first sample lies within a physical distance of the glass edge is
+ * marked FromEdgeTip until it lifts. Boot argument b2l_touch_edge_um sets
+ * that distance in micrometres (default 4000); 0 marks nothing. It is read
+ * when a touch begins, so a test plan's bootarg step can change it.
  */
 #define B2L_TOUCH_FINGERS 10
+#define B2L_TOUCH_WIDTH_MM  68
+#define B2L_TOUCH_HEIGHT_MM 151
+#define B2L_TOUCH_EDGE_UM   4000
+
+/* Does a first sample at x,y (0..4095 on each axis) lie within margin_um of
+ * any edge of a width_mm by height_mm surface? */
+extern "C" int
+b2l_hid_touch_starts_at_edge(int x, int y, uint32_t margin_um, uint32_t width_mm, uint32_t height_mm)
+{
+	if (!margin_um || !width_mm || !height_mm) return 0;
+	uint64_t reach_x = ((uint64_t)margin_um * 4095) / ((uint64_t)width_mm * 1000);
+	uint64_t reach_y = ((uint64_t)margin_um * 4095) / ((uint64_t)height_mm * 1000);
+	if (reach_x > 2046) reach_x = 2046;   /* the centre is never an edge */
+	if (reach_y > 2046) reach_y = 2046;
+	if (x < 0) x = 0;
+	if (x > 4095) x = 4095;
+	if (y < 0) y = 0;
+	if (y > 4095) y = 4095;
+	return (uint64_t)x <= reach_x || (uint64_t)(4095 - x) <= reach_x ||
+	       (uint64_t)y <= reach_y || (uint64_t)(4095 - y) <= reach_y;
+}
+
 class B2LHIDTouch : public IOHIDEventService {
 	OSDeclareDefaultStructors(B2LHIDTouch);
 public:
@@ -360,6 +390,7 @@ protected:
 private:
 	IOLock *fLock;
 	bool fDown[B2L_TOUCH_FINGERS];
+	bool fFromEdge[B2L_TOUCH_FINGERS];   /* began at a screen edge; kept until lift */
 	IOFixed fX[B2L_TOUCH_FINGERS];
 	IOFixed fY[B2L_TOUCH_FINGERS];
 };
@@ -419,8 +450,8 @@ B2LHIDTouch::start(IOService *provider)
 	}
 	/* The digitizer covers the main display (backboardd maps it 1:1). */
 	setProperty("DisplayIntegrated", kOSBooleanTrue);
-	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
-	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
+	setProperty("SurfaceWidth", (unsigned long long)(B2L_TOUCH_WIDTH_MM << 16), 32);	/* mm, 16.16 */
+	setProperty("SurfaceHeight", (unsigned long long)(B2L_TOUCH_HEIGHT_MM << 16), 32);
 	gB2LTouch = this;
 	registerService();
 	IOLog("B2L HID: touch registered\n");
@@ -456,6 +487,13 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 		return;
 	}
 	collection->setIntegerValue(kIOHIDEventFieldDigitizerCollection, TRUE);
+	if (!was && down) {
+		uint32_t edgeUM = B2L_TOUCH_EDGE_UM;
+		PE_parse_boot_argn("b2l_touch_edge_um", &edgeUM, sizeof(edgeUM));
+		fFromEdge[finger] = b2l_hid_touch_starts_at_edge(x, y, edgeUM,
+		    B2L_TOUCH_WIDTH_MM, B2L_TOUCH_HEIGHT_MM) != 0;
+	}
+	bool fromEdge = fFromEdge[finger];
 
 	UInt32 cmask = 0;
 	for (int i = 0; i < B2L_TOUCH_FINGERS; i++) {
@@ -482,6 +520,9 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 				mask |= kIOHIDDigitizerEventIdentity;
 			}
 		}
+		if (fFromEdge[i]) {
+			mask |= kIOHIDDigitizerEventFromEdgeTip;   /* on every sample, the lift included */
+		}
 		child->setIntegerValue(kIOHIDEventFieldDigitizerIndex, i);
 		child->setIntegerValue(kIOHIDEventFieldDigitizerIdentity, i + 2);
 		child->setIntegerValue(kIOHIDEventFieldDigitizerTouch, d);
@@ -492,6 +533,9 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 		any |= d;
 	}
 	fDown[finger] = down;
+	if (!down) {
+		fFromEdge[finger] = false;
+	}
 	if (down) {
 		fX[finger] = nx;
 		fY[finger] = ny;
@@ -506,7 +550,8 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 
 	if (was != down) {
 		uint64_t ns=0;absolutetime_to_nanoseconds(now,&ns);
-		IOLog("B2L HID: touch %d %s at %d,%d t_us=%llu\n", finger, down ? "down" : "up", x, y, ns/1000);
+		IOLog("B2L HID: touch %d %s at %d,%d%s t_us=%llu\n", finger, down ? "down" : "up", x, y,
+		    fromEdge ? " edge" : "", ns/1000);
 	}
 	dispatchEvent(collection);
 	uint64_t dispatchNS=0;
