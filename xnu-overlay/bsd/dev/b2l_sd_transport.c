@@ -6,7 +6,8 @@
  * touches a regulator, a clock, a pin, the timing or the bus mode, never
  * re-identifies the card, and runs polled with the controller's interrupts
  * masked. Data moves by the controller's internal DMA through a bounce buffer
- * in loader-owned contiguous RAM, after a self-test against programmed I/O;
+ * in loader-owned contiguous RAM, after a self-test against programmed I/O
+ * that also picks how the engine is run (B2L_SD_DMA_* in b2l_sd_protocol.h);
  * programmed I/O remains the fallback (boot argument b2l_sd_dma=0: PIO only,
  * 2: DMA for reads only). See b2l_sd_protocol.h for the data path. */
 #if defined(ARM64_BOARD_CONFIG_B2L)
@@ -87,6 +88,35 @@ static int bounds(uint64_t lba,uint32_t blocks,const void *buffer)
     return lba>host.geometry.block_count || blocks>host.geometry.block_count-lba ||
         blocks>B2L_SD_MAX_TRANSFER_BYTES/B2L_SD_BLOCK_SIZE || (blocks&&!buffer);
 }
+static const char *variant_name(int variant)
+{
+    switch(variant) {
+    case B2L_SD_DMA_LINUX:return "linux-thresholds";
+    case B2L_SD_DMA_SINGLE:return "single-item-bursts";
+    case B2L_SD_DMA_NO_READ_THRESHOLD:return "no-read-threshold";
+    default:return "?";
+    }
+}
+/* A failed engine transfer (self-test or later), with everything that tells
+ * how far it got: enough to decide the next step without another build. */
+static void dma_report(struct b2l_sd_io *io,int variant,int error)
+{
+    const struct b2l_sd_dma_dump *d=&io->dma->dump;
+    if(!d->valid) {
+        printf("B2L SD: IDMAC failed variant=%d (%s) error=%d: transfer completed, data differs from PIO; FIFOTH=0x%x\n",
+            variant,variant_name(variant),error,b2l_sd_dma_fifoth(io,variant));
+        return;
+    }
+    printf("B2L SD: IDMAC failed variant=%d (%s) error=%d RINTSTS=0x%x STATUS=0x%x (fifo=%u rx-mark=%u mc-busy=%u dma-req=%u dma-ack=%u) IDSTS=0x%x (fsm=%u eb=%u)\n",
+        variant,variant_name(variant),error,d->rintsts,d->status,B2L_SD_STATUS_FIFO(d->status),
+        d->status&B2L_SD_STATUS_RX_MARK?1:0,d->status&B2L_SD_STATUS_MC_BUSY?1:0,
+        d->status&B2L_SD_STATUS_DMA_REQ?1:0,d->status&B2L_SD_STATUS_DMA_ACK?1:0,
+        d->idsts,B2L_SD_IDSTS_FSM(d->idsts),B2L_SD_IDSTS_EB(d->idsts));
+    printf("B2L SD: IDMAC dump variant=%d CTRL=0x%x BMOD=0x%x FIFOTH=0x%x HCON=0x%x CDTHRCTL=0x%x AXI=0x%x IDINTEN=0x%x DBADDR=0x%llx DSCADDR=0x%llx BUFADDR=0x%llx BYTCNT=%u TCBCNT=%u TBBCNT=%u desc=%u des0-first=0x%x des0-last=0x%x ring=0x%llx bounce=0x%llx\n",
+        variant,d->ctrl,d->bmod,d->fifoth,io->hcon,d->cdthrctl,d->axi,d->idinten,d->dbaddr,d->dscaddr,
+        d->bufaddr,d->bytcnt,d->tcbcnt,d->tbbcnt,d->descriptors,d->first_des0,d->last_des0,
+        io->dma->ring_pa,io->dma->buffer_pa);
+}
 /* See b2l_sd_transfer for the retry rule. Only failures are logged. */
 static int transfer(int write,uint64_t lba,uint32_t blocks,void *in_out)
 {
@@ -99,6 +129,10 @@ static int transfer(int write,uint64_t lba,uint32_t blocks,void *in_out)
         printf("B2L SD: %s lba=%llu blocks=%u first error=%d RINTSTS=0x%x STATUS=0x%x R1=0x%x IDSTS=0x%x attempts=%u dma=%u result=%d\n",
             write?"write":"read",lba,blocks,result.error,result.rintsts,result.status,
             result.response,result.idsts,result.attempts,result.dma,error);
+    }
+    if(result.dma_errors && host.io.dma && host.dma.dump.valid) {
+        dma_report(&host.io,host.dma.variant,B2L_SD_DMA_ERROR);
+        host.dma.dump.valid=0;
     }
     if(result.dma_errors && host.io.dma) {
         host.dma_failures+=result.dma_errors;
@@ -120,7 +154,7 @@ static int transfer(int write,uint64_t lba,uint32_t blocks,void *in_out)
  * leaves programmed I/O in charge. */
 static void dma_setup(void)
 {
-    int mode=1,error;
+    int mode=1,error,lost=0;
     if(PE_parse_boot_argn("b2l_sd_dma",&mode,sizeof(mode)) && mode==0) {
         printf("B2L SD: b2l_sd_dma=0; polled PIO\n");return;
     }
@@ -153,21 +187,28 @@ static void dma_setup(void)
         .buffer_bytes=B2L_SD_MAX_TRANSFER_BYTES,.clean=native_clean,.flush=native_flush,
         .reads_only=mode==2};
     host.io.dma=&host.dma;
+    /* What the engine starts from (firmware ran the card by PIO). */
+    printf("B2L SD: IDMAC before use CTRL=0x%x BMOD=0x%x FIFOTH=0x%x HCON=0x%x VERID=0x%x CDTHRCTL=0x%x AXI=0x%x IDINTEN=0x%x IDSTS=0x%x DBADDR=0x%x%08x\n",
+        native_read(NULL,B2L_SD_CTRL),native_read(NULL,B2L_SD_BMOD),host.io.fifoth,host.io.hcon,
+        native_read(NULL,B2L_SD_VERID),host.io.cdthrctl,native_read(NULL,B2L_SD_AXI_CTRL),
+        native_read(NULL,B2L_SD_IDINTEN),native_read(NULL,B2L_SD_IDSTS),
+        native_read(NULL,B2L_SD_DBADDRU),native_read(NULL,B2L_SD_DBADDRL));
     /* The front of the card (MBR, GPT header and entries) and its last
-     * blocks (backup GPT), each as one multi-block DMA read. */
+     * blocks (backup GPT), each as one multi-block DMA read, for each way
+     * of running the engine until one matches programmed I/O. */
     uint32_t front=host.geometry.block_count<128?(uint32_t)host.geometry.block_count:128;
-    error=b2l_sd_dma_self_test(&host.io,0,front);
-    if(!error)error=b2l_sd_dma_self_test(&host.io,(uint32_t)(host.geometry.block_count-8),8);
+    error=b2l_sd_dma_probe(&host.io,0,front,(uint32_t)(host.geometry.block_count-8),8,dma_report,&lost);
     if(error) {
-        printf("B2L SD: IDMAC self-test failed error=%d RINTSTS=0x%x IDSTS=0x%x STATUS=0x%x; polled PIO\n",
-            error,host.io.last_rintsts,host.dma.last_idsts,host.io.last_status);
-        /* Engine stopped and reset, card back in a clean transfer state. */
-        if(b2l_sd_recover(&host.io))host.poisoned=1;
+        printf("B2L SD: IDMAC self-test failed in every variant, last error=%d%s; polled PIO\n",
+            error,lost?", card not recovered":"");
+        if(lost)host.poisoned=1;
         host.io.dma=NULL;
         return;
     }
-    printf("B2L SD: IDMAC ring pa=0x%llx bounce pa=0x%llx %u KiB; self-test %u+8 blocks matched PIO\n",
-        host.dma.ring_pa,host.dma.buffer_pa,B2L_SD_MAX_TRANSFER_BYTES/1024,front);
+    printf("B2L SD: IDMAC ring pa=0x%llx bounce pa=0x%llx %u KiB; self-test %u+8 blocks matched PIO; variant=%d (%s) FIFOTH=0x%x (PIO 0x%x) AXI=0x%x\n",
+        host.dma.ring_pa,host.dma.buffer_pa,B2L_SD_MAX_TRANSFER_BYTES/1024,front,
+        host.dma.variant,variant_name(host.dma.variant),b2l_sd_dma_fifoth(&host.io,host.dma.variant),
+        host.io.fifoth,native_read(NULL,B2L_SD_AXI_CTRL));
 }
 int b2l_sd_transport_init(struct b2l_sd_geometry *out)
 {

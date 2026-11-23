@@ -9,7 +9,15 @@
  * to and from, a "memory" that the CPU only reaches through a write-back
  * cache with 64-byte lines and no coherency: lines the CPU changed reach the
  * memory only when cleaned (a whole dirty line at a time), and the CPU sees
- * what the engine wrote only after an invalidate. */
+ * what the engine wrote only after an invalidate.
+ *
+ * FIFO thresholds, as the DesignWare databook describes them and as Linux's
+ * dw_mmc relies on them: the engine takes a burst of MSIZE items out of the
+ * FIFO while it holds more than RX_WMark, and flushes what is left once the
+ * card has sent everything. With the card read threshold on, the card sends
+ * a block only when the FIFO has room for the threshold; a FIFO that never
+ * gets that room ends in a host timeout. The model's FIFO is one 512-byte
+ * block of 8-byte items, like the phone's. */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +55,16 @@ static struct model {
     int no_status_latch;
     uint32_t inherited_thld;
     int reset_clears_thld;
+    /* FIFO thresholds. */
+    uint32_t grant;             /* items left of the burst the engine was granted */
+    unsigned stalled;           /* ticks the read threshold has held the card back */
+    int fifoth_drop;            /* FIFOTH writes ignored: 1 Linux's value, 2 all */
+    uint32_t fifoth_at_command, thld_at_command;
 } m;
+#define FIRMWARE_FIFOTH 0x201f0020U /* bursts of 8, RX_WMark 31, TX_WMark 32 */
+#define LINUX_FIFOTH 0x401f0020U    /* bursts of 32, RX_WMark 31, TX_WMark 32 */
+#define STALL_TICKS 40U
+static uint32_t read_end(void) { return m.short_data ? m.total / 2 : m.total; }
 
 /* ---- Memory behind a non-coherent write-back cache ---------------------- */
 #define ARENA (4096U + 131072U)
@@ -170,6 +187,14 @@ static void engine_step(void)
         if (!write && !m.level) return;
         if (write && (m.moved == m.total || m.level == B2L_SD_FIFO_DEPTH)) return;
         if (!engine_desc(&d)) return;
+        if (!write && !m.grant) {
+            static const uint32_t bursts[] = { 1, 4, 8, 16, 32, 64, 128, 256 };
+            uint32_t fifoth = m.reg[B2L_SD_FIFOTH / 4], burst = bursts[B2L_SD_FIFOTH_MSIZE(fifoth)];
+            if (m.level > B2L_SD_FIFOTH_RX(fifoth)) m.grant = burst < m.level ? burst : m.level;
+            else if (m.state != SENDING || m.arrived == read_end()) m.grant = m.level;
+            else return;
+        }
+        if (!write) m.grant--;
         if (m.fbe_times && m.moved == m.fbe_at) {
             m.fbe_times--;
             m.idsts |= B2L_SD_IDSTS_FBE | B2L_SD_IDSTS_AIS;
@@ -232,10 +257,16 @@ static void command(uint32_t cmd)
         m.reg[B2L_SD_RESP0 / 4] = card_status();
         m.state = write ? RECEIVING : SENDING;
         m.lba = arg; m.total = bytes / m.item; m.moved = m.arrived = m.level = 0;
-        m.auto_stop = multi; m.half_word = 0;
+        m.auto_stop = multi; m.half_word = 0; m.grant = 0; m.stalled = 0;
+        m.fifoth_at_command = m.reg[B2L_SD_FIFOTH / 4]; m.thld_at_command = m.reg[B2L_SD_CDTHRCTL / 4];
+        if (m.thld_at_command != m.inherited_thld)
+            assert(!write && (m.reg[B2L_SD_CTRL / 4] & B2L_SD_CTRL_IDMAC));
         if (m.reg[B2L_SD_CTRL / 4] & B2L_SD_CTRL_IDMAC) {
-            /* The engine is set up before the command, as Linux does. */
-            assert(engine_on() && m.poll_demanded && m.dbaddr && !m.reg[B2L_SD_IDINTEN / 4]);
+            /* The engine is set up before the command, as Linux does, with
+             * Linux's interrupt enables (the interrupt output itself off). */
+            assert(engine_on() && m.poll_demanded && m.dbaddr);
+            assert(m.reg[B2L_SD_IDINTEN / 4] == (B2L_SD_IDSTS_NIS | B2L_SD_IDSTS_RI | B2L_SD_IDSTS_TI));
+            assert(!(m.reg[B2L_SD_CTRL / 4] & B2L_SD_CTRL_INT_ENABLE));
             m.dma_cmd = write ? 2 : 1; m.dma_commands++;
             m.desc = m.dbaddr; m.desc_offset = m.chained = 0; m.engine_done = 0;
         } else {
@@ -257,10 +288,22 @@ static void tick(void)
     if (m.trickle && !m.phase) return;
     if (m.state == SENDING && m.arrived < m.total) {
         /* Data arrives a FIFO at a time at most. */
-        uint32_t end = m.short_data ? m.total / 2 : m.total;
+        uint32_t end = read_end(), thld = m.reg[B2L_SD_CDTHRCTL / 4];
         uint32_t n = end - m.arrived, room = B2L_SD_FIFO_DEPTH - m.level;
         if (m.trickle && n > 5) n = 5;
         if (n > room) n = room;
+        if (thld & B2L_SD_CDTHRCTL_READ) {
+            /* A block starts only with room for the threshold. */
+            uint32_t block = 512 / m.item, at = m.arrived % block;
+            assert((thld >> 16) / m.item <= B2L_SD_FIFO_DEPTH);
+            if (!at && room < (thld >> 16) / m.item) {
+                n = 0;
+                if (++m.stalled == STALL_TICKS) m.reg[B2L_SD_RINTSTS / 4] |= B2L_SD_INT_HTO;
+            } else {
+                m.stalled = 0;
+                if (n > block - at) n = block - at;
+            }
+        }
         m.arrived += n; m.level += n;
         if (m.arrived == end && n) {
             if (m.short_data) m.reg[B2L_SD_RINTSTS / 4] |= B2L_SD_INT_DTO;
@@ -286,7 +329,13 @@ static uint32_t mock_read(void *context, uint32_t offset)
         if (m.busy) { m.busy--; value |= B2L_SD_STATUS_BUSY; }
         return value | m.level << 17;
     }
-    if (offset == B2L_SD_IDSTS) { tick(); return m.idsts; }
+    if (offset == B2L_SD_IDSTS) {
+        tick();
+        /* A read in progress, nothing granted: waiting for a write request. */
+        return m.idsts | (m.dma_cmd == 1 && !m.engine_done && engine_on() && !m.grant ? 5U << 13 : 0);
+    }
+    if (offset == B2L_SD_TCBCNT) return (m.dma_cmd == 1 ? m.arrived : m.moved) * m.item;
+    if (offset == B2L_SD_TBBCNT) return m.moved * m.item;
     if (offset == B2L_SD_FIFO || offset == B2L_SD_FIFO + 4) {
         uint32_t value;
         assert(!(m.reg[B2L_SD_CTRL / 4] & B2L_SD_CTRL_IDMAC));
@@ -308,7 +357,7 @@ static void mock_write(void *context, uint32_t offset, uint32_t value)
     assert(offset < 0x400 && offset % 4 == 0);
     switch (offset) {
     case B2L_SD_CTRL:
-        if (value & B2L_SD_CTRL_FIFO_RESET) { m.fifo_resets++; m.level = 0; m.half_word = 0; }
+        if (value & B2L_SD_CTRL_FIFO_RESET) { m.fifo_resets++; m.level = 0; m.half_word = 0; m.grant = 0; }
         if (value & B2L_SD_CTRL_RESET) {
             m.ctrl_resets++;
             if (m.reset_clears_thld) m.reg[B2L_SD_CDTHRCTL / 4] = 0;
@@ -346,8 +395,20 @@ static void mock_write(void *context, uint32_t offset, uint32_t value)
         m.reg[offset / 4] = value;
         return;
     case B2L_SD_CDTHRCTL:
-        /* Only ever the firmware's value, put back after a reset. */
-        assert(value == m.inherited_thld);
+        /* Only ever the firmware's value, put back after a reset, or off
+         * for an engine read. */
+        assert(value == m.inherited_thld || !value);
+        m.reg[offset / 4] = value;
+        return;
+    case B2L_SD_FIFOTH:
+        /* Only while no data moves. */
+        assert(m.state == IDLE_TRAN || m.state == STANDBY || !m.dma_cmd || !engine_on());
+        if (m.fifoth_drop == 2 || (m.fifoth_drop == 1 && value == LINUX_FIFOTH)) return;
+        m.reg[offset / 4] = value;
+        return;
+    case B2L_SD_AXI_CTRL:
+        /* Nothing but the non-blocking write bit changes. */
+        assert(!((value ^ m.reg[offset / 4]) & ~B2L_SD_AXI_NON_BLOCKING_WRITE));
         m.reg[offset / 4] = value;
         return;
     case B2L_SD_FIFO: case B2L_SD_FIFO + 4:
@@ -385,6 +446,8 @@ static void fresh(unsigned item)
     m.reg[B2L_SD_PWREN / 4] = 1; m.reg[B2L_SD_CLKENA / 4] = 1; m.reg[B2L_SD_CTYPE / 4] = 1;
     m.reg[B2L_SD_CLKSEL_WIDE / 4] = 3U << 24 | 2U << 16 | 3U;
     m.reg[B2L_SD_RINTSTS / 4] = 0x1234;
+    m.reg[B2L_SD_FIFOTH / 4] = FIRMWARE_FIFOTH;
+    m.reg[B2L_SD_AXI_CTRL / 4] = 0x10000;
     m.busy_after_write = 3;
     memset(cpu, 0, sizeof(cpu)); memset(dram, 0, sizeof(dram)); memset(synced, 0, sizeof(synced));
     cleans = flushes = 0;
@@ -409,7 +472,9 @@ static void dma_on(uint32_t buffer_bytes)
 static void assert_engine_off(void)
 {
     assert(!(m.reg[B2L_SD_CTRL / 4] & (B2L_SD_CTRL_IDMAC | B2L_SD_CTRL_DMA_ENABLE | B2L_SD_CTRL_INT_ENABLE)));
-    assert(!(m.reg[B2L_SD_BMOD / 4] & B2L_SD_BMOD_ENABLE) && !m.idsts);
+    assert(!(m.reg[B2L_SD_BMOD / 4] & B2L_SD_BMOD_ENABLE) && !m.idsts && !m.reg[B2L_SD_IDINTEN / 4]);
+    /* Programmed I/O gets the firmware's thresholds back. */
+    assert(m.reg[B2L_SD_FIFOTH / 4] == FIRMWARE_FIFOTH && m.reg[B2L_SD_CDTHRCTL / 4] == m.inherited_thld);
 }
 
 static void inherit_tests(void)
@@ -558,8 +623,12 @@ static void dma_fault_tests(void)
      * reaches the caller, and the transfer completes by PIO. */
     fresh(8); assert(!b2l_sd_inherit(&io)); dma_on(131072); dma.clean = mock_no_op;
     assert(b2l_sd_dma_run(&io, 0, 0, 64) == B2L_SD_DMA_ERROR && (dma.last_idsts & B2L_SD_IDSTS_DU));
+    assert(dma.dump.valid);
     assert(!b2l_sd_recover(&io));
     assert_engine_off();
+    /* (The failure report's look at the descriptors was a flush, which
+     * wrote them back; memory loses them again.) */
+    memset(dram, 0, 4096);
     assert(!b2l_sd_transfer(&io, 0, 0, 64, buffer, 3, &r) && r.dma_errors == 1 && !memcmp(buffer, m.image, 32768));
     /* No invalidate after the transfer: the CPU would read stale lines.
      * Only the self-test against PIO can tell. */
@@ -574,6 +643,129 @@ static void dma_fault_tests(void)
     fresh(8); assert(!b2l_sd_inherit(&io)); dma_on(131072); m.gone = 1;
     assert(b2l_sd_transfer(&io, 0, 0, 1, buffer, 3, &r) == B2L_SD_NO_RESPONSE && r.lost);
     assert_engine_off();
+    io.dma = NULL;
+}
+
+/* SDR104 as the UHS firmware leaves it: the card read threshold at one
+ * block, FIFO thresholds for programmed I/O. */
+static void fresh_sdr104(void)
+{
+    fresh(8);
+    m.reg[B2L_SD_UHS_REG / 4] = B2L_SD_UHS_1V8; m.reg[B2L_SD_CLKSEL_WIDE / 4] = 3U << 24 | 3U << 16 | 5U;
+    m.reg[B2L_SD_CDTHRCTL / 4] = m.inherited_thld = 512U << 16 | 1U;
+    assert(!b2l_sd_inherit(&io) && io.fifoth == FIRMWARE_FIFOTH);
+    dma_on(131072);
+}
+static unsigned reports;
+static int reported_variant[8], reported_error[8];
+static struct b2l_sd_dma_dump reported_dump[8];
+static void note_report(struct b2l_sd_io *host, int variant, int error)
+{
+    assert(reports < 8);
+    reported_variant[reports] = variant; reported_error[reports] = error;
+    reported_dump[reports++] = host->dma->dump;
+}
+
+/* The engine against the card read threshold: the failure of the first
+ * device run, the thresholds that avoid it, and the ladder of variants. */
+static void dma_threshold_tests(void)
+{
+    static unsigned char buffer[131072];
+    struct b2l_sd_result r;
+    int lost = 1;
+    /* The values themselves: Linux's for 512-byte blocks on either FIFO. */
+    fresh(8); assert(!b2l_sd_inherit(&io));
+    assert(b2l_sd_dma_fifoth(&io, B2L_SD_DMA_LINUX) == LINUX_FIFOTH);
+    assert(b2l_sd_dma_fifoth(&io, B2L_SD_DMA_NO_READ_THRESHOLD) == LINUX_FIFOTH);
+    assert(b2l_sd_dma_fifoth(&io, B2L_SD_DMA_SINGLE) == 0x00000020U);
+    fresh(4); assert(!b2l_sd_inherit(&io) && b2l_sd_dma_fifoth(&io, B2L_SD_DMA_LINUX) == LINUX_FIFOTH);
+
+    /* The first device run: the engine on the firmware's thresholds. Bursts
+     * of 8 above 31 leave items in the FIFO after the first block, the
+     * threshold never lets the second start, host timeout. Seen as an engine
+     * failure, with the registers of that moment kept. */
+    fresh_sdr104(); m.fifoth_drop = 2;
+    assert(b2l_sd_dma_run(&io, 0, 0, 128) == B2L_SD_DMA_ERROR);
+    assert((io.last_rintsts & B2L_SD_INT_HTO) && !(io.last_rintsts & B2L_SD_INT_DTO));
+    assert(dma.dump.valid && dma.dump.fifoth == FIRMWARE_FIFOTH && (dma.dump.rintsts & B2L_SD_INT_HTO));
+    assert(B2L_SD_STATUS_FIFO(dma.dump.status) == 24 && B2L_SD_IDSTS_FSM(dma.dump.idsts) == 5);
+    assert(dma.dump.tcbcnt == 512 && dma.dump.tbbcnt == 512 - 24 * 8 && dma.dump.bytcnt == 65536);
+    assert(dma.dump.dbaddr == ARENA_PA && dma.dump.descriptors == 16);
+    assert((dma.dump.ctrl & (B2L_SD_CTRL_IDMAC | B2L_SD_CTRL_DMA_ENABLE)) == (B2L_SD_CTRL_IDMAC | B2L_SD_CTRL_DMA_ENABLE));
+    assert(dma.dump.bmod == (B2L_SD_BMOD_ENABLE | B2L_SD_BMOD_FIXED_BURST) && dma.dump.cdthrctl == m.inherited_thld);
+    assert((dma.dump.first_des0 & B2L_SD_DESC_OWN) && (dma.dump.last_des0 & B2L_SD_DESC_LD));
+    assert(!b2l_sd_recover(&io));
+    assert_engine_off();
+    /* The same through the transfer: one engine failure, then PIO. */
+    assert(!b2l_sd_transfer(&io, 0, 20, 64, buffer, 3, &r) && r.attempts == 2 && r.dma == 1 && r.dma_errors == 1);
+    assert(r.error == B2L_SD_DMA_ERROR && (r.rintsts & B2L_SD_INT_HTO) && !memcmp(buffer, m.image + 20 * 512, 32768));
+    /* One block alone fits whatever the thresholds are (end of data). */
+    assert(!b2l_sd_dma_read_blocks(&io, 5, 1, buffer) && !memcmp(buffer, m.image + 5 * 512, 512));
+
+    /* With the engine's own thresholds the same reads pass at the first
+     * variant, and programmed I/O has the firmware's again afterwards. */
+    fresh_sdr104(); reports = 0;
+    assert(!b2l_sd_dma_probe(&io, 0, 128, BLOCKS - 8, 8, note_report, &lost) && !lost && !reports);
+    assert(dma.variant == B2L_SD_DMA_LINUX && m.fifoth_at_command == FIRMWARE_FIFOTH); /* the last PIO compare */
+    assert(m.reg[B2L_SD_AXI_CTRL / 4] == (0x10000U | B2L_SD_AXI_NON_BLOCKING_WRITE));
+    assert_engine_off();
+    assert(!b2l_sd_transfer(&io, 0, 100, 256, buffer, 3, &r) && r.dma == 1 && !r.error);
+    assert(!memcmp(buffer, m.image + 100 * 512, 131072));
+    assert(m.fifoth_at_command == LINUX_FIFOTH && m.thld_at_command == m.inherited_thld);
+    assert(!m.ctrl_resets && !m.stops);
+    for (size_t i = 0; i < 65536; i++) buffer[i] = (unsigned char)(i * 11 + 3);
+    assert(!b2l_sd_transfer(&io, 1, 300, 128, buffer, 3, &r) && r.dma == 1 && !r.error);
+    assert(m.fifoth_at_command == LINUX_FIFOTH);
+    assert(!memcmp(m.image + 300 * 512, buffer, 65536));
+    assert_engine_off();
+    /* Trickling data: the level at a block end is still a whole burst. */
+    fresh_sdr104(); m.trickle = 1;
+    assert(!b2l_sd_dma_probe(&io, 0, 128, BLOCKS - 8, 8, note_report, &lost) && dma.variant == B2L_SD_DMA_LINUX);
+
+    /* A core that does not take Linux's value: single-item bursts drain
+     * the FIFO whatever happens, second variant. */
+    fresh_sdr104(); m.fifoth_drop = 1; reports = 0;
+    assert(!b2l_sd_dma_probe(&io, 0, 128, BLOCKS - 8, 8, note_report, &lost) && !lost);
+    assert(dma.variant == B2L_SD_DMA_SINGLE && reports == 1 && reported_variant[0] == B2L_SD_DMA_LINUX);
+    assert(reported_error[0] == B2L_SD_DMA_ERROR && reported_dump[0].valid && (reported_dump[0].rintsts & B2L_SD_INT_HTO));
+    assert(!b2l_sd_transfer(&io, 0, 100, 256, buffer, 3, &r) && r.dma == 1 && m.fifoth_at_command == 0x20U);
+    assert(!memcmp(buffer, m.image + 100 * 512, 131072));
+    assert_engine_off();
+
+    /* Thresholds that cannot be changed at all: only without the card read
+     * threshold does the engine get through. It is off for engine reads
+     * only, and a data error then counts against the engine. */
+    fresh_sdr104(); m.fifoth_drop = 2; reports = 0;
+    assert(!b2l_sd_dma_probe(&io, 0, 128, BLOCKS - 8, 8, note_report, &lost) && !lost);
+    assert(dma.variant == B2L_SD_DMA_NO_READ_THRESHOLD && reports == 2 && reported_variant[1] == B2L_SD_DMA_SINGLE);
+    assert(m.thld_at_command == m.inherited_thld); /* the last PIO compare */
+    assert(!b2l_sd_transfer(&io, 0, 100, 256, buffer, 3, &r) && r.dma == 1 && !m.thld_at_command);
+    assert_engine_off();
+    assert(!b2l_sd_transfer(&io, 1, 300, 8, buffer, 3, &r) && r.dma == 1 && !r.error);
+    m.crc_at = 300; m.crc_times = 1;
+    assert(!b2l_sd_transfer(&io, 0, 20, 64, buffer, 3, &r) && r.attempts == 2 && r.dma == 1 && r.dma_errors == 1);
+    assert(!memcmp(buffer, m.image + 20 * 512, 32768));
+    assert_engine_off();
+
+    /* Nothing works: every variant reported, the wrapper as firmware left
+     * it, the card still good for programmed I/O. */
+    fresh_sdr104(); m.fbe_at = 40; m.fbe_times = 99; reports = 0;
+    assert(b2l_sd_dma_probe(&io, 0, 128, BLOCKS - 8, 8, note_report, &lost) == B2L_SD_DMA_ERROR && !lost);
+    assert(reports == 3 && reported_variant[2] == B2L_SD_DMA_NO_READ_THRESHOLD && dma.variant == B2L_SD_DMA_LINUX);
+    assert((reported_dump[0].idsts & B2L_SD_IDSTS_FBE) && reported_dump[0].fifoth == LINUX_FIFOTH);
+    assert(reported_dump[1].fifoth == 0x20U && !reported_dump[2].cdthrctl);
+    assert(m.reg[B2L_SD_AXI_CTRL / 4] == 0x10000U);
+    assert_engine_off();
+    io.dma = NULL;
+    assert(!b2l_sd_read_blocks(&io, 3, 8, buffer) && !memcmp(buffer, m.image + 3 * 512, 4096));
+    /* No read threshold to turn off (not SDR104): two variants only. A
+     * result that merely differs from PIO has no dump. */
+    fresh(8); assert(!b2l_sd_inherit(&io)); dma_on(131072); dma.flush = mock_no_op; reports = 0;
+    assert(b2l_sd_dma_probe(&io, 0, 128, 0, 0, note_report, &lost) == B2L_SD_DMA_ERROR && !lost);
+    assert(reports == 2 && !reported_dump[0].valid && !reported_dump[1].valid);
+    /* The card goes away during the probe: lost. */
+    fresh_sdr104(); m.gone = 1; reports = 0;
+    assert(b2l_sd_dma_probe(&io, 0, 128, 0, 0, note_report, &lost) == B2L_SD_NO_RESPONSE && lost && reports == 1);
     io.dma = NULL;
 }
 
@@ -702,6 +894,7 @@ int main(void)
                 dma_write_tests(item, trickle, latch);
             }
     dma_fault_tests();
+    dma_threshold_tests();
     for (unsigned item = 4; item <= 8; item += 4) {
         for (int trickle = 0; trickle < 2; trickle++) {
             read_tests(item, trickle);
