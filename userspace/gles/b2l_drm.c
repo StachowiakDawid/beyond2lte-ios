@@ -116,6 +116,10 @@ b2l_drm_open(const struct b2l_drm_backend *backend)
 		errno = ENODEV;
 		return -1;
 	}
+	/* A kernel that maps buffer objects uncached leaves nothing to clean. */
+	if (dev.info.kernel & B2L_MALI_BO_KERNEL_UNCACHED) {
+		dev.flush_mode = 1;
+	}
 	dev.fd = fd;
 	unsigned early = dev.early_count;
 	dev.early_count = 0;
@@ -295,7 +299,7 @@ create_bo(struct drm_panfrost_create_bo *req)
  * the bytes cleaned. Called without the lock: the ranges are stable while
  * Mesa holds the buffers for the job. */
 static uint64_t
-flush_for_job(const uint32_t *handles, uint32_t count)
+flush_for_job(const uint32_t *handles, uint32_t count, uint64_t *large, uint64_t *exec)
 {
 	uint64_t bytes = 0;
 
@@ -305,17 +309,21 @@ flush_for_job(const uint32_t *handles, uint32_t count)
 	for (uint32_t i = 0; i < count; i++) {
 		void *cpu = NULL;
 		uint64_t length = 0;
+		uint32_t flags = 0;
 
 		pthread_mutex_lock(&dev.lock);
 		const struct b2l_drm_buffer *b = buffer_for(handles[i]);
 		if (b != NULL && !b->import && b->cpu != NULL) {
 			cpu = b->cpu;
 			length = b->backed;
+			flags = b->flags;
 		}
 		pthread_mutex_unlock(&dev.lock);
 		if (cpu != NULL) {
 			dev.backend.flush(dev.backend.ctx, cpu, length);
 			bytes += length;
+			*large += length >= 1u << 20 ? length : 0;
+			*exec += (flags & B2L_BO_EXEC) ? length : 0;
 		}
 	}
 	return bytes;
@@ -349,7 +357,9 @@ submit(struct drm_panfrost_submit *req)
 
 	/* in_syncs name jobs that have already finished: nothing to wait for. */
 	uint64_t begin = now_ns();
-	uint64_t flushed = flush_for_job(handles, req->bo_handle_count);
+	uint64_t large = 0, exec = 0;
+	int skip = (req->requirements & B2L_JD_REQ_CLEANED) != 0;
+	uint64_t flushed = skip ? 0 : flush_for_job(handles, req->bo_handle_count, &large, &exec);
 	uint64_t middle = now_ns();
 	int error = dev.backend.submit(dev.backend.ctx, req->jc, flags, handles, req->bo_handle_count, &status, &number);
 	uint64_t end = now_ns();
@@ -360,6 +370,9 @@ submit(struct drm_panfrost_submit *req)
 	}
 	dev.stats.submits++;
 	dev.stats.flushed_bytes += flushed;
+	dev.stats.flushed_large += large;
+	dev.stats.flushed_exec += exec;
+	dev.stats.flush_skipped += (uint64_t)skip;
 	dev.stats.flush_ns += middle - begin;
 	dev.stats.submit_ns += end - middle;
 	int report = 0;
@@ -376,9 +389,11 @@ submit(struct drm_panfrost_submit *req)
 		    req->bo_handle_count, error, status);
 	}
 	if (submits % B2L_DRM_STATS_EVERY == 0) {
-		b2l_drm_logf("drm: %llu submits, %llu failed, cleaned %llu MiB in %llu ms, in the kernel %llu ms",
+		b2l_drm_logf("drm: %llu submits, %llu failed, cleaned %llu MiB in %llu ms (%llu MiB in large buffers, %llu MiB code; %llu jobs skipped), in the kernel %llu ms",
 		    (unsigned long long)s.submits, (unsigned long long)s.failed,
 		    (unsigned long long)(s.flushed_bytes >> 20), (unsigned long long)(s.flush_ns / 1000000),
+		    (unsigned long long)(s.flushed_large >> 20), (unsigned long long)(s.flushed_exec >> 20),
+		    (unsigned long long)s.flush_skipped,
 		    (unsigned long long)(s.submit_ns / 1000000));
 	}
 	/* As on Linux, a job that faults is not a failed submit: the frame is
@@ -495,6 +510,11 @@ b2l_drm_munmap(void *address, size_t length)
 
 			if (b->used && b->cpu == address) {
 				if (--b->maps == 0) {
+					/* Without a mapping no later job would clean what was
+					 * written here, so clean it while there is one. */
+					if (dev.flush_mode == 0 && dev.backend.flush != NULL) {
+						dev.backend.flush(dev.backend.ctx, b->cpu, b->backed);
+					}
 					dev.backend.unmap(dev.backend.ctx, h, b->cpu, b->backed);
 					b->cpu = NULL;
 				}

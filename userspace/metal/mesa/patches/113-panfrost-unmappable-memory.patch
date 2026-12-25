@@ -1,0 +1,47 @@
+beyond2lte: panfrost and the memory it cannot map.
+
+An imported IOSurface has no mapping for the processor (B2LMali and b2l_drm.c give none), so reading a texture
+over one goes through a staging texture, as a compressed one does. WebGL's readPixels does that to its drawing
+buffer (tests/test_metal_webgl.py). The memory itself is never swapped for the staging texture's.
+
+pan_kmod_bo_mmap() answers NULL when the mapping fails and MAP_FAILED when it was not tried; panfrost_bo_mmap()
+knew only the latter, and its callers then wrote to or read from address 0 plus the texel's offset.
+
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -370,7 +370,8 @@
+ 
+    bo->ptr.cpu = pan_kmod_bo_mmap(bo->kmod_bo, 0, panfrost_bo_size(bo),
+                                   PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
+-   if (bo->ptr.cpu == MAP_FAILED) {
++   /* beyond2lte: pan_kmod_bo_mmap() answers either */
++   if (bo->ptr.cpu == MAP_FAILED || bo->ptr.cpu == NULL) {
+       bo->ptr.cpu = NULL;
+       return -1;
+    }
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1255,9 +1255,11 @@
+    if (usage & PIPE_MAP_WRITE)
+       rsrc->constant_stencil = false;
+ 
+-   /* We don't have s/w routines for AFBC/AFRC, so use a staging texture */
++   /* We don't have s/w routines for AFBC/AFRC, so use a staging texture.
++    * beyond2lte: nor a mapping of somebody else's memory (an IOSurface) */
+    if (drm_is_afbc(rsrc->image.layout.modifier) ||
+-       drm_is_afrc(rsrc->image.layout.modifier)) {
++       drm_is_afrc(rsrc->image.layout.modifier) ||
++       ((bo->flags & PAN_BO_SHARED) && resource->target != PIPE_BUFFER)) {
+       struct panfrost_resource *staging =
+          pan_alloc_staging(ctx, rsrc, level, box);
+       if (!staging) {   /* B2L (B1L-0349): the batches not yet sent hold buffers: send them, try once more */
+@@ -1860,7 +1862,8 @@
+ 
+    if (trans->staging.rsrc) {
+       if (transfer->usage & PIPE_MAP_WRITE) {
+-         if (panfrost_should_linear_convert(ctx, prsrc, transfer)) {
++         if (!(prsrc->bo->flags & PAN_BO_SHARED) &&
++             panfrost_should_linear_convert(ctx, prsrc, transfer)) {
+ 
+             panfrost_bo_unreference(prsrc->bo);
+ 

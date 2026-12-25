@@ -1,0 +1,18 @@
+beyond2lte: a fragment shader that reads its render target (Metal's [[color(n)]]) in a multisample pass
+reads the sample it runs for. LD_TILE was given the sample only in blend shaders, so everything else asked
+for sample 0 whichever samples it covered. air_metal.c sets uses_sample_shading for such a shader.
+
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -804,7 +804,10 @@
+    /* Sample index above is left as zero. For multisampling, we need to
+     * fill in the actual sample ID in the lower byte */
+ 
+-   if (b->shader->inputs->blend.nr_samples > 1)
++   if (b->shader->inputs->blend.nr_samples > 1 ||
++       (!b->shader->inputs->is_blend &&   /* beyond2lte: nir_lower_blend sets it whatever the count */
++        b->shader->nir->info.stage == MESA_SHADER_FRAGMENT &&
++        b->shader->nir->info.fs.uses_sample_shading))
+       indices = bi_iadd_u32(b, indices, bi_load_sample_id(b), false);
+ 
+    return indices;

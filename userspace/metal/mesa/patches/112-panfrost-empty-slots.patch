@@ -1,0 +1,256 @@
+beyond2lte: panfrost with nothing in a sampler slot, and with no memory left.
+
+An all zero sampler descriptor is as invalid as the texture descriptor panfrost_emit_null_texture is about.
+The Bifrost compiler lets every texel fetch name sampler 0, so a shader that only fetches from its first
+texture and samples through a later slot had DATA_INVALID faults (Maps, boot 99). Slots nobody fills get the
+default sampler, as many as the shader's renderer state promises.
+
+Nothing that takes memory from a batch's pool looks whether it got any: once the kernel
+refused a buffer, the caller wrote to address 0 (backboardd, boot 99). The pool then hands out the CPU's own memory, and the
+batch is left out instead of submitted. Batches being built are submitted when a new one finds no memory, and
+also when all are to be flushed and the current one cannot be had.
+
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-12-24 22:44:35
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-12-24 22:44:54
+@@ -1870,23 +1870,34 @@
+                                   enum pipe_shader_type stage)
+ {
+    struct panfrost_context *ctx = batch->ctx;
++   /* beyond2lte: the shader's count is what the renderer state promises */
++   unsigned count =
++      MAX2(ctx->sampler_count[stage], ctx->prog[stage]->info.sampler_count);
+ 
+    /* We always need at least 1 sampler for txf to work */
+-   if (!ctx->sampler_count[stage])
++   if (!count)
+       return panfrost_upload_wa_sampler(batch);
+ 
+-   struct panfrost_ptr T = pan_pool_alloc_desc_array(
+-      &batch->pool.base, ctx->sampler_count[stage], SAMPLER);
++   struct panfrost_ptr T =
++      pan_pool_alloc_desc_array(&batch->pool.base, count, SAMPLER);
+ 
+    if (!T.cpu)
+       return 0;
+ 
+    struct mali_sampler_packed *out = (struct mali_sampler_packed *)T.cpu;
+ 
+-   for (unsigned i = 0; i < ctx->sampler_count[stage]; ++i) {
+-      struct panfrost_sampler_state *st = ctx->samplers[stage][i];
++   for (unsigned i = 0; i < count; ++i) {
++      struct panfrost_sampler_state *st =
++         i < ctx->sampler_count[stage] ? ctx->samplers[stage][i] : NULL;
+ 
+-      out[i] = st ? st->hw : (struct mali_sampler_packed){0};
++      if (st) {
++         out[i] = st->hw;
++      } else {
++         /* beyond2lte: an all zero sampler descriptor is not valid either: a
++          * txf, which names sampler 0, raises DATA_INVALID_FAULT with it. */
++         pan_pack(&out[i], SAMPLER, cfg)
++            ;
++      }
+    }
+ 
+    return T.gpu;
+@@ -2839,7 +2850,7 @@
+       batch->textures[st] = panfrost_emit_texture_descriptors(batch, st);
+    }
+ 
+-   if (dirty & PAN_DIRTY_STAGE_SAMPLER) {
++   if (dirty & (PAN_DIRTY_STAGE_SAMPLER | PAN_DIRTY_STAGE_SHADER)) {
+       batch->samplers[st] = panfrost_emit_sampler_descriptors(batch, st);
+    }
+ 
+@@ -3405,6 +3416,8 @@
+    panfrost_flush_all_batches(ctx, "Launch grid pre-barrier");
+ 
+    struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++   if (!batch)   /* beyond2lte: no memory */
++      return;
+    panfrost_launch_grid_on_batch(pipe, batch, info);
+ 
+    panfrost_flush_all_batches(ctx, "Launch grid post-barrier");
+--- a/src/gallium/drivers/panfrost/pan_context.c	2026-12-24 22:44:35
++++ b/src/gallium/drivers/panfrost/pan_context.c	2026-12-24 22:44:35
+@@ -665,6 +665,8 @@
+ {
+    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
+    struct panfrost_batch *batch = panfrost_get_fresh_batch_for_fbo(ctx, reason);
++   if (!batch)   /* beyond2lte */
++      return;
+ 
+    screen->vtbl.emit_write_timestamp(batch, rsrc, offset);
+ }
+--- a/src/gallium/drivers/panfrost/pan_jm.c	2026-12-24 22:44:35
++++ b/src/gallium/drivers/panfrost/pan_jm.c	2026-12-24 22:44:35
+@@ -285,6 +285,10 @@
+    bool has_frag = panfrost_has_fragment_job(batch);
+    uint32_t out_sync = batch->ctx->syncobj;
+    int ret = 0;
++
++   /* beyond2lte: the last descriptors of the batch found no memory */
++   if (panfrost_batch_out_of_memory(batch))
++      return ENOMEM;
+ 
+    unsigned reqs =
+       batch->need_job_req_cycle_count ? PANFROST_JD_REQ_CYCLE_COUNT : 0;
+--- a/src/gallium/drivers/panfrost/pan_job.c	2026-12-24 22:44:35
++++ b/src/gallium/drivers/panfrost/pan_job.c	2026-12-24 22:44:54
+@@ -210,7 +210,20 @@
+       panfrost_batch_submit(ctx, batch);
+    }
+ 
+-   if (panfrost_batch_init(ctx, key, batch)) {
++   int failed = panfrost_batch_init(ctx, key, batch);
++   if (failed) {
++      /* beyond2lte: the batches being built hold memory that comes back once
++       * they are submitted */
++      unsigned i;
++
++      panfrost_batch_cleanup(ctx, batch);
++      foreach_batch(ctx, i) {
++         B2L_WHY(B2L_WHY_SLOTS);
++         panfrost_batch_submit(ctx, &ctx->batches.slots[i]);
++      }
++      failed = panfrost_batch_init(ctx, key, batch);
++   }
++   if (failed) {
+       mesa_loge("panfrost_batch_init failed");
+       panfrost_batch_cleanup(ctx, batch);
+       /* prevent this batch from being reused without initializing */
+@@ -259,6 +272,10 @@
+ 
+    batch = panfrost_get_batch(ctx, &ctx->pipe_framebuffer);
+    panfrost_dirty_state_all(ctx);
++   if (!batch) {   /* beyond2lte: no memory */
++      ctx->batch = NULL;
++      return NULL;
++   }
+ 
+    /* We only need to submit and get a fresh batch if there is no
+     * draw/clear queued. Otherwise we may reuse the batch. */
+@@ -451,6 +468,8 @@
+        * destroyed (unless it's retained by someone else in the meantime).
+        */
+       panfrost_bo_unreference(bo);
++   } else {
++      batch->pool.b2l_out_of_memory = true;
+    }
+    return bo;
+ }
+@@ -745,6 +764,14 @@
+ 
+       if (batch->draws & PIPE_CLEAR_STENCIL)
+          z_rsrc->constant_stencil = false;
++   }
++
++   /* beyond2lte: left out as a whole. What it would have drawn is missing;
++    * its memory comes back below, so the next batch may well fit. */
++   if (panfrost_batch_out_of_memory(batch)) {
++      static const char line[] = "b2l-batch: a pass left out, no memory for it";
++      (void)sysctlbyname("kern.hakios.say", NULL, NULL, (void *)line, sizeof(line) - 1);
++      goto out;
+    }
+ 
+    struct pan_fb_info fb;
+@@ -787,11 +814,12 @@
+       perf_debug(ctx, "Flushing everything due to: %s", reason);
+ 
+    struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+-   if (!batch)
+-      return;
+ 
+-   B2L_WHY(reason ? B2L_WHY_BARRIER : B2L_WHY_FLUSH);
+-   panfrost_batch_submit(ctx, batch);
++   /* beyond2lte: without one, the others are still to be submitted */
++   if (batch) {
++      B2L_WHY(reason ? B2L_WHY_BARRIER : B2L_WHY_FLUSH);
++      panfrost_batch_submit(ctx, batch);
++   }
+ 
+    for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+       if (ctx->batches.slots[i].seqnum) {
+--- a/src/gallium/drivers/panfrost/pan_job.h	2026-12-24 22:44:35
++++ b/src/gallium/drivers/panfrost/pan_job.h	2026-12-24 22:44:35
+@@ -198,6 +198,14 @@
+ };
+ 
+ /* Functions for managing the above */
++
++/* beyond2lte: something of the batch is missing for want of memory */
++static inline bool
++panfrost_batch_out_of_memory(const struct panfrost_batch *batch)
++{
++   return batch->pool.b2l_out_of_memory ||
++          batch->invisible_pool.b2l_out_of_memory;
++}
+ 
+ struct panfrost_batch *panfrost_get_batch_for_fbo(struct panfrost_context *ctx);
+ 
+--- a/src/gallium/drivers/panfrost/pan_mempool.c	2026-12-24 22:44:35
++++ b/src/gallium/drivers/panfrost/pan_mempool.c	2026-12-24 22:44:35
+@@ -100,6 +100,13 @@
+       return;
+    }
+ 
++   while (pool->b2l_stand_ins) {
++      void *next = *(void **)pool->b2l_stand_ins;
++
++      free(pool->b2l_stand_ins);
++      pool->b2l_stand_ins = next;
++   }
++
+    util_dynarray_foreach(&pool->bos, struct panfrost_bo *, bo)
+       panfrost_bo_unreference(*bo);
+ 
+@@ -127,6 +134,25 @@
+    }
+ }
+ 
++/* beyond2lte: see b2l_stand_ins. The GPU never sees these; its address is 0. */
++static struct panfrost_ptr
++panfrost_pool_stand_in(struct panfrost_pool *pool, size_t sz,
++                       unsigned alignment)
++{
++   size_t header = MAX2(alignment, 16);
++   void *memory = NULL;
++
++   if (!pool->owned || posix_memalign(&memory, header, header + sz))
++      return (struct panfrost_ptr){0};
++
++   memset(memory, 0, header + sz);
++   *(void **)memory = pool->b2l_stand_ins;
++   pool->b2l_stand_ins = memory;
++   pool->b2l_out_of_memory = true;
++
++   return (struct panfrost_ptr){.cpu = (uint8_t *)memory + header, .gpu = 0};
++}
++
+ #define PAN_GUARD_SIZE 4096
+ 
+ static struct panfrost_ptr
+@@ -169,7 +195,7 @@
+       bo = panfrost_pool_alloc_backing(
+          pool, ALIGN_POT(MAX2(pool->base.slab_size, sz), 4096));
+       if (!bo)
+-         return (struct panfrost_ptr){0};
++         return panfrost_pool_stand_in(pool, sz, alignment);
+ 
+       offset = 0;
+    }
+--- a/src/gallium/drivers/panfrost/pan_mempool.h	2026-12-24 22:44:35
++++ b/src/gallium/drivers/panfrost/pan_mempool.h	2026-12-24 22:44:35
+@@ -56,6 +56,12 @@
+    /* Mode of the pool. BO management is in the pool for owned mode, but
+     * the consumed for unowned mode. */
+    bool owned;
++
++   /* beyond2lte: a pool of a batch that found no memory hands out the CPU's
++    * instead, chained here, and the batch is not submitted: no caller of the
++    * pool checks what it gets. */
++   void *b2l_stand_ins;
++   bool b2l_out_of_memory;
+ };
+ 
+ static inline struct panfrost_pool *

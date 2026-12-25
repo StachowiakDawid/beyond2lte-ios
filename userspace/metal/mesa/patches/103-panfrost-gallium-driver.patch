@@ -1,0 +1,858 @@
+From ios-b1lte (github.com/malthiscode/ios-b1lte, gpu/mesa/patches/gallium.patch at 0dfd340): its changes to
+src/gallium/drivers/panfrost only (freedreno and OSMesa are not built here), and without three hunks of
+pan_bo.c that userspace/gles/patches/0002 and 0003 already make. Mesa 25.0.7, applies after
+userspace/gles/patches. Licence: Mesa's (MIT).
+
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -27,6 +27,10 @@
+ #include <fcntl.h>
+ #include <pthread.h>
+ #include <stdio.h>
++#include <string.h>
++#define B2L_EVICTABLE_MIN (256 * 1024)   /* B2L (B1L-0299) */
++#define B2L_CACHE_MAX (160ull << 20)   /* B2L (B1L-0305) */
++static unsigned long long b2l_cache_bytes;   /* B2L (B1L-0305): what the BO cache holds, under bo_cache.lock; shortcut: one count per process, right while a process has one panfrost device -- per device if one ever has two */
+ #include <xf86drm.h>
+ 
+ #include "pan_bo.h"
+@@ -121,9 +125,12 @@ err_alloc:
+    return NULL;
+ }
+ 
++static void panfrost_bo_munmap(struct panfrost_bo *bo);   /* B2L (B1L-0306) */
++
+ static void
+ panfrost_bo_free(struct panfrost_bo *bo)
+ {
++   panfrost_bo_munmap(bo);   /* B2L (B1L-0306): the mapping lived on in the BO cache */
+    struct pan_kmod_bo *kmod_bo = bo->kmod_bo;
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+    uint64_t gpu_va = bo->ptr.gpu;
+@@ -222,17 +229,25 @@ panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
+    list_for_each_entry_safe(struct panfrost_bo, entry, bucket, bucket_link) {
+       if (panfrost_bo_size(entry) < size || entry->flags != flags)
+          continue;
++      /* B2L (B1L-0335): the last bucket mixes sizes: not more than twice the size asked */
++      if (size >= (1u << MAX_BO_CACHE_BUCKET) && panfrost_bo_size(entry) > 2 * size)
++         continue;
+ 
+       /* If the oldest BO in the cache is busy, likely so is
+        * everything newer, so bail. */
+-      if (!panfrost_bo_wait(entry, dontwait ? 0 : INT64_MAX, true))
++      if (!panfrost_bo_wait(entry, dontwait ? 0 : INT64_MAX, true)) {
++         if (size >= (1u << MAX_BO_CACHE_BUCKET))
++            continue;   /* B2L (B1L-0335): another size may be idle */
+          break;
++      }
+ 
+       /* This one works, splice it out of the cache */
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
++      b2l_cache_bytes -= panfrost_bo_size(entry);   /* B2L (B1L-0305) */
+ 
+-      if (!pan_kmod_bo_make_unevictable(entry->kmod_bo)) {
++      /* B2L (B1L-0299): a small buffer was never made evictable, see panfrost_bo_cache_put */
++      if (panfrost_bo_size(entry) >= B2L_EVICTABLE_MIN && !pan_kmod_bo_make_unevictable(entry->kmod_bo)) {
+          panfrost_bo_free(entry);
+          continue;
+       }
+@@ -267,6 +282,7 @@ panfrost_bo_cache_evict_stale_bos(struct panfrost_device *dev)
+ 
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
++      b2l_cache_bytes -= panfrost_bo_size(entry);   /* B2L (B1L-0305) */
+       panfrost_bo_free(entry);
+    }
+ }
+@@ -288,13 +304,16 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+    struct list_head *bucket = pan_bucket(dev, MAX2(panfrost_bo_size(bo), 4096));
+    struct timespec time;
+ 
+-   pan_kmod_bo_make_evictable(bo->kmod_bo);
++   /* B2L (B1L-0299): small buffers skip the madvise round trip; evict_stale_bos frees them within 2 s */
++   if (panfrost_bo_size(bo) >= B2L_EVICTABLE_MIN)
++      pan_kmod_bo_make_evictable(bo->kmod_bo);
+ 
+    /* Add us to the bucket */
+    list_addtail(&bo->bucket_link, bucket);
+ 
+    /* Add us to the LRU list and update the last_used field. */
+    list_addtail(&bo->lru_link, &dev->bo_cache.lru);
++   b2l_cache_bytes += panfrost_bo_size(bo);   /* B2L (B1L-0305) */
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    bo->last_used = time.tv_sec;
+ 
+@@ -306,6 +325,15 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+    /* Update the label to help debug BO cache memory usage issues */
+    bo->label = "Unused (BO cache)";
+ 
++   /* B2L (B1L-0305): over the cap, the oldest go (this one too, last, if it alone is over: it is freed here) */
++   while (b2l_cache_bytes > B2L_CACHE_MAX && !list_is_empty(&dev->bo_cache.lru)) {
++      struct panfrost_bo *old = list_first_entry(&dev->bo_cache.lru, struct panfrost_bo, lru_link);
++      list_del(&old->bucket_link);
++      list_del(&old->lru_link);
++      b2l_cache_bytes -= panfrost_bo_size(old);
++      panfrost_bo_free(old);
++   }
++
+    /* Must be last */
+    pthread_mutex_unlock(&dev->bo_cache.lock);
+    return true;
+@@ -327,6 +355,7 @@ panfrost_bo_cache_evict_all(struct panfrost_device *dev)
+       list_for_each_entry_safe(struct panfrost_bo, entry, bucket, bucket_link) {
+          list_del(&entry->bucket_link);
+          list_del(&entry->lru_link);
++         b2l_cache_bytes -= panfrost_bo_size(entry);   /* B2L (B1L-0305) */
+          panfrost_bo_free(entry);
+       }
+    }
+@@ -392,14 +427,18 @@ panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
+     * cache. But if there's no nothing suitable, we should flush the cache
+     * to make space for the new allocation.
+     */
++   bool b2l_reused = true;   /* B2L (B1L-0185): did this buffer come back from the cache? */
+    bo = panfrost_bo_cache_fetch(dev, size, flags, label, true);
+-   if (!bo)
++   if (!bo) {
+       bo = panfrost_bo_alloc(dev, size, flags, label);
++      b2l_reused = bo == NULL;
++   }
+    if (!bo)
+       bo = panfrost_bo_cache_fetch(dev, size, flags, label, false);
+    if (!bo) {
+       panfrost_bo_cache_evict_all(dev);
+       bo = panfrost_bo_alloc(dev, size, flags, label);
++      b2l_reused = false;
+    }
+ 
+    if (!bo)
+@@ -418,6 +457,11 @@ panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
+ 
+    p_atomic_set(&bo->refcnt, 1);
+ 
++   /* B2L (B1L-0185): a resource's recycled buffer starts at zero, as a fresh one does */
++   if (b2l_reused && (flags & PAN_BO_DELAY_MMAP) && !(flags & PAN_BO_INVISIBLE) &&
++       panfrost_bo_mmap(bo) == 0)
++      memset(bo->ptr.cpu, 0, panfrost_bo_size(bo));
++
+    if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC)) {
+       if (flags & PAN_BO_INVISIBLE)
+          pandecode_inject_mmap(dev->decode_ctx, bo->ptr.gpu, NULL,
+@@ -459,7 +503,7 @@ panfrost_bo_unreference(struct panfrost_bo *bo)
+     */
+    if (p_atomic_read(&bo->refcnt) == 0) {
+       /* When the reference count goes to zero, we need to cleanup */
+-      panfrost_bo_munmap(bo);
++      /* B2L (B1L-0306): not unmapped here; panfrost_bo_free does it if the cache does not keep it */
+ 
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
+          pandecode_inject_free(dev->decode_ctx, bo->ptr.gpu,
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -281,8 +281,10 @@ panfrost_get_blend_shaders(struct panfrost_batch *batch,
+       }
+    }
+ 
+-   if (shader_bo)
++   if (shader_bo) {
+       perf_debug(batch->ctx, "Blend shader use");
++      b2l_batch_label(batch, "+blend-shader");   /* B2L (B1L-0093) */
++   }
+ }
+ 
+ #if PAN_ARCH >= 5
+@@ -1018,6 +1020,10 @@ panfrost_upload_txs_sysval(struct panfrost_batch *batch,
+    unsigned texidx = PAN_SYSVAL_ID_TO_TXS_TEX_IDX(sysvalid);
+    unsigned dim = PAN_SYSVAL_ID_TO_TXS_DIM(sysvalid);
+    bool is_array = PAN_SYSVAL_ID_TO_TXS_IS_ARRAY(sysvalid);
++   if (!ctx->sampler_views[st][texidx]) {   /* B2L (B1L-0229): unbound: a size of zero */
++      uniform->i[0] = uniform->i[1] = uniform->i[2] = 0;
++      return;
++   }
+    struct pipe_sampler_view *tex = &ctx->sampler_views[st][texidx]->base;
+ 
+    assert(dim);
+@@ -1501,8 +1507,8 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
+          mapped_ubo = sysvals;
+       } else {
+          struct pipe_constant_buffer *cb = &buf->cb[src.ubo];
+-         assert(!cb->buffer && cb->user_buffer &&
+-                "only user buffers use this path");
++         /* B2L (B1L-0308): a Metal buffer is a resource with its CPU mapping as user_buffer */
++         assert(cb->user_buffer && "only user buffers use this path");
+ 
+          mapped_ubo = cb->user_buffer + cb->buffer_offset;
+       }
+@@ -2885,6 +2891,10 @@ panfrost_update_state_3d(struct panfrost_batch *batch)
+    if (dirty & PAN_DIRTY_ZS)
+       panfrost_set_batch_masks_zs(batch);
+ 
++   /* B2L (B1L-0131): the targets the fragment shader reads are preloaded, written or not */
++   if (ctx->prog[PIPE_SHADER_FRAGMENT])
++      batch->read |= ctx->prog[PIPE_SHADER_FRAGMENT]->info.fs.outputs_read * PIPE_CLEAR_COLOR0;
++
+ #if PAN_ARCH >= 9
+    if ((dirty & (PAN_DIRTY_ZS | PAN_DIRTY_RASTERIZER)) ||
+        (ctx->dirty_shader[PIPE_SHADER_FRAGMENT] & PAN_DIRTY_STAGE_SHADER))
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -592,6 +592,8 @@ panfrost_destroy(struct pipe_context *pipe)
+    }
+ 
+    drmSyncobjDestroy(panfrost_device_fd(dev), panfrost->syncobj);
++   for (unsigned i = 0; i < PAN_MAX_BATCHES; i++)
++      util_dynarray_fini(&panfrost->batches.slots[i].bos);   /* B2L (B1L-0384): the arrays the slots kept */
+    ralloc_free(pipe);
+ }
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_disk_cache.c b/src/gallium/drivers/panfrost/pan_disk_cache.c
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
+@@ -29,8 +29,12 @@
+ #include "compiler/nir/nir.h"
+ #include "util/blob.h"
+ #include "util/build_id.h"
++#include <dlfcn.h>
++#include <mach-o/loader.h>
+ #include "util/disk_cache.h"
+ #include "util/mesa-sha1.h"
++#include "util/os_time.h"   /* B2L (B1L-0289) */
++uint64_t b2l_sc_key_ns, b2l_sc_get_ns;   /* read by pan_shader.c's B2L SHADERCACHE line */
+ 
+ #include "pan_context.h"
+ 
+@@ -117,7 +121,10 @@ panfrost_disk_cache_retrieve(struct disk_cache *cache,
+       return false;
+ 
+    cache_key cache_key;
++   uint64_t b2l_t0 = os_time_get_nano();   /* B2L (B1L-0289) */
+    panfrost_disk_cache_compute_key(cache, uncompiled, key, cache_key);
++   uint64_t b2l_t1 = os_time_get_nano();
++   __atomic_add_fetch(&b2l_sc_key_ns, b2l_t1 - b2l_t0, __ATOMIC_RELAXED);
+ 
+    if (debug) {
+       char sha1[41];
+@@ -127,6 +134,7 @@ panfrost_disk_cache_retrieve(struct disk_cache *cache,
+ 
+    size_t size;
+    void *buffer = disk_cache_get(cache, cache_key, &size);
++   __atomic_add_fetch(&b2l_sc_get_ns, os_time_get_nano() - b2l_t1, __ATOMIC_RELAXED);
+ 
+    if (debug)
+       fprintf(stderr, "%s\n", buffer ? "found" : "missing");
+@@ -163,15 +171,26 @@ panfrost_disk_cache_init(struct panfrost_screen *screen)
+ #ifdef ENABLE_SHADER_CACHE
+    const char *renderer = screen->base.get_name(&screen->base);
+ 
+-   const struct build_id_note *note =
+-      build_id_find_nhdr_for_addr(panfrost_disk_cache_init);
+-   assert(note && build_id_length(note) == 20); /* sha1 */
+-
+-   const uint8_t *id_sha1 = build_id_data(note);
+-   assert(id_sha1);
+-
+-   char timestamp[41];
+-   _mesa_sha1_format(timestamp, id_sha1);
++   /* B2L (B1L-0095): the Mach-O image's LC_UUID names this build (no ELF build-id note here) */
++   char timestamp[41] = "";
++   {
++      Dl_info info;
++      if (dladdr((void *)panfrost_disk_cache_init, &info) && info.dli_fbase) {
++         const struct mach_header_64 *mh = info.dli_fbase;
++         const struct load_command *lc = (const void *)(mh + 1);
++         for (uint32_t i = 0; i < mh->ncmds; i++) {
++            if (lc->cmd == LC_UUID) {
++               const uint8_t *id = ((const struct uuid_command *)lc)->uuid;
++               for (unsigned k = 0; k < 16; k++)
++                  snprintf(timestamp + 2 * k, 3, "%02x", id[k]);
++               break;
++            }
++            lc = (const void *)((const char *)lc + lc->cmdsize);
++         }
++      }
++   }
++   if (!timestamp[0])
++      return;   /* no identity, no cache: never a binary of another build */
+ 
+    /* Consider any flags affecting the compile when caching */
+    uint64_t driver_flags = screen->dev.debug;
+diff --git a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -33,6 +33,76 @@
+ #include "pan_indirect_dispatch.h"
+ #include "pan_jm.h"
+ #include "pan_job.h"
++#include <pthread.h>
++#include <sys/sysctl.h>
++#include <time.h>   /* B2L (B1L-0384): clock_gettime_nsec_np */
++
++/* B2L (B1L-0093): the chains this process submitted, with their batch's shader names, and the kernel's failures */
++struct b2l_mali_failures {
++   uint32_t count, pad;
++   struct { uint64_t seq, chain; uint32_t status, fragment; } e[32];
++};
++static struct { uint64_t chain; bool fragment; char label[320]; } b2l_chains[512];
++static unsigned b2l_chain_next;
++static uint32_t b2l_failures_seen;
++static bool b2l_failures_started;
++static pthread_mutex_t b2l_chain_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void
++b2l_chain_note(uint64_t chain, bool fragment, const char *label)
++{
++   pthread_mutex_lock(&b2l_chain_lock);
++   unsigned k = b2l_chain_next++ % 512;
++   b2l_chains[k].chain = chain;
++   b2l_chains[k].fragment = fragment;
++   snprintf(b2l_chains[k].label, sizeof(b2l_chains[k].label), "%s", label[0] ? label : "(no shader named)");
++   pthread_mutex_unlock(&b2l_chain_lock);
++}
++
++static void
++b2l_chain_failures(void)
++{
++   struct b2l_mali_failures f;
++   size_t len = sizeof(f);
++   static uint64_t b2l_next;   /* B2L (B1L-0384): every 100 ms at most, not at every chain submitted */
++   static int b2l_mib[CTL_MAXNAME];
++   static size_t b2l_miblen;
++   uint64_t b2l_now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++   if (b2l_now < __atomic_load_n(&b2l_next, __ATOMIC_RELAXED))
++      return;
++   __atomic_store_n(&b2l_next, b2l_now + 100000000ull, __ATOMIC_RELAXED);
++   if (__atomic_load_n(&b2l_miblen, __ATOMIC_ACQUIRE) == 0) {
++      size_t n = CTL_MAXNAME;
++      if (sysctlnametomib("kern.hakios.mali_failures", b2l_mib, &n) != 0)
++         return;
++      __atomic_store_n(&b2l_miblen, n, __ATOMIC_RELEASE);
++   }
++   if (sysctl(b2l_mib, (u_int)b2l_miblen, &f, &len, NULL, 0) != 0 || len != sizeof(f))
++      return;
++   pthread_mutex_lock(&b2l_chain_lock);
++   if (!b2l_failures_started) {   /* failures from before this process are not ours */
++      b2l_failures_started = true;
++      b2l_failures_seen = f.count;
++   }
++   uint32_t from = f.count - b2l_failures_seen > 32 ? f.count - 32 : b2l_failures_seen;
++   for (uint32_t i = from; i < f.count; i++) {
++      const char *label = "(not a chain of this process's last 512)";
++      for (unsigned back = 1; back <= 512 && back <= b2l_chain_next; back++) {
++         unsigned k = (b2l_chain_next - back) % 512;
++         if (b2l_chains[k].chain == f.e[i % 32].chain) {
++            label = b2l_chains[k].label;
++            break;
++         }
++      }
++      char line[440];
++      snprintf(line, sizeof(line), "b2l-batch: job %llu (%s chain %#llx) failed with status %#x: %s",
++               (unsigned long long)f.e[i % 32].seq, f.e[i % 32].fragment ? "fragment" : "vertex/tiler/compute",
++               (unsigned long long)f.e[i % 32].chain, f.e[i % 32].status, label);
++      (void)sysctlbyname("kern.hakios.say", NULL, NULL, line, strlen(line));
++   }
++   b2l_failures_seen = f.count;
++   pthread_mutex_unlock(&b2l_chain_lock);
++}
+ 
+ #if PAN_ARCH >= 10
+ #error "JM helpers are only used for gen < 10"
+@@ -165,6 +235,8 @@ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+       panfrost_bo_handle(dev->sample_positions);
+ 
+    submit.bo_handles = (uint64_t)(uintptr_t)bo_handles;
++   b2l_chain_failures();   /* B2L (B1L-0093): failures of earlier chains, said with their names */
++   b2l_chain_note(first_job_desc, (reqs & PANFROST_JD_REQ_FS) != 0, batch->b2l_label);
+    if (ctx->is_noop)
+       ret = 0;
+    else
+@@ -307,6 +379,11 @@ void
+ GENX(jm_launch_grid)(struct panfrost_batch *batch,
+                      const struct pipe_grid_info *info)
+ {
++   {   /* B2L (B1L-0093) */
++      const struct panfrost_uncompiled_shader *us = batch->ctx->uncompiled[PIPE_SHADER_COMPUTE];
++      if (us && us->nir && us->nir->info.name)
++         b2l_batch_label(batch, us->nir->info.name);
++   }
+    struct panfrost_ptr t = pan_pool_alloc_desc(&batch->pool.base, COMPUTE_JOB);
+ 
+    /* Invoke according to the grid info */
+@@ -933,6 +1010,13 @@ GENX(jm_launch_draw)(struct panfrost_batch *batch,
+    bool secondary_shader = vs->info.vs.secondary_enable;
+    bool idvs = vs->info.vs.idvs;
+ 
++   /* B2L (B1L-0093) */
++   for (unsigned st = PIPE_SHADER_VERTEX; st <= PIPE_SHADER_FRAGMENT; st += PIPE_SHADER_FRAGMENT - PIPE_SHADER_VERTEX) {
++      const struct panfrost_uncompiled_shader *us = ctx->uncompiled[st];
++      if (us && us->nir && us->nir->info.name)
++         b2l_batch_label(batch, us->nir->info.name);
++   }
++
+ #if PAN_ARCH <= 7
+    struct mali_invocation_packed invocation;
+    if (info->instance_count > 1) {
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -25,6 +25,11 @@
+  */
+ 
+ #include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/sysctl.h>   /* B2L (B1L-0480) */
++#include "util/os_time.h"
+ 
+ #include "util/format/u_format.h"
+ #include "util/hash_table.h"
+@@ -82,8 +87,12 @@ panfrost_batch_init(struct panfrost_context *ctx,
+    batch->ctx = ctx;
+ 
+    batch->seqnum = ++ctx->batches.seqnum;
++   batch->b2l_merged = false;   /* B2L (B1L-0486) */
+ 
+-   util_dynarray_init(&batch->bos, NULL);
++   if (batch->bos.data == NULL)
++      util_dynarray_init(&batch->bos, NULL);
++   else
++      batch->bos.size = 0;   /* B2L (B1L-0384): the slot's array kept from its last batch, emptied */
+ 
+    batch->minx = batch->miny = ~0;
+    batch->maxx = batch->maxy = 0;
+@@ -149,15 +158,29 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
+ 
+    util_unreference_framebuffer_state(&batch->key);
+ 
+-   util_dynarray_fini(&batch->bos);
++   struct util_dynarray b2l_bos = batch->bos;   /* B2L (B1L-0384): kept for the slot's next batch */
++   b2l_bos.size = 0;
+ 
+    memset(batch, 0, sizeof(*batch));
++   batch->bos = b2l_bos;
+    BITSET_CLEAR(ctx->batches.active, batch_idx);
+ }
+ 
+ static void panfrost_batch_submit(struct panfrost_context *ctx,
+                                   struct panfrost_batch *batch);
+ 
++/* B2L (B1L-0480): why each pass is sent to the GPU, said every 10 s (kern.hakios.say): the passes a frame of the
++ * window server costs, by cause, to tell which can be folded */
++enum b2l_why { B2L_WHY_FLUSH, B2L_WHY_SLOTS, B2L_WHY_FRESH, B2L_WHY_READ_DEP, B2L_WHY_WRITE_DEP, B2L_WHY_CPU,
++               B2L_WHY_BARRIER, B2L_WHY_N };
++static enum b2l_why b2l_why;
++static uint64_t b2l_why_n[B2L_WHY_N], b2l_why_empty, b2l_why_since;
++#define B2L_WHY(w) (b2l_why = (w))
++/* B2L (B1L-0485): what the passes cost in memory traffic -- tiles read in (preload) and written out -- and how many
++ * DontCare loads became free clears */
++static uint64_t b2l_pre_n, b2l_pre_px, b2l_wb_n, b2l_wb_px, b2l_dontcare_n;
++static uint64_t b2l_discard_n, b2l_discard_kept;   /* B2L (B1L-0486) */
++
+ static struct panfrost_batch *
+ panfrost_get_batch(struct panfrost_context *ctx,
+                    const struct pipe_framebuffer_state *key)
+@@ -183,6 +206,7 @@ panfrost_get_batch(struct panfrost_context *ctx,
+    /* The selected slot is used, we need to flush the batch */
+    if (batch->seqnum) {
+       perf_debug(ctx, "Flushing batch due to seqnum overflow");
++      B2L_WHY(B2L_WHY_SLOTS);
+       panfrost_batch_submit(ctx, batch);
+    }
+ 
+@@ -241,6 +265,7 @@ panfrost_get_fresh_batch_for_fbo(struct panfrost_context *ctx,
+ 
+    if (batch->draw_count + batch->compute_count > 0) {
+       perf_debug(ctx, "Flushing the current FBO due to: %s", reason);
++      B2L_WHY(B2L_WHY_FRESH);
+       panfrost_batch_submit(ctx, batch);
+       batch = panfrost_get_batch(ctx, &ctx->pipe_framebuffer);
+    }
+@@ -273,8 +298,10 @@ panfrost_batch_update_access(struct panfrost_batch *batch,
+    struct panfrost_batch *writer = entry ? entry->data : NULL;
+ 
+    /* Both reads and writes flush the existing writer */
+-   if (writer != NULL && writer != batch)
++   if (writer != NULL && writer != batch) {
++      B2L_WHY(writes ? B2L_WHY_WRITE_DEP : B2L_WHY_READ_DEP);
+       panfrost_batch_submit(ctx, writer);
++   }
+ 
+    /* Writes (only) flush readers too */
+    if (writes) {
+@@ -287,8 +314,10 @@ panfrost_batch_update_access(struct panfrost_batch *batch,
+             continue;
+ 
+          /* Submit if it's a user */
+-         if (panfrost_batch_uses_resource(batch, rsrc))
++         if (panfrost_batch_uses_resource(batch, rsrc)) {
++            B2L_WHY(B2L_WHY_WRITE_DEP);
+             panfrost_batch_submit(ctx, batch);
++         }
+       }
+    }
+ }
+@@ -546,6 +575,14 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
+            ((batch->draws & mask) &&
+             BITSET_TEST(prsrc->valid.data, fb->rts[i].view->first_level))))
+          fb->rts[i].preload = true;
++      if (fb->rts[i].preload) {   /* B2L (B1L-0485) */
++         b2l_pre_n++;
++         b2l_pre_px += (uint64_t)fb->width * fb->height;
++      }
++      if (!fb->rts[i].discard) {
++         b2l_wb_n++;
++         b2l_wb_px += (uint64_t)fb->width * fb->height;
++      }
+    }
+ 
+    const struct pan_image_view *s_view = NULL, *z_view = NULL;
+@@ -654,8 +691,39 @@ panfrost_batch_submit(struct panfrost_context *ctx,
+    int ret;
+ 
+    /* Nothing to do! */
+-   if (!has_frag && batch->compute_count == 0 && !batch->has_time_query)
++   if (!has_frag && batch->compute_count == 0 && !batch->has_time_query) {
++      b2l_why_empty++;
++      b2l_why = B2L_WHY_FLUSH;
+       goto out;
++   }
++   b2l_why_n[b2l_why]++;
++   b2l_why = B2L_WHY_FLUSH;
++   {
++      uint64_t now = os_time_get_nano();
++      if (b2l_why_since == 0) {
++         b2l_why_since = now;
++      } else if (now - b2l_why_since >= 10000000000ull) {
++         char line[512];
++         int n = snprintf(line, sizeof(line), "B2L PASSES: %s 10 s: commit %llu, slots full %llu, fresh %llu, "
++                          "read of a pending target %llu, write over a pending one %llu, CPU access %llu, "
++                          "barrier %llu; %llu empty skipped; colour tiles read in %llu (%llu Mpx), written out %llu (%llu Mpx), "
++                          "DontCare loads cleared %llu, stores dropped %llu (kept, batch shared: %llu)", getprogname(),
++                          (unsigned long long)b2l_why_n[B2L_WHY_FLUSH], (unsigned long long)b2l_why_n[B2L_WHY_SLOTS],
++                          (unsigned long long)b2l_why_n[B2L_WHY_FRESH], (unsigned long long)b2l_why_n[B2L_WHY_READ_DEP],
++                          (unsigned long long)b2l_why_n[B2L_WHY_WRITE_DEP], (unsigned long long)b2l_why_n[B2L_WHY_CPU],
++                          (unsigned long long)b2l_why_n[B2L_WHY_BARRIER], (unsigned long long)b2l_why_empty,
++                          (unsigned long long)b2l_pre_n, (unsigned long long)(b2l_pre_px >> 20),
++                          (unsigned long long)b2l_wb_n, (unsigned long long)(b2l_wb_px >> 20),
++                          (unsigned long long)b2l_dontcare_n, (unsigned long long)b2l_discard_n,
++                          (unsigned long long)b2l_discard_kept);
++         (void)sysctlbyname("kern.hakios.say", NULL, NULL, line, (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
++         memset(b2l_why_n, 0, sizeof(b2l_why_n));
++         b2l_why_empty = 0;
++         b2l_pre_n = b2l_pre_px = b2l_wb_n = b2l_wb_px = b2l_dontcare_n = 0;
++         b2l_discard_n = b2l_discard_kept = 0;
++         b2l_why_since = now;
++      }
++   }
+ 
+    if (batch->key.zsbuf && has_frag) {
+       struct pipe_surface *surf = batch->key.zsbuf;
+@@ -723,11 +791,14 @@ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
+    if (!batch)
+       return;
+ 
++   B2L_WHY(reason ? B2L_WHY_BARRIER : B2L_WHY_FLUSH);
+    panfrost_batch_submit(ctx, batch);
+ 
+    for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+-      if (ctx->batches.slots[i].seqnum)
++      if (ctx->batches.slots[i].seqnum) {
++         B2L_WHY(reason ? B2L_WHY_BARRIER : B2L_WHY_FLUSH);
+          panfrost_batch_submit(ctx, &ctx->batches.slots[i]);
++      }
+    }
+ }
+ 
+@@ -739,6 +810,7 @@ panfrost_flush_writer(struct panfrost_context *ctx,
+ 
+    if (entry) {
+       perf_debug(ctx, "Flushing writer due to: %s", reason);
++      B2L_WHY(B2L_WHY_CPU);
+       panfrost_batch_submit(ctx, entry->data);
+    }
+ }
+@@ -756,6 +828,7 @@ panfrost_flush_batches_accessing_rsrc(struct panfrost_context *ctx,
+          continue;
+ 
+       perf_debug(ctx, "Flushing user due to: %s", reason);
++      B2L_WHY(B2L_WHY_CPU);
+       panfrost_batch_submit(ctx, batch);
+    }
+ }
+@@ -866,3 +939,65 @@ panfrost_batch_skip_rasterization(struct panfrost_batch *batch)
+    return (rast->rasterizer_discard || batch->scissor_culls_everything ||
+            !batch->rsd[PIPE_SHADER_VERTEX]);
+ }
++
++/* B2L (B1L-0485): Metal's MTLLoadActionDontCare. A batch that has drawn nothing yet starts by clearing what it does not
++ * need to keep -- free on a tiler, where a load reads every tile in from memory first. A batch that already drew keeps
++ * its contents (a Load is a valid DontCare), so passes merged into one batch never lose an earlier pass's pixels. */
++void panfrost_b2l_dontcare(struct pipe_context *pipe, unsigned buffers);
++void
++panfrost_b2l_dontcare(struct pipe_context *pipe, unsigned buffers)
++{
++   struct panfrost_context *ctx = pan_context(pipe);
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++
++   if (!batch || batch->draw_count || batch->compute_count)
++      return;
++   buffers &= ~batch->clear;
++   if (!buffers)
++      return;
++   union pipe_color_union zero = { 0 };
++   panfrost_batch_clear(batch, buffers, &zero, 0.0, 0);
++   b2l_dontcare_n++;
++}
++
++/* B2L (B1L-0486): the first draw of a Metal pass. If the batch it lands in already holds another pass's work, that
++ * batch's stores are no longer this pass's alone to drop. */
++void panfrost_b2l_pass_start(struct pipe_context *pipe);
++void
++panfrost_b2l_pass_start(struct pipe_context *pipe)
++{
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(pan_context(pipe));
++
++   if (batch && (batch->draw_count || batch->compute_count || batch->clear))
++      batch->b2l_merged = true;
++}
++
++/* B2L (B1L-0486): MTLStoreActionDontCare (or a memoryless texture) at the end of a pass: the attachment is not written
++ * back to memory, unless the batch also carries an earlier pass whose result must stay. 1 when dropped. */
++int panfrost_b2l_discard(struct pipe_context *pipe, struct pipe_resource *prsrc);
++int
++panfrost_b2l_discard(struct pipe_context *pipe, struct pipe_resource *prsrc)
++{
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(pan_context(pipe));
++   int dropped = 0;
++
++   if (!batch)
++      return 0;
++   if (batch->b2l_merged) {
++      b2l_discard_kept++;
++      return 0;
++   }
++   if (batch->key.zsbuf && batch->key.zsbuf->texture == prsrc) {
++      batch->resolve &= ~PIPE_CLEAR_DEPTHSTENCIL;
++      dropped = 1;
++   }
++   for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
++      struct pipe_surface *surf = batch->key.cbufs[i];
++      if (surf && surf->texture == prsrc) {
++         batch->resolve &= ~(PIPE_CLEAR_COLOR0 << i);
++         dropped = 1;
++      }
++   }
++   b2l_discard_n += dropped;
++   return dropped;
++}
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -180,6 +180,9 @@ struct panfrost_batch {
+    /* Set when cycle count is required for this batch. */
+    bool need_job_req_cycle_count;
+ 
++   /* B2L (B1L-0093): the names of the shaders this batch draws with, for the kernel log */
++   char b2l_label[320];
++
+    /* The batch contains a time query. */
+    bool has_time_query;
+ 
+@@ -188,6 +191,10 @@ struct panfrost_batch {
+       struct panfrost_jm_batch jm;
+       struct panfrost_csf_batch csf;
+    };
++
++   /* B2L (B1L-0486): another Metal pass already drew or cleared into this batch: a DontCare store of a later pass
++    * must not drop what the earlier one stored (B1L-0332 yellow corners) */
++   bool b2l_merged;
+ };
+ 
+ /* Functions for managing the above */
+@@ -260,4 +267,27 @@ panfrost_has_fragment_job(struct panfrost_batch *batch)
+    return batch->draw_count > 0 || batch->clear;
+ }
+ 
++#include <string.h>
++/* B2L (B1L-0093): a shader's name added to its batch's label, once */
++static inline void
++b2l_batch_label(struct panfrost_batch *batch, const char *name)
++{
++   if (!name || !name[0])
++      return;
++   char *l = batch->b2l_label;
++   size_t len = strlen(l), n = strlen(name);
++   for (const char *p = l; (p = strstr(p, name)) != NULL; p += n) {
++      if ((p == l || p[-1] == ',') && (p[n] == ',' || p[n] == 0))
++         return;
++   }
++   if (len + n + 2 >= sizeof(batch->b2l_label)) {
++      if (len + 2 < sizeof(batch->b2l_label) && (len == 0 || l[len - 1] != '+'))
++         strcpy(l + len, len ? ",+" : "+");
++      return;
++   }
++   if (len)
++      l[len++] = ',';
++   memcpy(l + len, name, n + 1);
++}
++
+ #endif
+diff --git a/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c b/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
+--- a/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
++++ b/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
+@@ -181,6 +181,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
+       nir_imm_int(b, ubo_offset), .align_mul = old->bit_size / 8,
+       .align_offset = 0, .range_base = offset, .range = old->bit_size / 8);
+    nir_def_rewrite_uses(old, val);
++   nir_instr_remove(instr);   /* B2L (B1L-0090): not left for a DCE that may keep it */
+    return true;
+ }
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1213,6 +1213,18 @@ panfrost_can_discard(struct pipe_resource *resource, const struct pipe_box *box,
+            !(rsrc->bo->flags & PAN_BO_SHARED));
+ }
+ 
++/* B2L (B1L-0349): a map that could not be made holds nothing */
++static void *
++b2l_map_failed(struct panfrost_transfer *transfer, struct pipe_transfer **out)
++{
++   mesa_loge("B1L-0349: no memory to map a texture, the access is dropped");
++   pipe_resource_reference(&transfer->staging.rsrc, NULL);
++   pipe_resource_reference(&transfer->base.resource, NULL);
++   ralloc_free(transfer);
++   *out = NULL;
++   return NULL;
++}
++
+ static void *
+ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+                  unsigned level,
+@@ -1248,7 +1260,12 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+        drm_is_afrc(rsrc->image.layout.modifier)) {
+       struct panfrost_resource *staging =
+          pan_alloc_staging(ctx, rsrc, level, box);
+-      assert(staging);
++      if (!staging) {   /* B2L (B1L-0349): the batches not yet sent hold buffers: send them, try once more */
++         panfrost_flush_all_batches(ctx, "B1L-0349: no memory for staging");
++         staging = pan_alloc_staging(ctx, rsrc, level, box);
++         if (!staging)
++            return b2l_map_failed(transfer, out_transfer);
++      }
+ 
+       /* Staging resources have one LOD: level 0. Query the strides
+        * on this LOD.
+@@ -1276,7 +1293,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+       }
+ 
+       if (panfrost_bo_mmap(staging->bo))
+-         return NULL;
++         return b2l_map_failed(transfer, out_transfer);
+ 
+       return staging->bo->ptr.cpu;
+    }
+@@ -1285,7 +1302,7 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+ 
+    /* If we haven't already mmaped, now's the time */
+    if (panfrost_bo_mmap(bo))
+-      return NULL;
++      return b2l_map_failed(transfer, out_transfer);
+ 
+    if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC)) {
+       pandecode_inject_mmap(dev->decode_ctx, bo->ptr.gpu, bo->ptr.cpu,
+@@ -1494,6 +1511,11 @@ pan_resource_modifier_convert(struct panfrost_context *ctx,
+    }
+    tmp_prsrc = panfrost_resource_create_with_modifier(
+       ctx->base.screen, &template, modifier);
++   if (!tmp_prsrc) {   /* B2L (B1L-0349): the resource keeps its layout */
++      mesa_loge("B1L-0349: no memory to convert a resource's layout");
++      pipe_resource_reference(&next_tmp_prsrc, NULL);
++      return;
++   }
+    struct panfrost_resource *tmp_rsrc = pan_resource(tmp_prsrc);
+    if (next_tmp_prsrc) {
+       tmp_prsrc->next = next_tmp_prsrc;
+diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+  * Copyright (c) 2022 Amazon.com, Inc. or its affiliates.
+  * Copyright (C) 2019-2022 Collabora, Ltd.
+@@ -36,6 +37,36 @@
+ #include "nir_serialize.h"
+ #include "pan_bo.h"
+ #include "pan_context.h"
++#ifdef __APPLE__   /* B2L (B1L-0288) */
++#include <stdio.h>
++#include <string.h>
++#include <sys/sysctl.h>
++#include "util/os_time.h"
++static unsigned b2l_sc_hit, b2l_sc_miss, b2l_sc_none, b2l_sc_lines;
++extern uint64_t b2l_sc_key_ns, b2l_sc_get_ns;   /* B2L (B1L-0289): pan_disk_cache.c */
++static uint64_t b2l_sc_hit_ns, b2l_sc_compile_ns, b2l_sc_longest_ns;
++static void
++b2l_sc_count(int what, uint64_t ns)   /* 0 found, 1 compiled, 2 compiled without a cache */
++{
++   unsigned *n = what == 0 ? &b2l_sc_hit : what == 1 ? &b2l_sc_miss : &b2l_sc_none;
++   __atomic_add_fetch(n, 1, __ATOMIC_RELAXED);
++   unsigned total = b2l_sc_hit + b2l_sc_miss + b2l_sc_none;
++   __atomic_add_fetch(what == 0 ? &b2l_sc_hit_ns : &b2l_sc_compile_ns, ns, __ATOMIC_RELAXED);
++   if (what != 0 && ns > b2l_sc_longest_ns)
++      b2l_sc_longest_ns = ns;
++   /* shortcut: racy reads of the other counters, good enough for a log line */
++   if ((total <= 5 || total % 25 == 0 || (what != 0 && ns > 500000000ull)) && b2l_sc_lines < 80) {
++      b2l_sc_lines++;
++      char line[256];
++      snprintf(line, sizeof(line), "B2L SHADERCACHE: %s %d: %u found (%llu ms), %u compiled, %u without cache "
++               "(%llu ms compiling, longest %llu ms); key %llu ms, read %llu ms", getprogname(), getpid(), b2l_sc_hit,
++               (unsigned long long)(b2l_sc_hit_ns / 1000000), b2l_sc_miss, b2l_sc_none,
++               (unsigned long long)(b2l_sc_compile_ns / 1000000), (unsigned long long)(b2l_sc_longest_ns / 1000000),
++               (unsigned long long)(b2l_sc_key_ns / 1000000), (unsigned long long)(b2l_sc_get_ns / 1000000));
++      (void)sysctlbyname("kern.hakios.say", NULL, NULL, line, strlen(line));
++   }
++}
++#endif
+ 
+ static struct panfrost_uncompiled_shader *
+ panfrost_alloc_shader(const nir_shader *nir)
+@@ -201,7 +232,9 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
+     * When we switch to pushing UBOs with a compute kernel (or CSF instructions)
+     * we can relax this. */
+    assert(s->info.first_ubo_is_default_ubo);
+-   inputs.pushable_ubos = BITFIELD_BIT(0);
++   /* B2L (B1L-0063): every UBO in a process that asks (libhakiosair's Metal clients set B2L_PAN_PUSH_ALL; their
++    * constant buffers are user buffers). GLES keeps Mesa's rule: its other UBOs are real buffers, not CPU pointers. */
++   inputs.pushable_ubos = getenv("B2L_PAN_PUSH_ALL") ? ~0u : BITFIELD_BIT(0);
+ 
+    if (out->sysvals.sysval_count != 0) {
+       unsigned sysval_ubo = s->info.num_ubos - 1;
+@@ -239,6 +272,9 @@ panfrost_shader_get(struct pipe_screen *pscreen,
+    /* Try to retrieve the variant from the disk cache. If that fails,
+     * compile a new variant and store in the disk cache for later reuse.
+     */
++#ifdef __APPLE__
++   uint64_t b2l_t0 = os_time_get_nano();   /* B2L (B1L-0288) */
++#endif
+    if (!panfrost_disk_cache_retrieve(screen->disk_cache, uncompiled,
+                                      &state->key, &res)) {
+       panfrost_shader_compile(screen, uncompiled->nir, dbg, &state->key,
+@@ -247,6 +283,11 @@ panfrost_shader_get(struct pipe_screen *pscreen,
+ 
+       panfrost_disk_cache_store(screen->disk_cache, uncompiled, &state->key,
+                                 &res);
++#ifdef __APPLE__
++      b2l_sc_count(screen->disk_cache ? 1 : 2, os_time_get_nano() - b2l_t0);
++   } else {
++      b2l_sc_count(0, os_time_get_nano() - b2l_t0);
++#endif
+    }
+ 
+    state->info = res.info;

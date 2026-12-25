@@ -1,0 +1,17 @@
+beyond2lte: unbinding with a NULL list emptied `count + unbind_num_trailing_slots` image
+slots but took only `count` out of image_mask. A later job with fewer images then read an
+empty slot that still counted as bound (MercuryPosterExtension, boot 42: a NULL resource in
+panfrost_emit_images).
+
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -272,7 +272,8 @@
+          pipe_resource_reference(&ctx->images[shader][i].resource, NULL);
+       }
+ 
+-      ctx->image_mask[shader] &= ~(((1ull << count) - 1) << start_slot);
++      ctx->image_mask[shader] &=
++         ~(((1ull << (count + unbind_num_trailing_slots)) - 1) << start_slot);
+       return;
+    }
+ 

@@ -250,7 +250,7 @@ int main(int argc, char **argv) {
  uint64_t fbd = read64(last.job + 40) & ~63ull, found = 0;
  for (unsigned at = 128; at <= 192 && !found; at += 64) {
   uint64_t writeback = read64(fbd + at + 32);
-  void *cpu = writeback >= 0x44000000ull && writeback < 0xc0000000ull ? b2l_drm_fake_address(writeback) : NULL;
+  void *cpu = writeback >= 0x44000000ull && writeback < 0xfe000000ull ? b2l_drm_fake_address(writeback) : NULL;
   if (cpu == display.memory) found = writeback;
  }
  assert(found);

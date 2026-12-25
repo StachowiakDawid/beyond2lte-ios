@@ -21,6 +21,7 @@ struct b2l_drm_fake_counts {
 	uint64_t own_bytes, import_bytes;
 	uint32_t log_lines;
 	char last_log[B2L_MALI_MAX_LOG];
+	uint64_t samplers;              /* checked, with B2L_DRM_FAKE_CHECK set */
 };
 
 /* A device on the stand-in, as b2l_drm_open_iokit() is on the phone. */
@@ -36,6 +37,8 @@ B2L_DRM_API uint32_t b2l_drm_fake_flags(uint32_t handle);
 /* Called for each accepted job before it is recorded; its return value is
  * the job status (1 is done). NULL: every job is done. */
 B2L_DRM_API void b2l_drm_fake_on_job(uint32_t (*callback)(const struct b2l_drm_fake_job *job, const uint32_t *handles));
+/* What the next device says its kernel does (B2L_MALI_BO_KERNEL_*). */
+B2L_DRM_API void b2l_drm_fake_set_kernel(uint32_t flags);
 /* The next `count` creates fail with this errno. */
 B2L_DRM_API void b2l_drm_fake_fail_creates(int count, int error);
 

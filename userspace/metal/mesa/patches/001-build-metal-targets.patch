@@ -1,0 +1,29 @@
+Build the AIR front end and the Metal driver's library (Mesa 25.0.7).
+
+scripts/build-metal.py copies userspace/metal/air into src/compiler/air and
+userspace/metal/mesa/hakiosair (with the libdrm sources it links) into
+src/gallium/targets/hakiosair. Applies after userspace/gles/patches.
+
+--- a/src/compiler/meson.build
++++ b/src/compiler/meson.build
+@@ -63,6 +63,8 @@
+ 
+ subdir('spirv')
+ 
++subdir('air')
++
+ if with_clc
+   subdir('clc')
+ endif
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -236,6 +236,9 @@
+ if get_option('b2l-backend') != 'none'
+   subdir('targets/b2l')
+ endif
++if get_option('b2l-backend') != 'none'
++  subdir('targets/hakiosair')
++endif
+ if with_gallium_xa
+   subdir('frontends/xa')
+   subdir('targets/xa')

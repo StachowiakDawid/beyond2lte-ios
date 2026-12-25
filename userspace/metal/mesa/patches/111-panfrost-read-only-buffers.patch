@@ -1,0 +1,45 @@
+beyond2lte: panfrost counted every shader buffer as written, whatever set_shader_buffers said.
+The Metal driver reads large constant buffers as shader buffers (constants_by_address, air_metal.c),
+and as a write each such draw would make every other batch that reads the buffer finish first.
+
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-12-24 14:35:57
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-12-24 14:35:57
+@@ -1104,10 +1104,14 @@
+    struct panfrost_resource *rsrc = pan_resource(sb.buffer);
+    struct panfrost_bo *bo = rsrc->bo;
+ 
+-   panfrost_batch_write_rsrc(batch, rsrc, st);
++   if (ctx->ssbo_written[st] & BITFIELD_BIT(ssbo_id)) {
++      panfrost_batch_write_rsrc(batch, rsrc, st);
+ 
+-   util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
+-                  sb.buffer_size);
++      util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
++                     sb.buffer_size);
++   } else {
++      panfrost_batch_read_rsrc(batch, rsrc, st);
++   }
+ 
+    /* Upload address and size as sysval */
+    uniform->du[0] = bo->ptr.gpu + sb.buffer_offset;
+--- a/src/gallium/drivers/panfrost/pan_context.c	2026-12-24 14:35:57
++++ b/src/gallium/drivers/panfrost/pan_context.c	2026-12-24 14:35:57
+@@ -451,6 +451,8 @@
+ 
+    util_set_shader_buffers_mask(ctx->ssbo[shader], &ctx->ssbo_mask[shader],
+                                 buffers, start, count);
++   ctx->ssbo_written[shader] &= ~BITFIELD_RANGE(start, count);
++   ctx->ssbo_written[shader] |= writable_bitmask << start;
+ 
+    ctx->dirty_shader[shader] |= PAN_DIRTY_STAGE_SSBO;
+ }
+--- a/src/gallium/drivers/panfrost/pan_context.h	2026-12-24 14:35:57
++++ b/src/gallium/drivers/panfrost/pan_context.h	2026-12-24 14:35:57
+@@ -195,6 +195,7 @@
+ 
+    struct pipe_shader_buffer ssbo[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_BUFFERS];
+    uint32_t ssbo_mask[PIPE_SHADER_TYPES];
++   uint32_t ssbo_written[PIPE_SHADER_TYPES];
+ 
+    struct pipe_image_view images[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_IMAGES];
+    uint32_t image_mask[PIPE_SHADER_TYPES];

@@ -11,8 +11,8 @@
 
 /* As B2LMali.cpp. */
 #define ARENA_VA        0x44000000ull
-#define ARENA_END       0xc0000000ull
-#define OWN_LIMIT       (768ull << 20)
+#define ARENA_END       0xfe000000ull
+#define OWN_LIMIT       (1280ull << 20)
 #define HEAP_BACKED     (32ull << 20)
 #define GPU_ID          0x72110000u     /* Mali-G76, as B2L_MALI_GPU_ID */
 #define MAX_SURFACES    32
@@ -37,6 +37,14 @@ to_errno(int error)
 	case B2L_BO_E_MEMORY:   return ENOMEM;
 	default:                return EINVAL;
 	}
+}
+
+static uint32_t kernel_flags;
+
+void
+b2l_drm_fake_set_kernel(uint32_t flags)
+{
+	kernel_flags = flags;
 }
 
 static int
@@ -69,6 +77,7 @@ fake_info(void *ctx, struct b2l_mali_bo_info *info)
 	info->arena_bytes = ARENA_END - ARENA_VA;
 	info->memory_limit = OWN_LIMIT;
 	info->heap_backed = HEAP_BACKED;
+	info->kernel = kernel_flags;
 	return 0;
 }
 
@@ -82,6 +91,18 @@ fake_create(void *ctx, uint64_t bytes, uint32_t flags, uint32_t *handle, uint64_
 	if (fake.fail_creates > 0) {
 		fake.fail_creates--;
 		return fake.fail_error;
+	}
+	/* For tests that reach this only through a driver: so many creates more, then no memory. */
+	const char *left = getenv("B2L_DRM_FAKE_CREATES");
+	if (left != NULL) {
+		int count = atoi(left);
+		char text[16];
+
+		if (count <= 0) {
+			return ENOMEM;
+		}
+		snprintf(text, sizeof(text), "%d", count - 1);
+		setenv("B2L_DRM_FAKE_CREATES", text, 1);
 	}
 	int error = b2l_bo_reserve(&fake.space, bytes, flags, 0, handle, &bo);
 	if (error) {
@@ -181,6 +202,39 @@ fake_unmap(void *ctx, uint32_t handle, void *address, uint64_t bytes)
 	fake.counts.maps--;
 }
 
+/* B2L_DRM_FAKE_CHECK: what the GPU answers with DATA_INVALID and no job of ours
+ * may contain, a sampler descriptor without its type among those the shader is
+ * said to have. The layouts are v7.xml's Job Header, Draw and Renderer State. */
+static void
+check_samplers(uint64_t job)
+{
+	for (unsigned jobs = 0; job != 0 && jobs < 65536; jobs++) {
+		const uint32_t *head = b2l_drm_fake_address(job);
+
+		if (head == NULL) {
+			fprintf(stderr, "FAKE: job at %#llx is in no buffer\n", (unsigned long long)job);
+			return;
+		}
+		const unsigned type = head[4] >> 1 & 0x7f;
+		const uint32_t *draw = type == 7 ? head + 32 : type == 4 || type == 5 ? head + 16 : NULL;  /* tiler; compute, vertex */
+		if (draw != NULL) {
+			const uint64_t samplers = draw[10] | (uint64_t)draw[11] << 32, state = draw[14] | (uint64_t)draw[15] << 32;
+			const uint32_t *renderer = b2l_drm_fake_address(state & ~63ull);
+			const unsigned count = renderer != NULL ? renderer[2] & 0xffff : 0;
+
+			for (unsigned i = 0; i < count; i++) {
+				const uint32_t *sampler = b2l_drm_fake_address(samplers + i * 32);
+
+				if (sampler == NULL || (sampler[0] & 0xf) != 1) {
+					fprintf(stderr, "FAKE: job type %u: sampler %u of %u is empty\n", type, i, count);
+				}
+			}
+			fake.counts.samplers += count;
+		}
+		job = head[6] | (uint64_t)head[7] << 32;
+	}
+}
+
 static int
 fake_submit(void *ctx, uint64_t job, uint32_t flags, const uint32_t *handles, uint32_t count,
     uint32_t *status, uint64_t *number)
@@ -191,6 +245,10 @@ fake_submit(void *ctx, uint64_t job, uint32_t flags, const uint32_t *handles, ui
 		return EINVAL;
 	}
 	struct b2l_drm_fake_job record = { job, b2l_bo_job_begin(&fake.space, handles, count), flags, count };
+	if (getenv("B2L_DRM_FAKE_CHECK") != NULL && !(flags & B2L_MALI_BO_FRAGMENT)) {
+		check_samplers(job);
+		fprintf(stderr, "FAKE: job done, %llu samplers seen\n", (unsigned long long)fake.counts.samplers);
+	}
 	*status = fake.on_job != NULL ? fake.on_job(&record, handles) : B2L_MALI_STATUS_DONE;
 	b2l_bo_job_end(&fake.space, record.number, *status);
 	*number = record.number;

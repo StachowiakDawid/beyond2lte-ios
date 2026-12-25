@@ -1,0 +1,53 @@
+From ios-b1lte (github.com/malthiscode/ios-b1lte, gpu/mesa/patches/compiler.patch at 0dfd340), unchanged.
+Mesa 25.0.7. Licence: Mesa's (MIT). See userspace/metal/NOTICE.md.
+
+diff --git a/src/compiler/nir/nir_lower_viewport_transform.c b/src/compiler/nir/nir_lower_viewport_transform.c
+--- a/src/compiler/nir/nir_lower_viewport_transform.c
++++ b/src/compiler/nir/nir_lower_viewport_transform.c
+@@ -50,18 +50,30 @@ static bool
+ lower_viewport_transform_instr(nir_builder *b, nir_intrinsic_instr *intr,
+                                void *data)
+ {
+-   if (intr->intrinsic != nir_intrinsic_store_deref)
+-      return false;
+-
+-   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+-   if (var->data.mode != nir_var_shader_out ||
+-       var->data.location != VARYING_SLOT_POS)
++   /* B2L (B1L-0066): a store_output of the position as well, for shaders whose I/O was lowered before the driver saw
++    * them (libhakiosair's Metal shaders); only a whole-vec4 write from component 0 is transformed. */
++   unsigned value_src;
++   if (intr->intrinsic == nir_intrinsic_store_deref) {
++      nir_variable *var = nir_intrinsic_get_var(intr, 0);
++      if (var->data.mode != nir_var_shader_out ||
++          var->data.location != VARYING_SLOT_POS)
++         return false;
++      value_src = 1;
++   } else if (intr->intrinsic == nir_intrinsic_store_output) {
++      if (nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS ||
++          nir_intrinsic_component(intr) != 0 ||
++          nir_intrinsic_write_mask(intr) != 0xf ||
++          intr->src[0].ssa->num_components != 4)
++         return false;
++      value_src = 0;
++   } else {
+       return false;
++   }
+ 
+    b->cursor = nir_before_instr(&intr->instr);
+ 
+    /* Grab the source and viewport */
+-   nir_def *input_point = intr->src[1].ssa;
++   nir_def *input_point = intr->src[value_src].ssa;
+    nir_def *scale = nir_load_viewport_scale(b);
+    nir_def *offset = nir_load_viewport_offset(b);
+ 
+@@ -93,7 +105,7 @@ lower_viewport_transform_instr(nir_builder *b, nir_intrinsic_instr *intr,
+                                     nir_channel(b, screen, 2),
+                                     w_recip);
+ 
+-   nir_src_rewrite(&intr->src[1], screen_space);
++   nir_src_rewrite(&intr->src[value_src], screen_space);
+    return true;
+ }
+ 

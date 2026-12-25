@@ -78,10 +78,17 @@ B2L_DRM_API int b2l_drm_surface_set_target(int fd, uint32_t surface, int target)
 /* Counters, for logs and tests. */
 struct b2l_drm_stats {
 	uint64_t submits, failed, flushed_bytes, flush_ns, submit_ns;
+	uint64_t flush_skipped;                 /* jobs marked B2L_JD_REQ_CLEANED */
+	uint64_t flushed_large, flushed_exec;   /* of flushed_bytes: buffers of 1 MiB and more; shader code */
 	uint32_t buffers, mapped, imports, syncobjs;
 	uint64_t buffer_bytes, mapped_bytes;
 };
 B2L_DRM_API void b2l_drm_get_stats(int fd, struct b2l_drm_stats *stats);
+
+/* In drm_panfrost_submit.requirements: the job before this one, of the same
+ * batch, named the same buffers and the CPU has written none of them since
+ * (userspace/metal/mesa/patches/104). Nothing is cleaned for it. */
+#define B2L_JD_REQ_CLEANED (1u << 31)
 
 /* 0: clean every mapped buffer a job names before the job (default).
  * 1: clean nothing (host tests; on the GPU this shows stale data). */

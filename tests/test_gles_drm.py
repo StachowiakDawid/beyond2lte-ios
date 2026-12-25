@@ -83,7 +83,7 @@ int main(void) {
  uint64_t va_a, va_b, va_heap;
  uint32_t a = create(100, PANFROST_BO_NOEXEC, &va_a), b = create(8192, 0, &va_b);
  uint32_t heap = create(128u << 20, PANFROST_BO_NOEXEC | PANFROST_BO_HEAP, &va_heap);
- assert(a && b && heap && va_a >= 0x44000000ull && va_b == va_a + 4096 && va_heap + (128ull << 20) <= 0xc0000000ull);
+ assert(a && b && heap && va_a >= 0x44000000ull && va_b == va_a + 4096 && va_heap + (128ull << 20) <= 0xfe000000ull);
  assert(b2l_drm_fake_flags(a) == 0 && b2l_drm_fake_flags(b) == B2L_BO_EXEC && b2l_drm_fake_flags(heap) == B2L_BO_HEAP);
  assert(counts().live == 3 && counts().own_bytes == 4096 + 8192 + (32ull << 20));
  assert(stats().buffers == 3 && stats().mapped == 0 && stats().buffer_bytes == counts().own_bytes);
@@ -131,6 +131,12 @@ int main(void) {
  assert(drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &submit) == 0 && counts().flush_calls == 4);
  b2l_drm_set_flush_mode(fd, 0);
  assert(stats().submits == 3 && stats().failed == 0 && stats().flushed_bytes == 24576);
+ /* The second job of a batch is marked: its buffers were cleaned for the first. The next batch cleans again. */
+ submit.requirements = PANFROST_JD_REQ_FS | B2L_JD_REQ_CLEANED;
+ assert(drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &submit) == 0 && counts().flush_calls == 4 && counts().fragment_jobs == 3);
+ assert(stats().flush_skipped == 1 && stats().flushed_bytes == 24576 && stats().submits == 4);
+ submit.requirements = PANFROST_JD_REQ_FS;
+ assert(drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &submit) == 0 && counts().flush_calls == 6 && stats().flush_skipped == 1);
  /* A job the GPU faults on is logged, not an error; a submit the kernel
   * refuses is an error. */
  job_status = 0x58; unsigned lines = counts().log_lines;
@@ -211,7 +217,8 @@ int main(void) {
 
  /* Closing a handle that is still mapped unmaps it. */
  assert(counts().maps == 2 && drmCloseBufferHandle(fd, b) == 0 && counts().maps == 1 && counts().live == 3);
- assert(b2l_drm_munmap(pa, 4096) == 0 && counts().maps == 0);
+ flushed = counts().flush_bytes;                                  /* the last unmap cleans: no later job can */
+ assert(b2l_drm_munmap(pa, 4096) == 0 && counts().maps == 0 && counts().flush_bytes == flushed + 4096);
  assert(drmCloseBufferHandle(fd, a) == 0 && drmCloseBufferHandle(fd, heap) == 0 && drmCloseBufferHandle(fd, s77) == 0);
  assert(counts().live == 0 && counts().own_bytes == 0);
  assert(drmCloseBufferHandle(fd + 1, 1) == -1 && errno == EBADF);
@@ -222,6 +229,18 @@ int main(void) {
  assert(!b2l_drm_is_device(fd) && drmGetVersion(fd) == NULL);
  /* And it can be opened again. */
  fd = b2l_drm_fake_open(); assert(fd >= 0 && stats().submits == 0); b2l_drm_close(fd);
+ /* A kernel that maps buffers uncached: nothing is cleaned, for a job or an unmap; the next device decides afresh. */
+ for (int uncached = 1; uncached >= 0; uncached--) {
+  b2l_drm_fake_set_kernel(uncached ? B2L_MALI_BO_KERNEL_UNCACHED : 0);
+  fd = b2l_drm_fake_open(); assert(fd >= 0);
+  uint32_t c = create(4096, PANFROST_BO_NOEXEC, &va_a); pa = map(c, 4096); assert(pa != MAP_FAILED);
+  flushed = counts().flush_bytes;
+  submit.jc = va_a; submit.requirements = 0; submit.bo_handles = (uintptr_t)&c; submit.bo_handle_count = 1;
+  assert(drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &submit) == 0);
+  assert(b2l_drm_munmap(pa, 4096) == 0 && drmCloseBufferHandle(fd, c) == 0);
+  assert(counts().flush_bytes == flushed + (uncached ? 0 : 8192));
+  b2l_drm_close(fd);
+ }
  puts("PASS");
  return 0;
 }

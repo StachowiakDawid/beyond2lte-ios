@@ -1,0 +1,15 @@
+beyond2lte: a store to an image the shader names no format for (Metal never names one) took the
+resource's format and not the view's, which hid what a view of another format does: a kernel's
+write to an sRGB texture goes through a view of the linear format (srgb_images, air_metal.c).
+
+--- a/src/gallium/drivers/softpipe/sp_image.c
++++ b/src/gallium/drivers/softpipe/sp_image.c
+@@ -311,7 +311,7 @@
+       return;
+ 
+    if (params->format == PIPE_FORMAT_NONE)
+-      pformat = spr->base.format;
++      pformat = iview->format;
+ 
+    if (!get_dimensions(iview, spr, params->tgsi_tex_instr,
+                        pformat, &width, &height, &depth))

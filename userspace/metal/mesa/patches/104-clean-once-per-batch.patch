@@ -1,0 +1,27 @@
+beyond2lte: a pass is two jobs over the same buffers; clean the CPU caches for the first only.
+
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -147,6 +147,9 @@
+ 
+    return 0;
+ }
++
++/* beyond2lte: for userspace/gles/b2l_drm.c (b2l_drm.h) alone, never a kernel */
++#define B2L_JD_REQ_CLEANED (1u << 31)
+ 
+ static int
+ jm_submit_jc(struct panfrost_batch *batch, uint64_t first_job_desc,
+@@ -302,7 +305,11 @@
+    }
+ 
+    if (has_frag) {
+-      ret = jm_submit_jc(batch, batch->jm.jobs.frag, reqs | PANFROST_JD_REQ_FS,
++      /* beyond2lte: both jobs were written before the first was submitted and
++       * name the same buffers, so what the CPU wrote is already cleaned. */
++      ret = jm_submit_jc(batch, batch->jm.jobs.frag,
++                         reqs | PANFROST_JD_REQ_FS |
++                            (has_draws ? B2L_JD_REQ_CLEANED : 0),
+                          out_sync);
+       if (ret)
+          goto done;

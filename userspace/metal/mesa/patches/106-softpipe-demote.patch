@@ -1,0 +1,24 @@
+beyond2lte: softpipe (host tests only) skipped a demote, so nothing AIR's discard_fragment or a clip distance
+discards was ever missing from its pictures. KillMask only drops the pixel's output and the quad runs on, which
+is what a demote must do.
+
+--- a/src/gallium/auxiliary/tgsi/tgsi_exec.c
++++ b/src/gallium/auxiliary/tgsi/tgsi_exec.c
+@@ -5030,6 +5030,7 @@
+       break;
+ 
+    case TGSI_OPCODE_KILL:
++   case TGSI_OPCODE_DEMOTE:   /* beyond2lte: KillMask only drops the pixel's output; the quad runs on, as a demote must */
+       exec_kill (mach);
+       break;
+ 
+--- a/src/gallium/auxiliary/tgsi/tgsi_scan.c
++++ b/src/gallium/auxiliary/tgsi/tgsi_scan.c
+@@ -647,6 +647,7 @@
+    }
+ 
+    info->uses_kill = (info->opcode_count[TGSI_OPCODE_KILL_IF] ||
++                      info->opcode_count[TGSI_OPCODE_DEMOTE] ||
+                       info->opcode_count[TGSI_OPCODE_KILL]);
+ 
+    /* The dimensions of the IN decleration in geometry shader have

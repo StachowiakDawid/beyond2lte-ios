@@ -1,0 +1,95 @@
+beyond2lte: a compute job's shared (threadgroup) memory was reserved for every workgroup of
+the grid on every core: 1.5 GiB for VideoToolbox's scaler (2x1452 groups, 16 KiB each). The
+allocation failed, the job went out with its thread storage descriptor at address 0, and the
+GPU hung on it until the timeout (MercuryPosterExtension, boot 43). As upstream Mesa does now
+(pan_calc_wls_instances), reserve what a core can run at once; the hardware holds back the
+rest. Also: a second job in a batch gets a larger block if the first one's is too small
+(shared memory and stack; only an assert checked that), and a job without its memory is
+dropped rather than sent.
+
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1534,16 +1534,25 @@
+  * practice without wasting too much memory.
+  */
+ static unsigned
+-panfrost_choose_wls_instance_count(const struct pipe_grid_info *grid)
++panfrost_choose_wls_instance_count(const struct panfrost_device *dev,
++                                   const struct pipe_grid_info *grid)
+ {
+-   if (grid->indirect) {
+-      /* May need tuning in the future, conservative guess */
+-      return 128;
+-   } else {
+-      return util_next_power_of_two(grid->grid[0]) *
+-             util_next_power_of_two(grid->grid[1]) *
+-             util_next_power_of_two(grid->grid[2]);
+-   }
++   /* If the instance count is lower than the number of workgroups being
++    * dispatched, the HW will hold back workgroups until instances can be
++    * reused, so there is no benefit from more than a core can run at once
++    * (upstream's pan_calc_wls_instances). */
++   const struct pan_kmod_dev_props *props = &dev->kmod.props;
++   unsigned threads = MAX2(grid->block[0] * grid->block[1] * grid->block[2], 1);
++   unsigned per_task = DIV_ROUND_UP(
++      MAX2(props->max_threads_per_core / props->max_tasks_per_core, 1), threads);
++   uint64_t max = util_next_power_of_two(per_task * props->max_tasks_per_core);
++
++   if (grid->indirect)
++      return max;
++
++   return MIN2((uint64_t)util_next_power_of_two(grid->grid[0]) *
++                  util_next_power_of_two(grid->grid[1]) *
++                  util_next_power_of_two(grid->grid[2]), max);
+ }
+ 
+ static uint64_t
+@@ -1559,7 +1568,7 @@
+    struct pan_tls_info info = {
+       .tls.size = ss->info.tls_size,
+       .wls.size = ss->info.wls_size + grid->variable_shared_mem,
+-      .wls.instances = panfrost_choose_wls_instance_count(grid),
++      .wls.instances = panfrost_choose_wls_instance_count(dev, grid),
+    };
+ 
+    if (ss->info.tls_size) {
+@@ -3364,6 +3373,12 @@
+     */
+    uint64_t saved_tls = batch->tls.gpu;
+    batch->tls.gpu = panfrost_emit_shared_memory(batch, info);
++   if (!batch->tls.gpu) {
++      /* The GPU would read its thread storage descriptor at address 0 */
++      mesa_loge("no memory for a compute job's thread storage, job dropped");
++      batch->tls.gpu = saved_tls;
++      return;
++   }
+ 
+    /* if indirect, mark the indirect buffer as being read */
+    if (info->indirect)
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -463,9 +463,9 @@
+    unsigned size = panfrost_get_total_stack_size(
+       size_per_thread, thread_tls_alloc, core_id_range);
+ 
+-   if (batch->scratchpad) {
+-      assert(panfrost_bo_size(batch->scratchpad) >= size);
+-   } else {
++   /* A later job of the batch may need more than the first did; the smaller
++    * block stays with the batch until it is done. */
++   if (!batch->scratchpad || panfrost_bo_size(batch->scratchpad) < size) {
+       batch->scratchpad =
+          panfrost_batch_create_bo(batch, size, PAN_BO_INVISIBLE,
+                                   PIPE_SHADER_VERTEX, "Thread local storage");
+@@ -481,9 +481,8 @@
+ panfrost_batch_get_shared_memory(struct panfrost_batch *batch, unsigned size,
+                                  unsigned workgroup_count)
+ {
+-   if (batch->shared_memory) {
+-      assert(panfrost_bo_size(batch->shared_memory) >= size);
+-   } else {
++   /* as above */
++   if (!batch->shared_memory || panfrost_bo_size(batch->shared_memory) < size) {
+       batch->shared_memory = panfrost_batch_create_bo(
+          batch, size, PAN_BO_INVISIBLE, PIPE_SHADER_VERTEX,
+          "Workgroup shared memory");
