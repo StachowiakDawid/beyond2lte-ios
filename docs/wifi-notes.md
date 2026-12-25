@@ -22,13 +22,18 @@ Status:
   regulatory blob accepted (CLM API 20.0), country `PL` revision 0, the
   interface up. `wifi scan` works with the version 2 scan request and lists
   the networks in range on both bands.
-- **M4, join: does not work with this firmware.** Samsung's build
+- **M4, join with the firmware's supplicant: impossible.** Samsung's build
   (18.41.117) has no supplicant of its own: `sup_wpa` and `wpa_ie` return
-  -23 (`BCME_UNSUPPORTED`), while `wsec`, `wpa_auth` and `mfp` exist. A
-  WPA2 network therefore needs the 4-way handshake done by the host; that
-  is the next step. Frames, `en0`, `wifi ip` and `wifi ping`
-  (`common/wifi/b2l_msgbuf.h`, `b2l_wl.h`, `bsd/dev/b2l_wifi_netif.c`) have
-  only run against the model of the firmware in `tests/test_wl.py`.
+  -23 (`BCME_UNSUPPORTED`), while `wsec`, `wpa_auth` and `mfp` exist.
+- **M5, the handshake on the host and the system's Wi-Fi: joining works on
+  the phone (2026-12-22), the system's side is untried.** The WPA2-PSK 4-way and group-key handshake now runs in the
+  kernel (`common/wifi/b2l_wpa.c`), and the station is handed to iOS through
+  the HakiOS station and network layers, which give `en0` and answer wifid's
+  Apple80211 requests. Both come from the Galaxy S10 port
+  [ios-b1lte](https://github.com/malthiscode/ios-b1lte); see
+  [milestone 5](#milestone-5-the-handshake-on-the-host-and-the-systems-wi-fi).
+  On the phone (2026-12-22): join, handshake, `en0` and ping work; wifid,
+  DHCP and Settings are untried (see milestone 5).
 
 The first research (2026-11-12) used the LineageOS 4.14 kernel. The
 implementation (2026-11-23) follows the mainline-style driver of this phone's
@@ -44,7 +49,7 @@ notes; the tables below are updated:
 
 ## Milestone 1: link up, endpoint identified
 
-`b2l_wifi` boot argument (read 90 s after boot), or `adb shell wifi N` at any
+`b2l_wifi` boot argument (run 90 s after boot; stage 6 once the root is mounted), or `adb shell wifi N` at any
 time:
 
 | Stage | What it does |
@@ -318,11 +323,11 @@ B2L WIFI: result: ok: ready for wifi scan; MAC ..; .. commands, .. events
 | Command | What it does |
 | --- | --- |
 | `wifi scan` | One active scan of all channels (`escan`, request version 1 or 2 as the firmware says). Up to 12 s. Table: BSSID, channel, signal, security (from the RSN and WPA elements), SSID; strongest first. |
-| `wifi join SSID [PASSPHRASE]` | **Fails on this phone's firmware for WPA2 (no supplicant in it, see the status above); the description is of what the code asks for.** SSID in double quotes if it has spaces; everything after the following space is the passphrase. WPA2-PSK: `wsec` 4, `wpa_auth` 0x80, `sup_wpa` 1, the RSN element, and the PMK (PBKDF2-HMAC-SHA1 of passphrase and SSID, computed here) through `SET_WSEC_PMK`, as Linux does; the firmware's supplicant does the handshake. WPA3-SAE (only if the last scan showed the network without WPA2): `wpa_auth` 0x40000, `auth` 3, `mfp` 2, the password through `sae_password`. Without a passphrase: open. Then `SET_SSID` and up to 15 s for the events. On success the transmit flow ring is created. |
+| `wifi join SSID [PASSPHRASE]` | SSID in double quotes if it has spaces; everything after the following space is the passphrase (8 to 63 characters). WPA2-PSK with the handshake on the host (milestone 5): `wsec` 4 (6 for a TKIP group key), `wpa_auth` 0x80, `mfp` 0, our RSN element through `wpaie`, then `SET_SSID` with the join parameters; the EAPOL frames go to `b2l_wpa.c`, message 4 is sent and its transmit status awaited, and only then are the pairwise and group keys installed with `wsec_key`. Without a passphrase: open (refused for a protected network). WPA3-only (SAE), enterprise (802.1X) and WPA1-only networks are refused. A network not in the last scan is looked for by a directed scan. Up to 15 s. |
 | `wifi leave` | Flow ring deleted, disassociation. |
 | `wifi status` | State, BSSID, signal, addresses, ring indices, counters. |
-| `wifi netif` | Attaches the `en0` interface (once per boot) and reports its counters. `b2l_wifi_netif=1` attaches it at the end of stage 6. |
-| `wifi ip A.B.C.D/LEN GATEWAY [DNS]` | Address for the driver's own end point and, through `en0` (attached if need be), for the kernel's stack: address and netmask by `SIOCAIFADDR`, default route by `rtrequest`. The DNS server is only noted: the kernel has no resolver. |
+| `wifi netif` | Whether `en0` and the station are attached (they are, after the first stage 6 that came through), carrier, the station's phase as the system sees it, frame counters. |
+| `wifi ip A.B.C.D/LEN GATEWAY [DNS]` | A static address for the driver's own end point and for the kernel's stack on `en0`: address and netmask by `SIOCAIFADDR`, default route by `rtrequest`. For tests without `configd`'s DHCP. The DNS server is only noted: the kernel has no resolver. |
 | `wifi ping A.B.C.D [COUNT]` | From the driver's own end point: ARP for the target or the gateway, then echo requests of 32 bytes, 1 s each. Does not need `en0`. |
 | `wifi answer 0\|1` | Whether the driver itself answers ARP and echo requests for its address. On until `wifi ip` hands the address to the stack; `wifi answer 1` forces it back on. |
 | `wifi console [BYTES]` | The tail of the firmware's own console. |
@@ -340,10 +345,10 @@ Lines of a good run. The scan lines are as seen on the phone; those from
 B2L WIFI: scan finished with status 0: N networks (M result events)
 B2L WIFI:   aa:bb:cc:dd:ee:ff  ch   6   -48 dBm  WPA2-PSK      Name
 B2L WIFI: join "Name" with a passphrase (not shown)
-B2L WIFI: join: WPA2-PSK, firmware supplicant, network seen in the last scan as WPA2-PSK
+B2L WIFI: join: WPA2-PSK, handshake on the host, network seen as WPA2-PSK on channel 6 at -48 dBm
 B2L WIFI: event LINK (16) status 0 reason 0 flags 0x1 from ...
 B2L WIFI: event SET_SSID (0) status 0 ...
-B2L WIFI: event PSK_SUP (46) status 6 ...
+B2L WIFI: handshake: message 3 in, reply sent (0); key for group 1 installed (0)
 B2L WIFI: joined: BSSID ..., keys installed
 B2L WIFI: flow ring 2 for transmit: created
 B2L WIFI: ip: 192.0.2.10/24 gateway 192.0.2.1: set on en0; the kernel's stack owns it (error 0, default route error 0)
@@ -358,8 +363,8 @@ B2L WIFI: ping: 3 of 3 answered; tx 4 done 4 failed 0, rx ..
 | `scan: no end within 12000 ms; 0 result events` | The command was accepted and no event arrived: the event mask or the event buffers. |
 | `join: security settings refused: -N` | One of `auth`, `wsec`, `wpa_auth`, `sup_wpa`, the PMK or `sae_password`; -23 means the firmware has no such variable (no built-in supplicant, or no SAE). |
 | `join failed: event SET_SSID status 3` | No such network in range (or it refused us before association). |
-| `join failed: event PSK_SUP status N ... (the handshake: most often a wrong passphrase)` | Associated, the 4-way handshake failed. |
-| `join: nothing decisive within 15000 ms: link 1, associated 1, keys 0` | Associated, and the firmware's supplicant never reported: `sup_wpa` or the PMK did not take. |
+| `not joined: the handshake failed` | Associated, and the 4-way handshake did not finish: most often a wrong passphrase (the access point then sends a deauthentication with reason 15, or message 3 fails its MIC check here). |
+| `join: nothing decisive within 15000 ms: link 1, associated 1, keys 0` | Associated, and no message 1 arrived, or our message 2 or 4 did not get out (EAPOL frames are data frames: the flow ring). |
 | `joined, but the firmware gave no transmit ring` | `flow ring create` refused or unanswered; see the `msgbuf:` line. |
 | `ping: no ARP answer from ... ; tx N done N failed N, rx N` | `done` below `tx`: the firmware does not complete our frames (flow ring). `failed` up: sent and not acknowledged on the air. `rx 0`: nothing comes in at all (rx buffers, host capabilities). |
 | `ip: ... NOT set on en0 ... (error N ...)` | The kernel's stack refused the address (errno N); the driver's own end point still answers ARP and echo for it, so the phone can be pinged. |
@@ -369,13 +374,22 @@ B2L WIFI: ping: 3 of 3 answered; tx 4 done 4 failed 0, rx ..
 - `common/wifi/b2l_msgbuf.h`: rings, buffers, ioctl, flow ring, transmit,
   the poll. `b2l_wl.h`: commands, events, scan, join, PBKDF2, the small
   IPv4 end point. Both free of kernel types.
+- `common/wifi/b2l_wpa.c`: the WPA2-PSK supplicant (PBKDF2, PRF, MICs,
+  AES key unwrap, the 4-way and group-key messages), plain C, no kernel
+  types; `tests/test_wpa.py` runs it against an access point written in
+  Python.
 - `iokit/Kernel/arm/B2LWifi.cpp`: DMA region, lock, poll thread, ADB
-  commands. One lock serializes commands, the poll and frames from the
-  stack; a command holds it for as long as it waits (a join up to 15 s).
-- `bsd/dev/b2l_wifi_netif.c`: `en0`, an Ethernet-family `ifnet`
-  (`ifnet_allocate_extended` with the Ethernet demux and framer). Frames
-  from the stack are copied into the driver; received frames are copied
-  into mbufs. Carrier follows "joined and keys installed".
+  commands, and the station as the system sees it (`hakios_sta_ops`,
+  `hakios_net_link`). One lock serializes commands, the poll, the station's
+  calls and frames from the stack; a command holds it for as long as it
+  waits (a join up to 15 s). The station's `state()` reads a copy kept
+  under a spin lock, since it may be called where sleeping is not allowed.
+- `bsd/dev/b2l_hakios_net.c`, `b2l_hakios_sta.c`,
+  `b2l_hakios_apple80211.c`, `bsd/sys/hakios.*.h`,
+  `iokit/Kernel/arm/B2LHakiosWLAN.cpp` (from ios-b1lte, milestone 5):
+  `en0`, the station's request thread, wifid's Apple80211 requests, and
+  the IO80211 objects wifid looks for.
+- `bsd/dev/b2l_wifi_netif.c`: only the static address of `wifi ip`.
 - The regulatory blob travels in the boot image behind the firmware
   (`--wifi-clm`, `common/boot/b2l_wifi_fw.h`), inside the block's firmware
   bytes so that the block keeps the shape older readers know.
@@ -391,11 +405,8 @@ revision 0).
 
 Not verified:
 
-1. Joining. WPA2 as written here cannot work: the firmware refuses `sup_wpa`
-   and `wpa_ie` (-23). WPA3-SAE (only chosen for WPA3-only networks) and open
-   networks are untried.
-2. Data frames: the flow ring, and whether rx and tx completions arrive with
-   these host capabilities.
+1. Joining an open network. (WPA2-PSK is verified, milestone 5.)
+2. Data frames beyond ping: throughput, load, and long connections.
 3. `en0`: that iOS accepts an interface of this kind at this point of its
    life, that `configd` adopts it (DHCP), and what user space makes of a
    default route it did not set. Attaching is an explicit command for that
@@ -404,11 +415,173 @@ Not verified:
 4. Throughput and latency with a 1 ms poll and uncached buffers; nothing is
    tuned.
 
+## Milestone 5: the handshake on the host, and the system's Wi-Fi
+
+Written 2026-12-21 and tested on the host. First run on the phone 2026-12-22,
+by hand over ADB with iOS up:
+
+- `wifi 6` in about 2 s, then the station and `en0` attached; configd asked
+  `en0` for its state at once.
+- `wifi join` of a WPA2-PSK network on channel 116 worked on the first try:
+  handshake, pairwise and group keys, carrier on, then a new group key from
+  the access point answered.
+- With a static address (`wifi ip`), `wifi ping` had 10 of 10 replies from
+  the router (2 to 4 ms) and 10 of 10 from the internet (about 12 ms). 52
+  frames sent, none failed or dropped.
+- iOS sent no DHCP request on `en0`. The cause is not known; `en0` came up
+  late and the join was the driver's, not wifid's. To be tried with
+  `b2l_wifi=6` and a join from Settings.
+
+Second run the same day, `b2l_wifi=6`: stage 6 ran by itself, 111 s after
+boot, and the switch in Settings could not be turned on. wifid was not
+running. launchd loads it only if the device tree has a `wlan` node
+(`_LimitLoadToDeviceTree` in `com.apple.wifid.plist`), and ours had none.
+`B2LPlatformExpert.cpp` now adds one before the top level is published, and
+`b2l_wifi=6` starts once the root is mounted instead of after 90 s, so that
+`en0` is there before configd and wifid. On the phone iOS boots with it and
+Settings can try to join a network; see "Joining from Settings". (A first
+try started 15 s after the platform expert and crashed before the log on the
+card began: `bsd_init` had not reached `dlil_init`, because
+`IOKitInitializeTime` waits 30 s for an RTC that never comes. That is read
+from the timings and the source; the panic text itself was not seen.)
+
+**Joining from Settings (boots 18 and 19, 2026-12-22).** launchd starts wifid
+(66 s), wifid talks to the driver from 105 s, and its `ASSOCIATE` succeeds:
+handshake, keys, "joined", link up. Both times the log on the card ends about a
+second later, just after configd's first questions about the link, the screen
+goes black, and the bootloader then reports a watchdog reset. No panic text was
+seen. ios-b1lte stopped at the same point; it found these kernel faults (its
+`docs/journal/build-b1l-201.md` to `-205.md`), and both were in our source too:
+
+1. *SHA-1 calls through a null pointer.* There is no corecrypto kext, so
+   `g_crypto_funcs` is NULL. `corecrypto_sha2.c` falls back to the `ltc` code,
+   `corecrypto_sha1.c` did not. When a link comes up, configd asks for the
+   IPv6 link-local address (`SIOCLL_CGASTART`, `in6_cga.c`), which calls
+   `SHA1Init`. Fixed by patch 0076 and `osfmk/corecrypto/b2l_ccsha1_ltc.c`
+   (from ios-b1lte, BSD-2-Clause); `tests/test_sha1.py` checks it against
+   hashlib.
+2. *Trap telemetry walks a list of kexts that does not exist.*
+   `gLoadedKextSummaries` is NULL here, and `foreachKextInBacktrace` read it.
+   On ios-b1lte this panicked when an app was opened with Wi-Fi on. Fixed by
+   patch 0077.
+
+**Confirmed in boot 20:** with both patches the join from Settings holds. DHCP
+gave an address, 153 of 153 DNS questions and 241 of 241 TCP connections were
+answered, and 37 MB came in with no frame dropped. (Both patches went in
+together, so which of the two was the cause here is not separated.)
+
+The phone reset about 105 of those connections itself after they opened. That
+could be rejected certificates from a wrong clock; not checked yet.
+
+*Web views.* General > About > Licence stayed empty in boot 20: WebContent died
+on `0x321703f0`, a valid instruction, in JIT code (`B2L COMPAT: rejected`, and
+no `stale code retried`, so the retry of [build 0143](build-0143.md) declined;
+probably the page is in RAM that `isphysmem` does not know). Patch 0078, from
+ios-b1lte's B1L-0283, refuses WebKit's JIT so that JavaScript is interpreted;
+`b2l_wk_jit=1` gives it back. In boot 21 the page loads.
+
+*Clock and saved passwords.* In boot 21 the date was wrong and the known network
+asked for its password again. The PMIC's clock itself stood at 2019-01-15; it
+was set from TWRP (`hwclock -w -u`). Boot 22 has the two changes below: the
+time is right (the time zone had to be set by hand). In boot 23 the phone
+joined by itself after a restart, 102 s after the kernel started: the password
+survives.
+
+- `b2l_rtc.h` reads the PMIC's clock over ACPM channel 2 and
+  `B2LPlatformExpert` starts the calendar from it, or from the kernel's build
+  time if that is later. It also ends the 30 s wait for an RTC. The only PMIC
+  write is the latch bit of the clock's update register. `b2l_rtc=0` leaves
+  the PMIC alone. A time set by iOS is not written back. Test:
+  `tests/test_rtc.py`.
+- AppleKeyStore answers selectors 10 and 11 (wrap and unwrap a keychain item
+  key), so the keychain keeps items over a restart. **This protects nothing:**
+  the key is mixed with a fixed pattern, so whoever has the card can read the
+  saved passwords.
+
+*"Not Connected" while joined.* In boot 23 the main Settings list said "Not
+Connected" with the link up. `sta_note` (`B2LWifi.cpp`) let a running scan
+replace "joined", so SSID, BSSID and CURRENT_NETWORK gave ENXIO until the scan
+was over: 47 of 47 such requests in that boot, against 64 of 64 answered with
+no scan running. Settings starts a scan when it opens and asks while it runs
+(iOS's own log: `GET CURR KNOWN NETWORK ... err=2 reply=(null)`). Now a joined
+station stays joined through a scan and keeps its channel and signal, which the
+scan clears from the table. Test: `tests/test_wifi_state.py`. In boot 24,
+with this kernel, 70 of 70 such requests were answered, 9 of them during a scan.
+
+An earlier version of this section said iOS 26's wifid needs a user client of
+type 1 on `IO80211Controller` for its events. That was wrong: ios-b1lte tried
+it in 0203, found it had no reader and removed it in 0204. When the client is
+refused the framework falls back to the kernel event socket, which we serve.
+What Settings needed was the 464-byte `ASSOC_DONE` event, and wifid needed
+request 564 accepted (0209); both are in the files imported here.
+
+Since 2026-12-23 the driver also answers POWERSAVE (5:
+none), `PHY_MODE` (14, from the beacon's elements) and the country (51, as the
+firmware reports it). Setting the country is accepted only if it is the one in
+use. RATE and NOISE, and the signal strength, are measured by the firmware every
+10 s while joined (`WLC_GET_RATE`, `WLC_GET_PHY_NOISE`, `WLC_GET_RSSI`). In
+boot 31 the firmware answered all three: signal -61 to -67 dBm, noise -85 to
+-91 dBm, rate 408 to 1200 Mbit/s. MCS, 70 and 115 and the settings 47x to 58x are still refused:
+the driver has no true value to give. 387, 552 and 563 are refused to configd.
+
+`wifi ping` uses the driver's own end point, so traffic of iOS programs
+through the kernel's stack is not shown by this.
+
+The Galaxy S10 port [ios-b1lte](https://github.com/malthiscode/ios-b1lte)
+forked from this repository and has the same SoC, the same BCM4375, the same
+XNU and has Wi-Fi working on its phone. Two parts of it were taken over:
+
+- **`common/wifi/b2l_wpa.c`, `b2l_wpa.h`**: the supplicant of the ios-pipa
+  port (`lx_wpa`, MIT licence), as ios-b1lte carries it. The C++ guard is
+  ours. `tests/test_wpa.py` checks it against IEEE 802.11 J.4.2 (the PMK)
+  and an access point in Python: the 4-way handshake with a CCMP and a
+  TKIP group key, the MICs of messages 2 and 4, a group rekey, and the
+  rejection of a wrong PMK, a replayed message 3 and corrupt key data.
+  Added here on 2026-12-23: message 3 has to repeat the RSN element of the
+  beacon (the downgrade check). If it does not, no key is taken, the join fails
+  and is not reported as a wrong passphrase. `b2l_wifi_rsn_check=0` skips it.
+- **The HakiOS station and network layers** (APSL 2.0, from HakiOS by way
+  of ios-b1lte): `hakios.sta` takes the system's requests (power, scan,
+  join, leave) to a thread of its own and calls the driver's
+  `hakios_sta_ops`; `hakios.net` is `en0`; `hakios.apple80211` answers
+  wifid's `SIOCGA80211`/`SIOCSA80211` and sends its kernel events;
+  `B2LHakiosWLAN.cpp` publishes the `IO80211Controller` and interface
+  objects wifid looks for. Imported unchanged except for a provenance note
+  at the top of each file, and `B2LHakiosWLAN.cpp` without its
+  `IONetworkStack` (`B2LPlatformExpert.cpp` publishes ours at boot).
+  Patch 0075 builds them and lets a kernel event of up to `MCLBYTES` go out
+  in a cluster: iOS 26's association event is 464 bytes, more than an mbuf.
+
+What was **not** taken: ios-b1lte's own `B2LWifi.cpp`. It is modelled on
+Broadcom's GPL bcmdhd driver, and its own notice flags the licence as an open
+question. Our firmware path (`b2l_pcie.h`, `b2l_brcm.h`, `b2l_msgbuf.h`,
+`b2l_wl.h`, modelled on the BSD/ISC brcmfmac) stays. What their driver
+showed is the firmware's order for a join without its supplicant, now in
+`b2l_wl_join_with`: security settings and `wpaie`, `SET_SSID` with 52 bytes
+of join parameters, the handshake, message 4 out and acknowledged, then
+`wsec_key` for the pairwise key (flags 0, the peer's address) and the group
+key (`WL_PRIMARY_KEY`, the receive counter from message 3).
+
+How it fits: after the first stage 6 that comes through, `B2LWifi.cpp`
+attaches the station and `en0` (once; they stay). Frames from the firmware go
+to `hakios_net_input`; carrier follows "joined and keys installed"; nothing
+from the stack leaves before the keys on a protected network. EAPOL frames
+never reach the stack: the poll puts them aside and `b2l_wl_service` answers
+them, also for rekeys long after the join. A network that drops us is
+reported to the system as lost (`ECONNRESET`). Join errors reach wifid as
+errnos: a failed handshake `EAUTH` (shown as a wrong password), a timeout
+`ETIMEDOUT`.
+
+Still needed for Wi-Fi from Settings: `b2l_wifi=6` (the default stage stays
+2 until stage 6 has run cleanly at boot), and the user-space side ios-b1lte
+needed for wifid (see its `CHANGELOG`). DHCP comes
+from `configd` once `en0` is there.
+
 ## Next milestones
 
 | | Work | Size |
 | --- | --- | --- |
-| M5 | The WPA2 4-way and group-key handshake on the host: EAPOL frames through the event and data path, the PTK from the PMK (PRF-SHA1), AES key unwrap for the group key, keys to the firmware with `wsec_key`; `sup_wpa` and `wpa_ie` are no longer sent. Then `en0`, `wifi ip` and `wifi ping` on a joined network. | M |
+| M5 | On the phone: the handshake on the host, `en0`, `wifi ping`, then wifid joining a network from Settings (milestone 5 below). | S |
 | M6 | The chip's interrupt in place of the poll, more than one flow ring (priorities), reconnect and roaming events passed on, DHCP (by `configd` if it adopts `en0`, which needs IONetworkingFamily's registry shape, else a small client here), DNS for user space, a place to keep networks. | L |
 
 The three firmware files are never committed. They are the ones the

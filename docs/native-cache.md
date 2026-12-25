@@ -164,7 +164,9 @@ restore remains available independently of module discovery.
 Future observations within this range remain on runtime emulation and cannot
 create new persistent translations. Other modules, including other code in the
 same subcache file, remain eligible. The actual FIPS tests and their expected
-integrity values are unchanged. This narrow exclusion is not a general solution
+integrity values are unchanged. (By the kernel, that is: since 2026-12-24 the
+card's root has a libcorecrypto converted offline with a new integrity value,
+see [arm64e-precompile.md](arm64e-precompile.md).) This narrow exclusion is not a general solution
 for every self-measuring binary; further exclusions require evidence.
 
 The host exclusion test checks image/UUID binding, malformed mappings and load

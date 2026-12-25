@@ -68,8 +68,18 @@ The 0067 recovery export read 549 files (773,995,148 bytes), including 98 tracev
 files and 78 crash reports. Both completeness fields were true and the HFS
 header stayed unchanged. The volume was dirty; no journal was replayed.
 
-Apple log show/collect rejected this manually copied iOS datastore. For this
-acquisition, Mandiant macos-UnifiedLogs v0.7.0 decoded the native files locally.
+Apple's `log` rejected this manually copied iOS datastore, because an archive has its
+UUID files elsewhere and an `Info.plist`. Since 2026-12-25 `scripts/b2l-logarchive.py`
+adds both, and the Mac's own `log show --archive` reads the result:
+
+```sh
+python3 scripts/b2l-logarchive.py out/logs/NAME/native.logarchive
+/usr/bin/log show --archive out/logs/NAME/native.logarchive --start '2026-12-25 00:10:00' \
+  --info --debug --style compact --predicate 'process == "SpringBoard"'
+```
+
+It moves the files in the given directory, so run it on a copy if the receipt must keep
+matching. For the 0067 acquisition, Mandiant macos-UnifiedLogs v0.7.0 decoded the native files locally.
 Its log-archive reader expects UUID text directories at the archive root; local
 links from the exported uuidtext children can provide that view. Keep the raw
 export receipt and distinguish copied bytes from third-party parser results.

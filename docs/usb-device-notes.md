@@ -497,3 +497,15 @@ Known and open:
   echo. `adb shell COMMAND`, and commands piped in with line feeds, work.
 - After one boot the phone did not enumerate until the cable was pulled and
   plugged in again. It has not repeated since and is unexplained.
+- The link drops once early in every start of iOS: ADB first answers at an
+  uptime of about 54 s and is steady from about 84 s. Scripts should retry
+  `adb exec-out uptime`; `adb wait-for-device` returns too early.
+
+Two commands at once (2026-12-24): in boot 46 a `log` loop and a picture ran in
+parallel, and the link stood still with both sides waiting. The writes to the
+transfer descriptors now have a barrier before the controller is told, and
+`bulk_check` looks at the descriptors after 50 ms without an event: a transfer
+that finished unnoticed is completed, one that never started is started. Each
+case logs `B2L USB: epN stood still`. Boot 50 passed six of six rounds of
+parallel `log` and pictures without such a line, so the barrier probably was
+the fix and the recovery has not been needed yet.

@@ -61,6 +61,56 @@ parser before writing a plan to the phone.
 - **`settle` times out while a text cursor blinks.** The step records the
   timeout and the plan continues.
 
+## Driving a running iOS by hand
+
+No plan, no recovery: over the kernel's ADB shell, with a picture after each
+step.
+
+```sh
+python3 scripts/b2l-ui.py shot out/now.png          # the screen at a third of its size
+python3 scripts/b2l-ui.py do "key home" "sleep 800" "swipe 720 2903 720 1300 180" "sleep 1500" -o out/now.png
+```
+
+Coordinates are display pixels: those of the picture times three (or DIV). On
+the phone, `screen [DIV]` captures the frame shown and keeps it as RGB565,
+averaged over DIV x DIV pixels (`common/test/b2l_shot.h`); `pixels OFFSET`
+returns up to 16 KiB of it, raw. One picture is kept until the next `screen`.
+Tests: `tests/test_shot.py`, `tests/test_b2l_ui.py`.
+
+Practice: a black picture means that the screen is asleep (after about 10 s;
+begin with `key home`). `tap` and `hold` are sometimes ignored; `swipe X Y X+2
+Y+1 120` works as a tap and `swipe X Y X+6 Y 2000` as a long press.
+
+### Where a stuck process is
+
+`adb -s b2l-beyond2lte exec-out "stacks iconservicesagent"` writes the threads of the
+first process of that name into the kernel log (`B2L TASK`): state, user frames, and
+kernel frames (marked K) for a waiting thread that still has a kernel stack; most idle
+threads have none. The addresses of the shared cache are given
+with its start, so they can be looked up in the cache of the iOS image. Do it twice, a
+few seconds apart: a thread that has not moved is the one that hangs. Written for boot
+85, in which iconservicesagent never drew an icon and no log said why
+(`b2l_task_dump.h`).
+
+### What holds graphics memory
+
+`adb -s b2l-beyond2lte exec-out surfaces` lists the IOSurface memory by the process that
+made it, with the number of surfaces, and the total (`b2l_surface_list()`,
+`tests/test_surface_list.py`). Run it before and after opening an app: what stays after
+the app has gone is a leak. Boot 99: 168 to 176 MiB over four openings of Settings. The
+GPU's own buffers are not in it; the `B2L GLES: client` lines of the kernel log have
+those, and `refused` in one names the limit a process met.
+
+### Between iOS and TWRP without touching the phone
+
+- iOS to TWRP: `adb -s b2l-beyond2lte reboot recovery`, about 25 s.
+- TWRP to iOS: `adb -s <serial> reboot`, about two minutes until ADB is
+  steady. This needs iOS as the default entry of the start menu: `default
+  zz-ios.conf` in `loader/loader.conf` on postmarketOS's EFI partition
+  (`/boot/loader/loader.conf` when postmarketOS runs). It was set from
+  2026-12-24 to 2026-12-25. postmarketOS is the default again, so a restart from
+  TWRP now starts postmarketOS unless iOS is chosen in the menu (3 s).
+
 ## GPU against CPU
 
 `tests/plans/tour-cpu.txt` is `tour.txt` with `bootarg b2l_gpu_ui=0` first.

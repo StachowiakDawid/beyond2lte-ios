@@ -70,6 +70,14 @@ Its stubs remain eligible, exactly as on the device. `--exclude-text PATH` adds
 another image or root-relative path; `--no-default-exclusions` removes the
 default. Further exclusions require evidence of self-measuring code.
 
+`--remeasure-text` converts that section too and stores a new HMAC of it in
+`__TEXT,__fips_hmacs`, so the library's own integrity test passes. The user
+approved this for the card's root on 2026-12-24 (boot 80): the start-up
+self-test reports `all tests PASSED`, and the trapped instructions of the first
+386 s fell from 59.1 to 1.3 million. The checksum is then ours and not Apple's,
+so the test only shows that the text is what the converter wrote. The original
+bytes are kept outside the repository, and the change can be undone.
+
 ## PACGA routines (`--pacga-trampolines`)
 
 PACGA cannot be rewritten in place. With this option each shared-cache PACGA

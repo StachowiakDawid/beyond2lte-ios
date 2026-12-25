@@ -18,7 +18,7 @@ Existing patch 0015's op 0x43 fallback is retained. Normal registered-policy dis
 | Entry | Development result |
 | --- | --- |
 | Sandbox operation 2 (`sandbox_check`) | NULL operation ("is this pid sandboxed?"): writes 1 when the target's entitlements request a sandbox, else unchanged; every permission query keeps the unconfined "allowed" answer |
-| Sandbox operation 4 (container path) | The caller's container recorded from launchd's spawn attributes; else its own `HOME`, if its entitlements request a sandbox and `HOME` is an absolute directory; otherwise ENOENT. Other pids always get ENOENT |
+| Sandbox operation 4 (container path) | The caller's container recorded from launchd's spawn attributes; else its own `HOME`, if that is an existing directory and either its entitlements request a sandbox or it lies below `/private/var/mobile/Containers/Data/` (PhotosPicker, which launchd starts with `_OmitSandboxParameters`; from then on it also reads as sandboxed); otherwise ENOENT. Other pids always get ENOENT |
 | Sandbox operations 5/6 | ENOENT; no fabricated extension token/state |
 | Sandbox operation 0x43 | Copy in two 64-bit output pointers; write 64-bit zero to each non-NULL output; return copyio error or success |
 | Other Sandbox operations | Success, matching the requested unconfined A5 default |

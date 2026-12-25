@@ -22,15 +22,28 @@ from the card's `b2largs` partition ([sd-card.md](sd-card.md)).
 | Argument | Default | Set from | Effect |
 | --- | --- | --- | --- |
 | `b2l_touch_edge_um=N` | 4000 (on) | plan | A touch beginning within N µm of a glass edge carries `FromEdgeTip`; 0 marks nothing |
-| `b2l_fb_blank=1` | off | plan | IOMobileFramebuffer selector 12 (0 off, 1 on) blanks the panel to black and restores it |
+| `b2l_fb_blank=0` | 1 | plan | Refuse IOMobileFramebuffer selector 12. By default 0 paints the panel black and 1 restores it; refused, the last picture stays lit while iOS thinks the display is off and ignores touches |
+| `b2l_scanout=1` | 0 | loader or card | Let the display read backboardd's pictures where they lie instead of copying them. Copies again by itself if the display does not follow. Works since boot 98 |
+| `b2l_surf_use=0` | 1 | loader or card | Do not keep IOSurface use counts; `IOSurfaceIsInUse` then always says no, as before |
+| `b2l_surf_remove=0` | 1 | loader or card | Refuse to remove what was attached to an IOSurface (call 11, traps 8 and 9), as before 2026-12-24 |
+| `b2l_tap_wake=0` | 1 | plan | No tap to wake. By default a tap (at most 0.5 s, without moving) while iOS has the display off is sent as a Home press, and that contact is not passed to iOS |
+| `b2l_wifi_rsn_check=0` | 1 | loader or card | Join even if message 3 of the WPA2 handshake does not repeat the beacon's RSN element |
 | `b2l_gpu_idle_ms=N` | 50 | plan | Time without a job before the Mali cores go off (10–5000) |
 | `b2l_gpu_as_flush=1` | off | plan | Whole-space GPU TLB flush after every power-up |
 | `b2l_gpu_pt_sh=N` | 0 (3 for the GLES client) | plan | Shareability bits (0–3) of runtime GPU page entries |
 | `b2l_gpu_coherency=N` | reset value (31 for the GLES client) | loader or card | `COHERENCY_ENABLE` after every GPU reset: 31 none, 0 ACE-Lite, 1 ACE, other values keep the reset value. Also used by the boot self-test |
 | `b2l_charge_keepalive=1` | off | plan | Restart the MAX77705 charger watchdog every poll; re-enable the charger after a watchdog stop |
 | `b2l_hfs_class_ack=1` | off | plan | Acknowledge protection classes 1–7 on the unencrypted volume (reads still report None) |
+| `b2l_sd_async=0` | 1 | loader or card | The card's read-ahead in its caller instead of the worker thread ([sd-card.md](sd-card.md)) |
+| `b2l_pagein_kb=N` | 128 | loader or card | Least size of a page-in with the root on the card, in KiB (16–512); 32 is XNU's own |
+| `b2l_sd_trace=1` | 0 | loader or card | Record the card's transfers of the first three minutes in the log (1.7 MB of text) |
+| `b2l_sd_sleep=0` | 1 | loader or card | DMA reads from the card poll all the time instead of sleeping while the card sends |
 | `b2l_ufs_read_batch=1` | off | loader | Whole-block reads as up to 64 KiB commands, after an on-device comparison |
-| `b2l_rtc_wait=N` | 30 | loader | Limit, in seconds, of the wait for an RTC this board does not have |
+| `b2l_rtc_wait=N` | 30 | loader | Limit, in seconds, of the wait for an RTC. Since the kernel publishes the PMIC's clock the wait ends by itself (about 1.5 s in boots 24 and 25), so this is not needed |
+| `b2l_rtc=0` | 1 | loader | Do not read the PMIC's clock; start the calendar at the kernel's build time |
+| `b2l_wk_jit=1` | 0 | loader | Give WebKit its JIT back (stale code, may freeze) |
+| `b2l_swap=0` | 1 | loader | No swap files. By default the kernel accepts that the volume has no protection class for them |
+| `b2l_gpu_wc`, `b2l_gpu_total_mb`, `b2l_gpu_delay_ms` | 1, 2048 to 3072 by memory size, 3000 | loader or card | See [gpu-metal.md](gpu-metal.md#switching-it-on) |
 
 On by default, without a switch: the keyboard key image cache directories are
 created for `mobile` when absent, and IOSurface selector 54 (CoreVideo bridged
@@ -42,8 +55,8 @@ Each line names the log text that shows the feature ran.
 
 1. **Any ordinary run first.** `B2L RTC: waited … ms` shows what the RTC wait
    costs (expected: about 30000). `B2L FB POWER: pid=… request=…` shows the
-   values iOS sends on selector 12 when the power key is pressed; they must be
-   0 and 1 before `b2l_fb_blank` is worth trying. `B2L SURF BRIDGED KEYS`
+   values iOS sends on selector 12 when the power key is pressed; they are
+   0 and 1 (boot 29). `B2L SURF BRIDGED KEYS`
    records the real shape of selector 54. `B2L KEYBOARD: key image cache
    directories keyboards=0 images=0` on the first boot, `17` (present) later.
 2. **Home gesture:** `tests/plans/home-gesture.txt`, then the same plan with

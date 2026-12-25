@@ -1,5 +1,68 @@
 # Native installation on HFS versus an APFS port
 
+## Result of 2026-12-23: the apps go to /Applications, not through the installer
+
+The staging check for APFS is only one of three gates, and removing it alone
+would install nothing. From the shipped 23G90 binaries and the card's own logs:
+
+1. **Processor.** All 50 staged apps list `arm64e` in
+   `UIRequiredDeviceCapabilities`. SystemAppMigrator asks installd
+   (`-[MICapabilitiesManager checkCapabilities:withOptions:error:]`, which asks
+   MobileGestalt); a mismatch makes `markAppAsNotAllowed:` store state 6. This
+   is where the 50 entries with state 6 come from, not from HFS. That the
+   mismatch is `arm64e` is read from the code and the Info.plists; the old log
+   does not name the capability.
+2. **File system.** `MIStagingManager` refuses anything but APFS (below).
+3. **Signature.** installd verifies removable system apps ad hoc and against the
+   kernel's trust cache. This kernel has none, and the page hashes no longer
+   match: the programs were converted for this CPU (arm64e-precompile.md).
+
+At the end of a run the migrator deletes whatever is left in
+`/private/var/staged_system_apps`. That is how the full apps disappeared from
+the phone after the failed run of 0099. The source image on the Mac has them.
+
+iOS registers whatever it finds in `/Applications` (`_scanAppsDirectory:`)
+without capability, signature or trust-cache checks, and
+`-[MIBundle isDeletable]` expects removable system apps there. Settings and
+Phone work this way. So 48 of the 50 apps were copied to `/Applications` (boot
+33: the owner confirms Safari and Maps); no
+Apple service is changed or injected. Left out: Image Playground (needs
+`DeviceSupportsGenerativeModelSystems`) and Apple Vision Pro
+(`LSInstallByDefault` is false). The apps cannot be deleted from the home screen.
+
+`out/metal-boot/card-volume.py` (not in git) does it from TWRP: it fetches only
+the volume's structures into a sparse image, macOS adds the files there, and
+only changed blocks go back. It refuses to write if a block that was in use
+would be overwritten or released. The two LaunchServices databases (`*.csstore`)
+were renamed to `*.b2l-before-apps` so that iOS builds them again.
+Undo: `card-volume.py restore DIR out/backups/<serial>/before-system-apps`,
+but only **before iOS has run again** on the card. It has since boot 33, so the
+saved structures no longer fit; the apps would have to be removed as files.
+
+### Plug-ins inside the apps (2026-12-24)
+
+The apps were registered, but not their plug-ins: `lsd` runs the capability
+check on every extension (`-[MIBundle _filterExtensionBundles:forValidationFlags:]`)
+and dropped them all, 643 times "Device capabilities do not match requirements:
+arm64e = 0". Hence white widgets.
+
+MobileGestalt derives `arm64e` from `host_info(HOST_PREFERRED_USER_ARCH)`, for
+which XNU returned the CPU's own subtype. Patch 0082 returns `ARM64E` there
+(`b2l_user_arm64e=0` turns it off; `HOST_BASIC_INFO` is unchanged). Two caches
+hold the old answer:
+
+- The MobileGestalt cache. The kernel moves it aside once
+  (`b2l_profile_cache.h`, v3). Editing `CPUArchitecture` in its `CacheExtra`
+  has no effect: `arm64e` is stored computed, in the packed `CacheData`.
+- The LaunchServices databases, renamed from TWRP to `*.b2l-before-plugins*`.
+
+The start that rebuilds the databases takes 150 s to the first picture
+(198 s once the plug-ins count) instead of 85 s, and app icons stay blank for a
+minute or two. Boot 54: 11 refusals left, none for `arm64e`; the Shortcuts,
+Batteries and Screen Time widgets show their content.
+
+The sections below are the older analysis.
+
 ## Current evidence
 
 The shipped23G90 MobileInstallationHelperService rejects /private/var/ on HFS

@@ -69,11 +69,18 @@ What Panfrost needs from a kernel, and what it gets here
 
 Decisions:
 
-- **Addresses.** Buffer objects live in `0x44000000..0xC0000000` (1984 MiB),
-  below 4 GiB as on Linux. That span needs 992 last-level tables, which fits
-  the 1024 tables (4 MiB, contiguous) the runtime already allocates on the
-  device. The arena is a bitmap, one bit per page, first fit from a moving
-  hint so a freed address is not the next one handed out.
+- **Addresses.** Buffer objects live in `0x44000000..0xFE000000` (2976 MiB,
+  1984 up to boot 100), below 4 GiB as on Linux. A client's page tables grow in
+  pieces of 64 tables, up to 32 pieces. The arena is a bitmap, one bit per page.
+  Buffers under 1 MiB stay in its first quarter, first fit from a moving hint so
+  a freed address is not the next one handed out; larger ones go as high as they
+  fit. Up to boot 100 one moving hint served all: backboardd's 800 small buffers
+  spread over the whole arena, and requests for 27 to 39 MiB were refused with
+  two thirds of it free. In boot 99 that crashed backboardd, and with it the
+  whole interface. `tests/test_mali_bo.py` has a load like it, which the old
+  search fails after some thousand rounds. A refusal is in the kernel log now
+  (`refused N KiB, error 3`: 2 handles, 3 addresses, 4 the client's limit,
+  0 the limit of all).
 - **Jobs are synchronous.** `kB2LMaliBoSubmit` returns when the chain has
   finished, as the drawing client's submit does. Panfrost's two submits per
   frame (vertex/tiler, then fragment) therefore run in order with no
@@ -118,7 +125,7 @@ Decisions:
   before a job, each import whose seed moved since it was last cleaned; after
   a fragment job, each import marked as a render target, so the CPU does not
   read lines it cached before the GPU wrote them.
-- **Limits.** 4096 handles; `b2l_gles_bo_mb` (default 768) MiB of our own
+- **Limits.** 4096 handles; `b2l_gles_bo_mb` (default 1280, 768 up to boot 99) MiB of our own
   memory; imports count only against the address arena.
 - **A failed job** is reported when the hardware reports it, not after the
   one-second limit, and the GPU is reset as the drawing client does.
@@ -265,7 +272,7 @@ the GPU has one owner.
 | `b2l_gles=1` | 0 | Load `libb2l-gles` into backboardd and let the type 1 client open |
 | `b2l_gles_retry=1` | 0 | Offer it again after backboardd restarts in the same boot |
 | `b2l_gles_heap_mb=N` | 32 | Backed part of the tiler heap (8 to 256) |
-| `b2l_gles_bo_mb=N` | 768 | Limit on buffer-object memory (64 to 2048) |
+| `b2l_gles_bo_mb=N` | 1280 | Limit on buffer-object memory (64 to 2048) |
 | `b2l_gles_flags=N` | 0 | Sum of the values below |
 
 | Flag | Meaning |

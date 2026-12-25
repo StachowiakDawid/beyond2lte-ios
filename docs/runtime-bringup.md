@@ -35,7 +35,7 @@ No GPU, panel, clock or power-domain reprogramming is needed to draw CPU text.
 | `MMU PREP` | RAM and bounded GOP bootstrap mappings were installed |
 | `MMU ON` | Execution continued after enabling the MMU |
 | `ENTER C` | Assembly is about to branch to the C bootstrap |
-| `B2L XNU C ENTRY` | `arm_init` entered with a usable early framebuffer |
+| `B2L XNU C ENTRY ms=N` | `arm_init` entered with a usable early framebuffer; N counts from power-on, as in every `ms=` |
 | `B2L XNU 1..17: ...` | C bootstrap, VM transition and serial-sink milestones |
 | `B2L EARLY PANIC: ...` | Panic formatting before ordinary KPRINTF initialization |
 | `B2L GIC: GICv2 IRQ ready` | Controller register programming only |
@@ -476,3 +476,66 @@ and explicit unsealed-root logging. HFS mounting and native write/cache flush
 are physically verified. A subsequent NULL AMFI dereference in
 `IOCurrentTaskHasEntitlement` is matched to the exact dSYM and callback load.
 It occurs after the successful mount; empty-root path failures are separate.
+
+## Writes that failed with "Bad address" (2026-12-24)
+
+locationd was stopped six times in one day by an exception from
+`-[NSFileHandle writeData:]`: errno 14, EFAULT. It copies some 75 small files by
+mapping each and writing the mapping to another file. Its crash reports carry the
+kernel's own note, "Fault entered with non-zero preemption level".
+
+When the kernel copies into the file cache, `bcopy_phys_internal` asks
+`mmu_kvtop_wpreflight` whether the page can be written through the direct map. If
+not, it maps the page into a window of the CPU and copies with preemption off,
+where `vm_fault` refuses to page in. A source not yet in memory then fails the
+write. `mmu_kvtop_wpreflight` read `PAR_EL1` directly after `AT S1E1W`. Arm
+requires an ISB between the two, which its neighbours `mmu_kvtop` and `mmu_uvtop`
+have. A diagnostic kernel (boot 85) asked both ways: without the ISB the answer
+was "invalid" (0x3fff) in each of the 40 calls it logged, for pages that were
+writable. So writes to files took the window, and any program could get EFAULT.
+
+Patch 0083 adds the ISB; `tests/test_address_probe.py` checks source and kernel.
+No copy failed in boots 85 and 86, which logged failures.
+
+## Real-time threads and the 26 MHz counter (2026-12-25)
+
+CoreAudio asks for its I/O thread with a computation of 1200 ticks. That is 50 us, the
+least XNU accepts, with Apple's 24 MHz counter. This phone's counter runs at 26 MHz, so
+1200 ticks are 46 us and the request was refused. No audio device ran a cycle, not even
+the one that stands in when there is no hardware, and videos waited for it for ever.
+Patch 0084 lowers the limit to 1200 ticks. There is still no sound.
+
+## Panel memory takes only aligned writes (2026-12-25)
+
+Boot 106 stopped with an alignment fault in `memmove()` when a prompt was drawn at x = 287.
+The panel's memory is mapped write-combined, and a copy may start or end there only on a
+64-byte boundary. Up to then only the start was rounded, and in one path neither. All
+copies to the panel now go through `b2l_blit_panel*` in `B2LBlit.h`, which writes whole
+blocks; `tests/test_graphics_boundaries.py` checks every write.
+
+## A record that survives a freeze (2026-12-25)
+
+Boot 62 and boot 112 ended without a word: the watchdog restarted the phone and the log
+simply stops. A panic with preemption or interrupts off looks the same, because then
+`b2l_log_panic_drain()` cannot wait for the card.
+
+`b2l_retained.c` therefore keeps a record in the middle of the 2 MiB in which Samsung's
+kernel has its own log (0xfd910000, outside the memory XNU owns). No loader clears it,
+and the recovery system copies it to `/proc/last_kmsg` before it writes to it. It is mapped
+uncached and holds
+
+- the last 252 KiB of the log, the panic text included,
+- for each CPU the last interrupt, the address it interrupted, and when the CPU last went
+  idle,
+- for each device the register accessed last, and whether that access ended. A read of a
+  block without power or clock never ends on this SoC.
+
+In recovery, after the freeze and before any other start:
+
+```sh
+python3 scripts/b2l-retained.py --save out/logs/NAME.raw
+```
+
+`b2l_retained=0` turns it off. `tests/test_retained.py` runs the kernel's code and the
+reader together. On the phone since boot 114, where its last entry was the write to the
+power controller that restarts the phone.

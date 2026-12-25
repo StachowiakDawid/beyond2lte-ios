@@ -361,6 +361,83 @@ Kernel:
   for reads only) in charge;
 - boot argument `b2l_sd_dma=0`: PIO only; `b2l_sd_dma=2`: DMA for reads only.
 
+Reads that give the CPU away (2026-12-23; reads only, writes are as before).
+Boot 35 ran 40 minutes with it without a card error, but did not start faster:
+first real picture at 90 s, against 81 to 85 s in boots 29, 31 and 34 (one
+boot; the big cores were also throttled further, to 1378 MHz). Its counters
+show why: from 37 s to 110 s the card is in use 91 to 96 % of the time, with
+20 to 50 threads waiting. Up to the picture it delivers 1.9 GiB in about
+50,000 reads, a demand read being 43 KiB and 0.92 ms on average, of which
+the bus needs 0.43 ms:
+
+- Waiting for a DMA read. The driver used to ask for the end with `delay(1)`
+  in between. That is not a spin here: this port sets no CPU idle latency, and
+  then XNU blocks the thread and arms a timer for any delay, however short. So
+  a long read is hundreds of wake-ups and context switches. A read of 32 KiB
+  or more now first sleeps for 7/8 of the least time the bus needs (1024 card
+  clocks a block), and every DMA read then asks every 20 us.
+  `b2l_sd_sleep=0`: as before.
+- Read-ahead. `b2l_strategy` does every transfer in its caller. Reads the
+  cluster layer starts ahead of need (`B_ASYNC`, with their own UPL, not
+  page-ins) now go to one worker thread (`b2l_sd_readahead.h`), at most 8 at a
+  time; beyond that the caller does its own again. A read somebody waits for
+  goes first: the worker holds back for it, at most 2 ms. `b2l_sd_async=0`: as
+  before.
+- `B2L SD PERF: ms=... read=N/KiB wait= busy= max= ahead=... write=...
+  sizes=a/b/c/d deep= full= held= waits=`: what the card did since the last
+  such line, in ms: waiting for the disk, then the transfer; `max` is the
+  longest a reader waited; sizes are reads up to 16, 64, 256 KiB and larger;
+  `waits` counts sleeps and pauses. Every 2 s for three minutes, then every
+  10 s, then once a minute. Printed with the switches off as well, for
+  comparison.
+- Page-in size (run as boot 37, 2026-12-23: **no gain**, see below). XNU reads at
+  least 32 KiB around a missing page (`preheat_min_bytes`) and lets that grow
+  to 512 KiB for files whose extra pages get used. With the root on the card
+  the least is now 128 KiB, because a command costs about 0.45 ms before any
+  data comes. `b2l_pagein_kb=N` (16 to 512, whole 16 KiB pages): another
+  size; 32 is XNU's. Line: `B2L SD: page-ins read 128 KiB at least ...`.
+- Trace (same build). Every card transfer of the first 180 s after power-on is
+  kept in memory (`b2l_sd_trace.h`, 100,000 entries) and written to the log
+  after that, for one to three minutes: leave iOS running for six minutes,
+  then pull the log. `python3 scripts/sd-trace.py LOG` shows what was read more than
+  once, what a read costs, and what other read sizes would have cost.
+  Only with `b2l_sd_trace=1` (since 2026-12-24).
+- Boot 37, with 128 KiB page-ins and the trace: no card error, but the first
+  real picture came at 104 s (90 s in boot 35). One boot, with a warm phone
+  and the big cores down to 1378 MHz, so the 14 s are not all due to the
+  setting. What the trace of the first 180 s says does not depend on that:
+  - page-ins still average 47 KiB. The larger minimum did not make them
+    larger; why is not examined;
+  - almost nothing is read twice: 28 of 2742 MiB;
+  - a read costs about 0.42 ms and then 87 MB/s. The page-ins up to 90 s took
+    35.5 s; as aligned 128 KiB reads they would take 33.9 s by that formula,
+    as 256 KiB reads 34.9 s. Read size is not worth more work;
+  - the amount is what costs: 1.6 GiB of page-ins before 90 s. Writes cost
+    2.3 ms each, 8.9 s before 90 s for only 52 MiB.
+  - which files (trace blocks matched to the HFS catalog, up to 90 s): 1324 of
+    1624 MiB, 28.5 of 35.5 s, are the dyld shared cache, in 84 of its files;
+    468 other system files take 276 MiB and 6.5 s, the largest `locationd`
+    (29 MiB) and `CommCenter` (24 MiB);
+  - writes up to 90 s: 4.5 s HFS journal, 2.6 s HFS catalog, 1.8 s all the
+    rest. The root is mounted `noatime`, so access times are not the reason;
+    which process causes them is not known;
+  - estimate, not tried: everything read up to 90 s (42.8 s of card time) as
+    sorted, merged ranges would take about 26 s, and from 26.6 to 38 s the
+    card is in use for only 2.5 s. That needs the next start to want mostly
+    the same blocks, which one trace cannot show.
+- Boot 38, with `b2l_pagein_kb=32` in the card's `b2largs` (it stays there): no
+  card error, first frame at 57 to 58 s and first real picture at 96 s (boot 37:
+  64 to 65 and 104 s), again with the big cores at 1378 MHz. Up to the picture:
+  1845 MiB of page-ins in 38.3 s, 185 MiB of read-ahead in 6.0 s, 71 MiB of
+  writes in 10.9 s.
+  - 94.4 % of the pages read before that picture were read before boot 37's
+    picture too, and 8.6 % of boot 37's were not wanted again. So two starts do
+    want nearly the same blocks, and the estimate above (about 26 s of card time
+    instead of 42.8 s) is worth trying. Not built.
+- `ms=` there, in `B2L XNU C ENTRY`, `B2L XNU n:` and `B2L TIME:` lines is the
+  clock behind `sec=`, which runs since power-on: at the kernel's entry it is
+  the time the firmware and the loader took.
+
 Expected lines: loader `B2L: SD mode SDR104 card clock 201500000 Hz ...`,
 kernel `B2L SD: IDMAC before use CTRL=... FIFOTH=0x201f0020 ...`,
 `B2L SD: IDMAC ring pa=... self-test 128+8 blocks matched PIO; variant=0
@@ -452,6 +529,8 @@ scripts/test-loader.sh                       # /chosen properties
 scripts/test-ufs-transport.sh                # device paths
 bash tests/test-persistent-log.sh            # detached SYSTEM layout, b2llog
 python3 tests/test_sd_log.py                 # b2llog alone: C code + the reader
+python3 tests/test_sd_readahead.py           # read-ahead worker with threads, ASan and TSan
+python3 tests/test_sd_trace.py               # trace text against scripts/sd-trace.py, page-in size
 python3 tests/test_import_sd_firmware.py     # importer on a synthetic tree
 python3 tests/test_hfs_provider.py "$XNU"    # rd=b2l-sd in the patched root hook
 ```
