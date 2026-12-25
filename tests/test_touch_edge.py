@@ -7,11 +7,11 @@ src = (ROOT / 'xnu-overlay/iokit/Kernel/arm/hid/B2LHID.cpp').read_text()
 m = re.search(r'extern "C" int\nb2l_hid_touch_starts_at_edge\(.*?\n}\n', src, re.S)
 assert m, 'function not found'
 # The driver side: latched on the first sample, sent with every sample, dropped on lift.
-touch = src[src.index('B2LHIDTouch::touch(int finger'):src.index('/* key: 0 power')]
-assert touch.count('b2l_hid_touch_starts_at_edge(') == 1 and re.search(r'if \(!was && down\) \{\n\t\tuint32_t edgeUM = B2L_TOUCH_EDGE_UM;\n\t\tPE_parse_boot_argn\("b2l_touch_edge_um", &edgeUM, sizeof\(edgeUM\)\);\n\t\tfFromEdge\[finger\] =', touch)
+touch = src[src.index('B2LHIDTouch::frame('):src.index('/* key: 0 power')]
+assert touch.count('b2l_hid_touch_starts_at_edge(') == 1 and re.search(r'if \(!was && down\) \{\n\t\t\tuint32_t edgeUM = B2L_TOUCH_EDGE_UM;\n\t\t\tPE_parse_boot_argn\("b2l_touch_edge_um", &edgeUM, sizeof\(edgeUM\)\);\n\t\t\tfFromEdge\[finger\] =', touch)
 assert 'if (fFromEdge[i]) {\n\t\t\tmask |= kIOHIDDigitizerEventFromEdgeTip;' in touch
 assert touch.index('mask |= kIOHIDDigitizerEventFromEdgeTip') < touch.index('kIOHIDEventFieldDigitizerEventMask, mask')
-assert 'if (!down) {\n\t\tfFromEdge[finger] = false;' in touch
+assert 'if (!d) {\n\t\t\tfFromEdge[i] = false;' in touch
 header = (ROOT / 'xnu-overlay/iokit/Kernel/arm/hid/IOHIDEventTypes.h').read_text()
 assert re.search(r'kIOHIDDigitizerEventFromEdgeTip\s*=\s*1<<11', header)
 PROGRAM = '#include <assert.h>\n#include <stdint.h>\n#include <stdio.h>\n' + m.group(0).replace('extern "C" ', '') + r'''

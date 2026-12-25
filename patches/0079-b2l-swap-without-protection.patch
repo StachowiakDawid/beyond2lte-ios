@@ -1,0 +1,33 @@
+--- a/bsd/vm/vm_compressor_backing_file.c
++++ b/bsd/vm/vm_compressor_backing_file.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <pexpert/pexpert.h>
+ #include <stdint.h>
+ #include <sys/fcntl.h>
+ #include <sys/vnode_internal.h>
+@@ -158,6 +159,22 @@
+ 	VATTR_SET(&va, va_dataprotect_class, PROTECTION_CLASS_C);
+ 	error = VNOP_SETATTR(vp, &va, ctx);
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (error == ENOTSUP) {
++		/*
++		 * This board's HFS+ volume has no content protection, so there is no
++		 * class to give the file: it is as open as every other file there.
++		 * Giving up here left an empty, marked file behind and no swap at
++		 * all. b2l_swap=0 brings that back.
++		 */
++		int b2l_swap = 1;
++		PE_parse_boot_argn("b2l_swap", &b2l_swap, sizeof(b2l_swap));
++		if (b2l_swap != 0) {
++			printf("B2L SWAP: file of %llu MiB ready, without a protection class\n", *size >> 20);
++			error = 0;
++		}
++	}
++#endif
+ 	if (error) {
+ 		printf("setattr PROTECTION_CLASS_C for swap file failed: %d\n", error);
+ 		goto done;

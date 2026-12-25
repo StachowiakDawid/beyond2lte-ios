@@ -17,6 +17,7 @@
 #include <pexpert/arm64/boot.h>
 #include <arm64/b2l_diag.h>
 #include "b2l_plan.h"
+#include "b2l_shot.h"
 
 extern "C" {
 int b2l_capture_io(int write, uint64_t off, void *buf, size_t count);
@@ -345,9 +346,57 @@ b2l_plan_start(void)
 /*
  * One shell command from ADB (B2LADB.cpp). Plan steps that drive the UI are
  * accepted as single lines: tap, hold, swipe, key, sleep, settle, frames.
- * Plus: help, uptime, log [BYTES]. Runs on the ADB thread; steps block it.
+ * Plus: help, uptime, log [BYTES], stacks PROCESS, surfaces. Runs on the ADB thread; steps block it.
  */
 static struct b2l_plan *command_plan;
+extern "C" int b2l_task_dump(const char *name);       /* b2l_task_dump.h */
+extern "C" size_t b2l_surface_list(char *out, size_t cap);     /* B2LSurface.cpp */
+
+/* `screen` and `pixels`, for scripts/b2l-ui.py: one small picture is kept until the
+ * next. Commands run one at a time, on the USB thread. */
+static uint8_t *small;
+static size_t small_bytes;
+
+static unsigned long
+number(const char *c, unsigned long none)
+{
+	unsigned long v = 0;
+
+	if (*c < '0' || *c > '9') {
+		return none;
+	}
+	for (; *c >= '0' && *c <= '9' && v < 100000000ul; c++) {
+		v = v * 10 + (unsigned long)(*c - '0');
+	}
+	return v;
+}
+
+static int
+take_screen(uint32_t div, char *out, size_t cap)
+{
+	uint32_t w = 0, h = 0, source = 0, ow = 0, oh = 0;
+	uint8_t *whole = (uint8_t *)IOMallocData(B2L_PLAN_FRAME_BYTES);
+
+	if (small != NULL) {
+		IOFreeData(small, small_bytes);
+		small = NULL;
+		small_bytes = 0;
+	}
+	if (whole == NULL) {
+		return snprintf(out, cap, "no memory\n");
+	}
+	int error = b2l_fb_capture(whole, B2L_PLAN_FRAME_BYTES, &w, &h, &source);
+	size_t bytes = error ? 0 : b2l_shot_size(w, h, div, &ow, &oh);
+	if (bytes != 0 && (small = (uint8_t *)IOMallocData(bytes)) != NULL) {
+		small_bytes = bytes;
+		b2l_shot_shrink(whole, w, div, ow, oh, small);
+	}
+	IOFreeData(whole, B2L_PLAN_FRAME_BYTES);
+	if (small == NULL) {
+		return snprintf(out, cap, "no picture, error %d\n", error);
+	}
+	return snprintf(out, cap, "screen %u %u rgb565 %lu bytes, frames %u\n", ow, oh, (unsigned long)bytes, b2l_fb_frames());
+}
 
 extern "C" size_t
 b2l_plan_command(const char *line, char *out, size_t cap)
@@ -355,6 +404,9 @@ b2l_plan_command(const char *line, char *out, size_t cap)
 	static const char help[] =
 	    "commands: help | uptime | log [bytes] | tap X Y | hold X Y MS | swipe X1 Y1 X2 Y2 MS |\n"
 	    "  key power|volup|voldown|home [MS] | sleep MS | settle QUIET TIMEOUT | frames N TIMEOUT\n"
+	    "stacks PROCESS: where its threads are, into the log\n"
+	    "surfaces: graphics memory by the process that made it\n"
+	    "screen [DIV] | pixels OFFSET: a small picture of the screen (scripts/b2l-ui.py)\n"
 	    "wifi [0-6] | wifi scan | join SSID [PASSPHRASE] | leave | status | netif | ip A/LEN GW [DNS] | ping IP | console (wifi help)\n"
 	    "flashboot [SHA256 | drop]: the image sent with `adb exec-in bootimg < boot.img`, to the card's BOOT\n"
 	    "adb reboot | adb reboot recovery restart the phone\n";
@@ -382,6 +434,21 @@ b2l_plan_command(const char *line, char *out, size_t cap)
 			}
 		}
 		return b2l_log_tail(out, cap, want ? want : 4000);
+	}
+	if (!strncmp(line, "stacks ", 7) && line[7] != 0) {
+		n = b2l_task_dump(line + 7);
+		n = n < 0 ? snprintf(out, cap, "no process %s\n", line + 7) : snprintf(out, cap, "%d threads, see log\n", n);
+		return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1) : 0;
+	}
+	if (!strcmp(line, "surfaces")) {
+		return b2l_surface_list(out, cap);
+	}
+	if (!strncmp(line, "screen", 6) && (line[6] == 0 || line[6] == ' ')) {
+		n = take_screen((uint32_t)number(line[6] ? line + 7 : "", 3), out, cap);
+		return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1) : 0;
+	}
+	if (!strncmp(line, "pixels ", 7)) {     /* raw bytes, for exec-out; none past the end */
+		return b2l_shot_part(small, small_bytes, number(line + 7, small_bytes), (uint8_t *)out, cap);
 	}
 	if (!strncmp(line, "wifi", 4) && (line[4] == 0 || line[4] == ' ')) {
 		return b2l_wifi_command(line, out, cap);

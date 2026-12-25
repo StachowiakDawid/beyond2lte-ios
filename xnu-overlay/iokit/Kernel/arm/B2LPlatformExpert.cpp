@@ -15,6 +15,14 @@
 #include "b2l_platform_uuid.h"
 #include <arm64/b2l_diag.h>
 #include "b2l_card_args.h"
+#include "b2l_rtc.h"
+#include <kern/clock.h>
+#include <machine/machine_routines.h>
+#if __has_include("b2l_build_epoch.h")
+#include "b2l_build_epoch.h"    /* written by scripts/build-kernel.sh */
+#else
+#define B2L_BUILD_EPOCH 0
+#endif
 
 class B2LPlatformExpert : public IODTPlatformExpert {
 	OSDeclareDefaultStructors(B2LPlatformExpert);
@@ -24,6 +32,7 @@ public:
 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
+	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(B2LPlatformExpert, IODTPlatformExpert);
 
@@ -53,6 +62,7 @@ IONetworkStackUserClient::clientClose(void)
 	return kIOReturnSuccess;
 }
 
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" void b2l_power_init(void);
 extern "C" void b2l_usb_start(void);
 extern "C" void b2l_wifi_start(void);
@@ -83,6 +93,108 @@ b2l_card_args_report(void)
 	}
 }
 
+/* launchd loads wifid only when the device tree has one of the nodes its
+ * property list names (_LimitLoadToDeviceTree: wlan, marconi-wifi, ...), and
+ * the loader's tree has none. A plain top-level "wlan" without resources, made
+ * before IODTPlatformExpert::start publishes the top level, so that it gets its
+ * nub like /buttons or /product. HakiosWLANStart finds that nub by its name.
+ * The address goes where MobileGestalt reads it first; it is not logged. */
+static void
+b2l_publish_wlan_node(IOService *root)
+{
+	IORegistryEntry *node = IORegistryEntry::fromPath("/wlan", gIODTPlane);
+	bool made = false;
+
+	if (node == nullptr && (node = OSTypeAlloc(IORegistryEntry)) != nullptr && node->init()) {
+		IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+		OSData *mac = chosen ? OSDynamicCast(OSData, chosen->getProperty("mac-address-wifi0")) : nullptr;
+
+		node->setName("wlan");
+		node->setProperty("name", (void *)(uintptr_t)"wlan", sizeof("wlan"));
+		node->setProperty("compatible", (void *)(uintptr_t)"samsung,brcm-wlan", sizeof("samsung,brcm-wlan"));
+		if (mac != nullptr && mac->getLength() == 6) {
+			node->setProperty("local-mac-address", mac);
+		}
+		made = node->attachToParent(root, gIODTPlane);
+		OSSafeReleaseNULL(chosen);
+	}
+	IOLog("B2L: device tree node wlan %s\n", made ? "added" : node != nullptr ? "present or not attached" : "FAILED");
+	OSSafeReleaseNULL(node);
+}
+
+static uint32_t
+b2l_rtc_sram_read(void *ctx, uint32_t offset)
+{
+	return *(volatile uint32_t *)(((vm_offset_t *)ctx)[0] + offset);
+}
+
+static void
+b2l_rtc_sram_write(void *ctx, uint32_t offset, uint32_t value)
+{
+	*(volatile uint32_t *)(((vm_offset_t *)ctx)[0] + offset) = value;
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+b2l_rtc_mailbox_write(void *ctx, uint32_t offset, uint32_t value)
+{
+	__asm__ volatile ("dsb sy" ::: "memory");
+	*(volatile uint32_t *)(((vm_offset_t *)ctx)[1] + offset) = value;
+}
+
+static void
+b2l_rtc_delay(void *ctx __unused, uint32_t us)
+{
+	IODelay(us);
+}
+
+/* Seconds since 1970 by the PMIC's clock, 0 if it cannot be read. */
+static int64_t
+b2l_rtc_seconds(void)
+{
+	vm_offset_t bases[2] = { ml_io_map(B2L_ACPM_SRAM, B2L_ACPM_SRAM_BYTES), ml_io_map(B2L_ACPM_MAILBOX, B2L_ACPM_MAILBOX_BYTES) };
+	const struct b2l_acpm_io io = { bases, b2l_rtc_sram_read, b2l_rtc_sram_write, b2l_rtc_mailbox_write, b2l_rtc_delay };
+	uint8_t d[B2L_RTC_NREGS] = { 0 };
+
+	if (bases[0] == 0 || bases[1] == 0) {
+		IOLog("B2L RTC: map failed\n");
+		return 0;
+	}
+	int failed = b2l_rtc_read(&io, d);
+	if (failed) {
+		IOLog("B2L RTC: not read, step %d\n", failed);
+		return 0;
+	}
+	int64_t seconds = b2l_rtc_to_epoch(d);
+	IOLog("B2L RTC: PMIC says 20%02u-%02u-%02u %02u:%02u:%02u UTC (%lld)\n", d[6] & 0x7f, d[5] & 0xf, d[4] & 0x1f,
+	    d[2] & 0x1f, d[1] & 0x7f, d[0] & 0x7f, seconds);
+	return seconds;
+}
+
+/*
+ * The calendar at boot: the PMIC's clock, but never before this kernel was built, so that certificates are
+ * valid even when that clock was never set. Read once; later callers get that time plus the time since.
+ * iOS's own corrections are not written back to the PMIC. b2l_rtc=0 leaves the PMIC alone.
+ */
+long
+B2LPlatformExpert::getGMTTimeOfDay(void)
+{
+	static int64_t base;
+	static uint64_t at;
+	uint64_t since = 0;
+
+	if (base == 0) {        /* first from IOKitInitializeTime, before user space and any other caller */
+		int use = 1;
+		PE_parse_boot_argn("b2l_rtc", &use, sizeof(use));
+		int64_t rtc = use ? b2l_rtc_seconds() : 0;
+		at = mach_absolute_time();
+		base = rtc > B2L_BUILD_EPOCH ? rtc : B2L_BUILD_EPOCH;
+		IOLog("B2L RTC: the calendar starts at %lld, from the %s\n", base, base == rtc ? "PMIC" : "kernel's build time");
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - at, &since);
+	return (long)(base + (int64_t)(since / NSEC_PER_SEC));
+}
+
 bool
 B2LPlatformExpert::start(IOService *provider)
 {
@@ -92,6 +204,7 @@ B2LPlatformExpert::start(IOService *provider)
 	b2l_wifi_start();
 	b2l_perf_start();
 	IOLog("B2L: starting device-tree platform expert\n");
+	b2l_publish_wlan_node(provider);
 	if (!IODTPlatformExpert::start(provider)) {
 		return false;
 	}
@@ -114,6 +227,9 @@ B2LPlatformExpert::start(IOService *provider)
     uint32_t sleepDisabled=0;
     if(PE_get_default("sleep-disabled",&sleepDisabled,sizeof(sleepDisabled)) && sleepDisabled)
         IOLog("B2L PM: system sleep disabled until CPU suspend/resume support is available\n");
+
+	/* The time source is getGMTTimeOfDay below: without this the kernel waits 30 s for one, then starts in 1970. */
+	publishResource("IORTC");
 	registerService();
 	IONetworkStack *stack = OSTypeAlloc(IONetworkStack);
 	if (stack != nullptr && stack->init() && stack->attach(this)) {

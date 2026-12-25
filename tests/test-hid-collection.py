@@ -59,6 +59,10 @@ int main(){
  bad=b;bad[24]=3;assert(!IOHIDEvent::withBytes(bad.data(),bad.size()));
  auto*g=digit(65536);c->appendChild(g);g->release();auto nested=encode(p);assert(nested.size()==564&&nativeWalk(nested,3));assert(nested[376+28+12]==2);
  q=IOHIDEvent::withBytes(nested.data(),nested.size());assert(q&&q->_children->getCount()==1);assert(((IOHIDEvent*)q->_children->getObject(0))->_children->getCount()==1);assert(encode(q)==nested);q->release();p->release();
+ // Two fingers: siblings, each with its own header and depth 1.
+ auto*h=digit(1);for(uint32_t i=2;i<4;i++){auto*f=digit(i);h->appendChild(f);f->release();}
+ auto two=encode(h);assert(two.size()==564&&nativeWalk(two,3)&&two[28+12]==0&&two[188+28+12]==1&&two[376+28+12]==1);
+ q=IOHIDEvent::withBytes(two.data(),two.size());assert(q&&q->_children->getCount()==2&&!((IOHIDEvent*)q->_children->getObject(0))->_children);assert(encode(q)==two);q->release();h->release();
  auto*k=new IOHIDEvent;k->initWithType(3);auto keyboard=encode(k);assert(keyboard.size()==60);q=IOHIDEvent::withBytes(keyboard.data(),keyboard.size());assert(q&&encode(q)==keyboard);q->release();k->release();
  puts("Production HID collection: native per-event headers/depth/subtree counts; malformed/0088 framing rejected; nested roundtrip and keyboard unchanged PASS");
 }

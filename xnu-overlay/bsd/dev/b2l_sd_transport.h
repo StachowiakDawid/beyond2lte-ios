@@ -56,4 +56,6 @@ int b2l_sd_transport_init(struct b2l_sd_geometry *out);
 int b2l_sd_transport_read(uint64_t lba, uint32_t blocks, void *out);
 int b2l_sd_transport_write(uint64_t lba, uint32_t blocks, const void *in);
 int b2l_sd_transport_sync(void);
+/* Times a transfer slept or polled again, since boot. */
+uint64_t b2l_sd_transport_waits(void);
 #endif

@@ -6,7 +6,7 @@ a caller's own value wins, the boot argument turns it off, and running out of
 string space leaves the exec untouched rather than failing it. When the GLES
 compositor library is on offer its longer setting is used instead, it is asked
 for only by an exec that will get a setting, and if it does not fit the
-translator's own setting is used.
+translator's own setting is used. b2l_metal=1 leaves backboardd without either.
 """
 from pathlib import Path
 import subprocess, tempfile
@@ -25,11 +25,13 @@ struct image_params {
  char *ip_strings, *ip_endargv, *ip_strendp;
  int ip_argspace, ip_strspace, ip_envc;
 };
-static int boot_arg = -1, ready, add_error, added;
+static int boot_arg = -1, metal_arg = -1, ready, add_error, added;
 static int PE_parse_boot_argn(const char *name, void *value, int size) {
- (void)size; assert(!strcmp(name, "b2l_gpu_ui"));
- if (boot_arg < 0) return 0;
- *(int *)value = boot_arg; return 1;
+ (void)size;
+ int *arg = !strcmp(name, "b2l_gpu_ui") ? &boot_arg : !strcmp(name, "b2l_metal") ? &metal_arg : NULL;
+ assert(arg != NULL);
+ if (*arg < 0) return 0;
+ *(int *)value = *arg; return 1;
 }
 static void b2l_early_trace(const char *format, ...) { (void)format; }
 static int exec_add_user_string(struct image_params *i, const char *s, int seg, int nul) {
@@ -97,6 +99,11 @@ int main(void) {
  assert(!strcmp(i.ip_strendp - sizeof(b2l_gpu_ui_setting), b2l_gpu_ui_setting));
  /* Room for neither. */
  i = setup(bbd, NULL); i.ip_strspace = 10; assert(!b2l_exec_gpu_ui(&i, 8) && !added);
+ /* The Metal plug-in owns the GPU: neither library, nothing asked for. */
+ gles_asked = 0; metal_arg = 1;
+ i = setup(bbd, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added && gles_asked == 0);
+ metal_arg = 0; i = setup(bbd, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && added == 1);
+ metal_arg = 2; i = setup(bbd, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && added == 1); metal_arg = -1;
  puts("PASS");
  return 0;
 }

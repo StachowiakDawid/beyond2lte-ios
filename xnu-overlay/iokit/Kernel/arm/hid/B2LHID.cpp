@@ -13,7 +13,7 @@
  *   B2LHIDTouch    the built-in touch screen (digitizer collections)
  *
  * Hardware drivers feed them through the C entry points b2l_hid_key()
- * and b2l_hid_touch(). Boot-arg b2lhidtest=N (seconds) presses Home
+ * and b2l_hid_touch_frame(). Boot-arg b2lhidtest=N (seconds) presses Home
  * every N seconds, to test the event path without input hardware.
  */
 #include <IOKit/IOLib.h>
@@ -29,6 +29,8 @@
 #include "IOHIDKeys.h"
 #include "IOHIDPrivateKeys.h"
 #include "IOHIDUsageTables.h"
+#include "b2l_tap_wake.h"
+#include "b2l_touch.h"
 
 extern "C" uint64_t mach_absolute_time(void);
 
@@ -355,7 +357,6 @@ OSDefineMetaClassAndStructors(B2LHIDButtons, IOHIDEventService);
  * that distance in micrometres (default 4000); 0 marks nothing. It is read
  * when a touch begins, so a test plan's bootarg step can change it.
  */
-#define B2L_TOUCH_FINGERS 10
 #define B2L_TOUCH_WIDTH_MM  68
 #define B2L_TOUCH_HEIGHT_MM 151
 #define B2L_TOUCH_EDGE_UM   4000
@@ -382,7 +383,7 @@ class B2LHIDTouch : public IOHIDEventService {
 	OSDeclareDefaultStructors(B2LHIDTouch);
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-	void touch(int finger, bool down, int x, int y);
+	void frame(const struct b2l_touch_sample *samples, unsigned count);
 protected:
 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Digitizer; }
 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
@@ -452,6 +453,9 @@ B2LHIDTouch::start(IOService *provider)
 	setProperty("DisplayIntegrated", kOSBooleanTrue);
 	setProperty("SurfaceWidth", (unsigned long long)(B2L_TOUCH_WIDTH_MM << 16), 32);	/* mm, 16.16 */
 	setProperty("SurfaceHeight", (unsigned long long)(B2L_TOUCH_HEIGHT_MM << 16), 32);
+	/* An event grows by 188 bytes with each finger; the usual 16 KB queue would
+	 * lose lifts when backboardd is late. */
+	setProperty(kIOHIDEventServiceQueueSize, 65536ULL, 32);
 	gB2LTouch = this;
 	registerService();
 	IOLog("B2L HID: touch registered\n");
@@ -459,69 +463,91 @@ B2LHIDTouch::start(IOService *provider)
 }
 
 void
-B2LHIDTouch::touch(int finger, bool down, int x, int y)
+B2LHIDTouch::frame(const struct b2l_touch_sample *samples, unsigned count)
 {
 	uint64_t now = mach_absolute_time();
 	IOHIDEvent *collection;
+	UInt32 masks[B2L_TOUCH_FINGERS] = {};
+	uint32_t changed = 0, began = 0, edges = 0;
 	bool any = false;
-
-	if (finger < 0 || finger >= B2L_TOUCH_FINGERS) {
-		return;
-	}
-	x = x < 0 ? 0 : (x > 4095 ? 4095 : x);
-	y = y < 0 ? 0 : (y > 4095 ? 4095 : y);
-
-	IOLockLock(fLock);
-	bool was = fDown[finger];
-	IOFixed nx = (IOFixed)(((int64_t)x << 16) / 4095);
-	IOFixed ny = (IOFixed)(((int64_t)y << 16) / 4095);
-	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
-	if (was == down && !moved) {
-		IOLockUnlock(fLock);
-		return;
-	}
 
 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
 	if (!collection) {
-		IOLockUnlock(fLock);
 		return;
 	}
 	collection->setIntegerValue(kIOHIDEventFieldDigitizerCollection, TRUE);
-	if (!was && down) {
-		uint32_t edgeUM = B2L_TOUCH_EDGE_UM;
-		PE_parse_boot_argn("b2l_touch_edge_um", &edgeUM, sizeof(edgeUM));
-		fFromEdge[finger] = b2l_hid_touch_starts_at_edge(x, y, edgeUM,
-		    B2L_TOUCH_WIDTH_MM, B2L_TOUCH_HEIGHT_MM) != 0;
-	}
-	bool fromEdge = fFromEdge[finger];
 
+	IOLockLock(fLock);
+	for (unsigned n = 0; n < count; n++) {
+		unsigned finger = samples[n].finger;
+		bool down = samples[n].down;
+		if (finger >= B2L_TOUCH_FINGERS || (changed & (1u << finger))) {
+			continue;
+		}
+		int x = samples[n].x < 0 ? 0 : (samples[n].x > 4095 ? 4095 : samples[n].x);
+		int y = samples[n].y < 0 ? 0 : (samples[n].y > 4095 ? 4095 : samples[n].y);
+		bool was = fDown[finger];
+		IOFixed nx = (IOFixed)(((int64_t)x << 16) / 4095);
+		IOFixed ny = (IOFixed)(((int64_t)y << 16) / 4095);
+		bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+		if (was == down && !moved) {
+			continue;
+		}
+		if (was != down) {
+			masks[finger] |= kIOHIDDigitizerEventTouch | kIOHIDDigitizerEventRange;
+		}
+		if (moved) {
+			masks[finger] |= kIOHIDDigitizerEventPosition;
+		}
+		if (!was && down) {
+			uint32_t edgeUM = B2L_TOUCH_EDGE_UM;
+			PE_parse_boot_argn("b2l_touch_edge_um", &edgeUM, sizeof(edgeUM));
+			fFromEdge[finger] = b2l_hid_touch_starts_at_edge(x, y, edgeUM,
+			    B2L_TOUCH_WIDTH_MM, B2L_TOUCH_HEIGHT_MM) != 0;
+			masks[finger] |= kIOHIDDigitizerEventIdentity;
+			began |= 1u << finger;
+		}
+		fDown[finger] = down;
+		if (down) {
+			fX[finger] = nx;
+			fY[finger] = ny;
+		}
+		changed |= 1u << finger;
+	}
+	if (!changed) {
+		IOLockUnlock(fLock);
+		collection->release();
+		return;
+	}
+
+	/* A child for each finger that is down or has just gone up. The hand is
+	 * in the middle of those that are down, or where the last ones left. */
 	UInt32 cmask = 0;
+	int64_t sumX = 0, sumY = 0, liftX = 0, liftY = 0;
+	int fingers = 0, lifts = 0;
 	for (int i = 0; i < B2L_TOUCH_FINGERS; i++) {
-		bool d = (i == finger) ? down : fDown[i];
-		if (i != finger && !d) {
+		bool d = fDown[i];
+		if (!d && !(changed & (1u << i))) {
 			continue;
 		}
-		IOFixed fx = (i == finger && down) ? nx : fX[i];
-		IOFixed fy = (i == finger && down) ? ny : fY[i];
-		IOHIDEvent *child = IOHIDEvent::digitizerEvent(now, (UInt32)i + 2, kIOHIDDigitizerTransducerTypeFinger,
-		    d, d ? 1 : 0, fx, fy);
-		if (!child) {
-			continue;
+		if (d) {
+			sumX += fX[i]; sumY += fY[i]; fingers++;
+		} else {
+			liftX += fX[i]; liftY += fY[i]; lifts++;
 		}
-		UInt32 mask = 0;
-		if (i == finger) {
-			if (was != down) {
-				mask |= kIOHIDDigitizerEventTouch | kIOHIDDigitizerEventRange;
-			}
-			if (moved) {
-				mask |= kIOHIDDigitizerEventPosition;
-			}
-			if (!was && down) {
-				mask |= kIOHIDDigitizerEventIdentity;
-			}
-		}
+		any |= d;
+		UInt32 mask = masks[i];
 		if (fFromEdge[i]) {
 			mask |= kIOHIDDigitizerEventFromEdgeTip;   /* on every sample, the lift included */
+			edges |= 1u << i;
+		}
+		if (!d) {
+			fFromEdge[i] = false;
+		}
+		IOHIDEvent *child = IOHIDEvent::digitizerEvent(now, (UInt32)i + 2, kIOHIDDigitizerTransducerTypeFinger,
+		    d, d ? 1 : 0, fX[i], fY[i]);
+		if (!child) {
+			continue;
 		}
 		child->setIntegerValue(kIOHIDEventFieldDigitizerIndex, i);
 		child->setIntegerValue(kIOHIDEventFieldDigitizerIdentity, i + 2);
@@ -530,28 +556,23 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 		collection->appendChild(child);
 		child->release();
 		cmask |= mask;
-		any |= d;
 	}
-	fDown[finger] = down;
-	if (!down) {
-		fFromEdge[finger] = false;
-	}
-	if (down) {
-		fX[finger] = nx;
-		fY[finger] = ny;
-	}
-	collection->setFixedValue(kIOHIDEventFieldDigitizerX, nx);
-	collection->setFixedValue(kIOHIDEventFieldDigitizerY, ny);
+	collection->setFixedValue(kIOHIDEventFieldDigitizerX, (IOFixed)(any ? sumX / fingers : liftX / lifts));
+	collection->setFixedValue(kIOHIDEventFieldDigitizerY, (IOFixed)(any ? sumY / fingers : liftY / lifts));
 	collection->setIntegerValue(kIOHIDEventFieldDigitizerRange, any);
 	collection->setIntegerValue(kIOHIDEventFieldDigitizerTouch, any);
 	collection->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, cmask);
 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
 	IOLockUnlock(fLock);
 
-	if (was != down) {
-		uint64_t ns=0;absolutetime_to_nanoseconds(now,&ns);
-		IOLog("B2L HID: touch %d %s at %d,%d%s t_us=%llu\n", finger, down ? "down" : "up", x, y,
-		    fromEdge ? " edge" : "", ns/1000);
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(now, &ns);
+	for (unsigned n = 0; n < count; n++) {
+		unsigned finger = samples[n].finger;
+		if (finger < B2L_TOUCH_FINGERS && (masks[finger] & kIOHIDDigitizerEventTouch)) {
+			IOLog("B2L HID: touch %u %s at %d,%d%s t_us=%llu\n", finger, (began & (1u << finger)) ? "down" : "up",
+			    samples[n].x, samples[n].y, (edges & (1u << finger)) ? " edge" : "", ns / 1000);
+		}
 	}
 	dispatchEvent(collection);
 	uint64_t dispatchNS=0;
@@ -607,16 +628,57 @@ b2l_hid_touch_display_y(int y, uint32_t inset, uint32_t rows)
 extern "C" void
 b2l_hid_touch_display(int finger, int down, int x, int y)
 {
-	if (gB2LTouch) {
-		gB2LTouch->touch(finger, down != 0, x, y);
+	struct b2l_touch_sample sample = { (uint8_t)finger, down != 0, x, y };
+
+	if (gB2LTouch && finger >= 0 && finger < B2L_TOUCH_FINGERS) {
+		gB2LTouch->frame(&sample, 1);
 	}
 }
 
+/* The touch controller's samples (B2LInput.cpp, one thread). With the display
+ * off a tap wakes the phone, by the Home press that iOS wakes for; unlike the
+ * side button it cannot turn off a display that has just come on. Boot
+ * argument b2l_tap_wake=0 passes everything on, as before. */
+extern "C" int b2l_fb_display_off(void);
+
 extern "C" void
-b2l_hid_touch(int finger, int down, int x, int y)
+b2l_hid_touch_frame(const struct b2l_touch_sample *samples, unsigned count)
 {
-	y = b2l_hid_touch_display_y(y, gB2LTouchInset, gB2LTouchPanelRows);
-	if (gB2LTouch) {
-		gB2LTouch->touch(finger, down != 0, x, y);
+	static struct b2l_tap_wake taps[B2L_TOUCH_FINGERS];
+	struct b2l_touch_sample pass[B2L_TOUCH_FINGERS];
+	uint32_t enabled = 1;
+	unsigned passed = 0;
+	bool wake = false;
+	uint64_t ns;
+
+	PE_parse_boot_argn("b2l_tap_wake", &enabled, sizeof(enabled));
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	for (unsigned n = 0; n < count; n++) {
+		struct b2l_touch_sample s = samples[n];
+		if (s.finger >= B2L_TOUCH_FINGERS) {
+			continue;
+		}
+		switch (b2l_tap_wake_finger(taps, B2L_TOUCH_FINGERS, s.finger, enabled && b2l_fb_display_off(), s.down, s.x, s.y, ns / 1000)) {
+		case B2L_TAP_SWALLOW:
+			break;
+		case B2L_TAP_WAKE:
+			wake = true;
+			break;
+		case B2L_TAP_PASS:
+			s.y = b2l_hid_touch_display_y(s.y, gB2LTouchInset, gB2LTouchPanelRows);
+			if (passed < B2L_TOUCH_FINGERS) {
+				pass[passed++] = s;
+			}
+			break;
+		}
+	}
+	if (passed && gB2LTouch) {
+		gB2LTouch->frame(pass, passed);
+	}
+	if (wake) {
+		IOLog("B2L HID: tap with the display off: waking\n");
+		b2l_hid_key(3, 1);
+		IOSleep(40);
+		b2l_hid_key(3, 0);
 	}
 }

@@ -16,6 +16,8 @@ export B2L_DEPSROOT
 python3 "$repo_root/scripts/stage-libpthread.py" "$xnu_path"
 python3 "$repo_root/scripts/stage-bearssl.py" "$xnu_path"
 python3 "$repo_root/scripts/stage-hfs.py" "$xnu_path"
+# The calendar never starts before this (B2LPlatformExpert.cpp).
+printf '#define B2L_BUILD_EPOCH %s\n' "${SOURCE_DATE_EPOCH:-$(date +%s)}" > "$xnu_path/iokit/Kernel/arm/b2l_build_epoch.h"
 cd "$xnu_path"
 exec make SDKROOT=macosx KDKROOT="$KDKROOT" \
   TARGET_CONFIGS='DEVELOPMENT ARM64 B2L' \

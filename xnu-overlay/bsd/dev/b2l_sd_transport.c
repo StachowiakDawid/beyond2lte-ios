@@ -9,9 +9,11 @@
  * in loader-owned contiguous RAM, after a self-test against programmed I/O
  * that also picks how the engine is run (B2L_SD_DMA_* in b2l_sd_protocol.h);
  * programmed I/O remains the fallback (boot argument b2l_sd_dma=0: PIO only,
- * 2: DMA for reads only). See b2l_sd_protocol.h for the data path. */
+ * 2: DMA for reads only). A DMA read sleeps while the card sends, then asks
+ * every 20 us (b2l_sd_sleep=0: asks all the time, as writes do). See b2l_sd_protocol.h for the data path. */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <sys/param.h>
+#include <arm64/b2l_retained.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <kern/locks.h>
@@ -58,16 +60,28 @@ static struct {
     unsigned dma_failures;
     struct b2l_sd_firmware_report report;
     int has_report;
+    uint64_t waits;
 } host;
 
 static uint32_t native_read(void *unused,uint32_t offset)
-{ (void)unused; return *(volatile uint32_t *)(host.base+offset); }
+{
+    (void)unused; b2l_ret_enter(B2L_RET_SD,offset);
+    uint32_t v=*(volatile uint32_t *)(host.base+offset); b2l_ret_leave(B2L_RET_SD); return v;
+}
 static void native_write(void *unused,uint32_t offset,uint32_t value)
-{ (void)unused; *(volatile uint32_t *)(host.base+offset)=value; __builtin_arm_dsb(0xf); }
+{
+    (void)unused; b2l_ret_enter(B2L_RET_SD,offset|1ull<<40);
+    *(volatile uint32_t *)(host.base+offset)=value; __builtin_arm_dsb(0xf); b2l_ret_leave(B2L_RET_SD);
+}
 static uint64_t native_clock(void *unused)
 { (void)unused;return mach_absolute_time(); }
+/* Not a spin: with no idle latency set (this port sets none) delay() blocks
+ * the thread and arms a timer however short the time is, so every pause is a
+ * wake-up and two context switches. */
 static void native_pause(void *unused)
-{ (void)unused;delay(1); }
+{ (void)unused;host.waits++;delay(1); }
+static void native_sleep(void *unused,uint64_t ticks)
+{ (void)unused;host.waits++;clock_delay_until(mach_absolute_time()+ticks); }
 static void native_clean(void *unused,void *va,size_t bytes)
 { (void)unused; CleanPoC_DcacheRegion((vm_offset_t)va,bytes); __builtin_arm_dsb(0xf); }
 static void native_flush(void *unused,void *va,size_t bytes)
@@ -268,6 +282,19 @@ int b2l_sd_transport_init(struct b2l_sd_geometry *out)
     error=transfer(0,0,1,probe);
     if(!error)error=transfer(0,handoff.block_count-1,1,probe);
     if(error || host.poisoned) { if(!error)error=EIO;goto done; }
+    {
+        int on=1;
+        (void)PE_parse_boot_argn("b2l_sd_sleep",&on,sizeof(on));
+        if(on) {
+            /* 512 bytes on four lines: 1024 clocks. An unknown clock leaves
+             * out the first sleep; fewer lines only make it too short. */
+            uint32_t hz=host.has_report?host.report.card_clock_hz:0;
+            if(hz>=1000000)nanoseconds_to_absolutetime(1024ULL*NSEC_PER_SEC/hz,&host.io.block_ticks);
+            nanoseconds_to_absolutetime(20ULL*NSEC_PER_USEC,&host.io.poll_ticks);
+            host.io.sleep=native_sleep;
+        }
+        printf("B2L SD: DMA reads %s\n",on?"sleep while the card sends":"poll all the time (b2l_sd_sleep=0)");
+    }
     dma_setup();
     if(host.poisoned) { error=EIO;goto done; }
     {
@@ -287,6 +314,8 @@ done:
     lck_mtx_unlock(&b2l_sd_mutex);
     return error;
 }
+uint64_t b2l_sd_transport_waits(void)
+{ return __atomic_load_n(&host.waits,__ATOMIC_RELAXED); }
 int b2l_sd_transport_read(uint64_t lba,uint32_t blocks,void *out)
 {
     int error;

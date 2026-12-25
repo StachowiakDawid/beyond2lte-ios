@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Original minimal iOS 26 no-passcode development state service.
- * These are state queries, not a keybag serialization or crypto implementation.
+ * State queries, and key "wrapping" (selectors 10 and 11, from ios-b1lte's B1L-0206) that hides nothing:
+ * there is no SEP here, so whoever can read the disk can read the keychain.
  */
 #include "b2l_aks_core.h"
 
@@ -46,7 +47,8 @@ enum b2l_aks_result b2l_aks_dispatch(struct b2l_aks_client *s,
     case 35: /* aks_get_device_state_extended: same DER transport. */
         if(c->scalar_input_count!=1||c->scalar_output_capacity||c->structure_input_size)
             return B2L_AKS_BAD_ARGUMENT;
-        if(!system_handle(c->scalar_input[0]))return B2L_AKS_NOT_FOUND;
+        /* B1L-0208: any bag gets the same no-passcode answer (ios-pipa 0055 does the same); the
+         * user/session bag handles iOS passes here were refused 60 times a boot with NOT_FOUND. */
         {
             /* Native SBF maps sls=3 to Disabled (no passcode). Its decoder
              * initializes omitted optional fields to zero. Report only the
@@ -66,8 +68,34 @@ enum b2l_aks_result b2l_aks_dispatch(struct b2l_aks_client *s,
         if(!system_handle(c->scalar_input[0]))return B2L_AKS_NOT_FOUND;
         /* locked bits clear, unlocked-since-boot bit set (no passcode). */
         r->scalars[0]=4;r->scalar_count=1;return B2L_AKS_SUCCESS;
+    case 10: /* wrap a keychain item key: scalars {handle, class}, struct = key */
+    case 11: /* unwrap: struct = wrapped key */
+    {
+        /* No SEP: the "wrap" is a mark + the class + the key mixed with a fixed pattern, 8 bytes
+         * longer like RFC 3394, stable across boots so the keychain (Wi-Fi password) reads back.
+         * Same scheme as ios-pipa 0134 / HackiOS MiniAppleKeyStore. It protects nothing. */
+        static const uint8_t mark[4]={'B','2','w','r'};
+        const uint8_t *in=(const uint8_t *)c->structure_input;
+        size_t n=c->structure_input_size,i;
+        if(c->selector==10){
+            if(c->scalar_input_count<2||!n||n>64)return B2L_AKS_BAD_ARGUMENT;
+            if(c->structure_output_capacity<n+8)return B2L_AKS_NO_SPACE;
+            for(i=0;i<4;i++)r->structure[i]=mark[i];
+            r->structure[4]=(uint8_t)c->scalar_input[1];
+            for(i=0;i<n;i++)r->structure[8+i]=(uint8_t)(in[i]^(uint8_t)(0x5a+37*i));
+            r->structure_size=n+8;
+            if(c->scalar_output_capacity>=1){r->scalars[0]=c->scalar_input[1];r->scalar_count=1;}
+            return B2L_AKS_SUCCESS;
+        }
+        if(n<=8||n>72||in[0]!=mark[0]||in[1]!=mark[1]||in[2]!=mark[2]||in[3]!=mark[3])
+            return B2L_AKS_BAD_ARGUMENT;
+        if(c->structure_output_capacity<n-8)return B2L_AKS_NO_SPACE;
+        for(i=0;i<n-8;i++)r->structure[i]=(uint8_t)(in[8+i]^(uint8_t)(0x5a+37*i));
+        r->structure_size=n-8;
+        return B2L_AKS_SUCCESS;
+    }
     default:
-        /* Includes create/load/save/wrap/unwrap and unproved state selectors. */
+        /* Includes create/load/save and unproved state selectors. */
         return B2L_AKS_UNSUPPORTED;
     }
 }

@@ -8,13 +8,14 @@
  *   record +0x98 swap id, +0x9c surface IDs, +0xac source rects,
  *   +0x10c destination rects, +0x14c updated-layer mask, +0x150 disabled-layer mask (four layers).
  *   6 wait; 7 display id; 8 dimensions; 12 display power (0 off, 1 on;
- *   honoured only with b2l_fb_blank=1); 18 main; 28 dot pitch;
+ *   b2l_fb_blank=0 refuses it); 18 main; 28 dot pitch;
  *   72 notification control. Unsupported selectors return Unsupported.
  *
  * BGRA layers are copied without resizing, inside SwapEnd: each layer is
  * compared with a cached shadow of the panel and only the changed span of
  * each row, widened to 64-byte boundaries, is written to the uncached panel
- * memory. A 60 Hz software timer supplies
+ * memory. With b2l_scanout=1 a frame in one of backboardd's display blocks
+ * (B2LSurface.cpp) is not copied: the display is told to read it there. A 60 Hz software timer supplies
  * notification type 5, not hardware scanout synchronization. After the first
  * accepted copy only console drawing is suppressed; persistent logging and
  * panic drawing remain active. GPU acceleration is not provided.
@@ -22,6 +23,8 @@
 #include "B2LSurface.h"
 #include "B2LBlit.h"
 #include "b2l_decon_dump.h"
+#include "b2l_scanout.h"
+#include <arm64/b2l_retained.h>
 extern "C" void b2l_hid_set_display_inset(uint32_t inset_rows, uint32_t panel_rows);
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
@@ -125,28 +128,40 @@ public:
 	uint8_t      *fShadow;          /* cached copy of what the panel shows */
 	bool          fShadowValid;     /* set once a copy covered the whole panel */
 
-	/* Display off without panel power control (b2l_fb_blank=1): the presented
-	 * area is written black, which an OLED does not light, and frames go to
-	 * the shadow only until iOS turns the display on again. The boot argument
-	 * is read at each request, so a test plan's bootarg step can set it; it
-	 * is off by default until a device run has confirmed selector 12 here. */
+	/* Display off without panel power control: the presented area is written
+	 * black, which an OLED does not light, and frames go to the shadow only
+	 * until iOS turns the display on again. On by default since boot 29
+	 * showed iOS sending 0 when its idle timer ends and 1 on a wake: with the
+	 * request refused the last picture stayed lit while iOS ignored every
+	 * touch, which looked like a hang. b2l_fb_blank=0 refuses it again; the
+	 * argument is read at each request, so a test plan can set it. */
 	bool          fDark;            /* guarded by fLock; changed only by the copier's owner */
 	uint8_t      *fDarkRow;         /* one presented row of opaque black */
 	uint32_t      fPowerLogs;
+	bool          fAskedOff;        /* iOS's last request was "off", honoured or not */
 	bool displayPower(bool on);
 
-	/* Scanout straight from a surface: DECON_F window 5, DMA channel 0, as the
-	 * boot chain set them up for the panel memory (0147 dump). */
+	/* The display reads backboardd's picture where it lies (b2l_scanout.h).
+	 * fFlipLock comes before fLock. The surface that left the screen is held
+	 * in b2l_fb_leaving until the display has begun with the next picture;
+	 * who wants to draw in it waits for that (b2l_fb_let_go). A display that
+	 * does not follow within 100 ms ends this until the next boot. */
 	IOMemoryMap  *fDeconMap, *fDmaMap;
 	volatile uint32_t *fDecon, *fDma;
-	bool          fScanout;         /* b2l_scanout, default on */
-	bool          fFlipped;         /* the channel points at a surface, not the panel */
-	B2LSurface   *fShown[2];        /* the surface on screen and the one before it */
-	uint32_t      fPerfFlips, fPerfFallbacks;
-	uint64_t      fPerfFlipTicks, fPerfCleanTicks;
+	struct b2l_scanout fOut;
+	IOLock       *fFlipLock;
+	bool          fScanout;         /* b2l_scanout=1, and nothing has gone wrong */
+	bool          fChecked;         /* the display was found as the boot chain leaves it */
+	bool          fPending;         /* asked for, not yet seen to be taken */
+	bool          fFlipped;         /* the display reads fShown, not the panel memory */
+	B2LSurface   *fShown;
+	uint32_t      fPerfFlips, fPerfFallbacks, fFlipLogs;
+	uint64_t      fPerfFlipTicks, fPerfCleanTicks, fPerfTakeTicks;
 	bool flipTo(B2LSurface *s, const Layer *l);
 	void pointAtPanel(void);
-	void programChannel(uint32_t base, uint32_t stride_px, uint32_t w, uint32_t h, uint32_t top);
+	bool settleLocked(void);
+	void leaveLocked(B2LSurface *next);
+	bool keepShown(bool panel);
 
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void addClient(IOMobileFramebufferUserClient *client);
@@ -160,12 +175,33 @@ public:
 OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
 
 static AppleCLCD *gB2LFB;
+B2LSurface *volatile b2l_fb_leaving;
+
+/* A panic draws in the panel memory; have the display read that again. No locks. */
+static void
+b2l_fb_panic(void)
+{
+	AppleCLCD *fb = gB2LFB;
+
+	if (fb != NULL && fb->fFlipped) {
+		b2l_ret_enter(B2L_RET_DISPLAY, 1);
+		b2l_scanout_point(&fb->fOut, fb->fOut.panel, fb->fOut.panel_px);
+		b2l_ret_leave(B2L_RET_DISPLAY);
+	}
+}
 
 /* Frames presented so far; test plans wait for this to start and to settle. */
 extern "C" uint32_t
 b2l_fb_frames(void)
 {
 	return gB2LFB ? __atomic_load_n(&gB2LFB->fFrames, __ATOMIC_RELAXED) : 0;
+}
+
+/* Whether iOS has the display off: a tap then wakes it (hid/B2LHID.cpp). */
+extern "C" int
+b2l_fb_display_off(void)
+{
+	return gB2LFB != NULL && __atomic_load_n(&gB2LFB->fAskedOff, __ATOMIC_ACQUIRE);
 }
 
 /* Presented display size once iOS has drawn its first frame; else EAGAIN. */
@@ -211,8 +247,8 @@ b2l_fb_capture(void *dst, size_t capacity, uint32_t *width, uint32_t *height, ui
 		IOLockSleep(fb->fLock, &fb->fBusy, THREAD_UNINT);
 	}
 	fb->fBusy = true;
-	if (fb->fFlipped && fb->fShown[0] != NULL) {
-		s = fb->fShown[0];
+	if (fb->fFlipped && fb->fShown != NULL) {
+		s = fb->fShown;
 		s->retain();
 	}
 	IOLockUnlock(fb->fLock);
@@ -337,9 +373,19 @@ AppleCLCD::start(IOService *provider)
 	OSSafeReleaseNULL(regs);
 	fDecon = fDeconMap ? (volatile uint32_t *)fDeconMap->getVirtualAddress() : NULL;
 	fDma = fDmaMap ? (volatile uint32_t *)fDmaMap->getVirtualAddress() : NULL;
-	int scanout = 0;   /* 0160: off until the panel is seen to follow flips */
+	int scanout = 0;
 	PE_parse_boot_argn("b2l_scanout", &scanout, sizeof(scanout));
-	fScanout = scanout && fDecon != NULL && fDma != NULL;
+	fOut.decon = fDecon;
+	fOut.dma = fDma;
+	fOut.panel = (uint32_t)fPhys;
+	fOut.panel_px = fRowBytes / 4;
+	fOut.rows = fHeight + fTopInset;
+	fFlipLock = IOLockAlloc();
+	fScanout = scanout && fDecon != NULL && fDma != NULL && fFlipLock != NULL && fShadow != NULL && !(fPhys >> 32);
+	if (fScanout) {
+		b2l_surface_scanout_reserve(fWidth, fHeight, fTopInset);
+		b2l_early_panic_hook = b2l_fb_panic;
+	}
 	IOLog("B2L FB: scanout from surfaces %s\n", fScanout ? "on" : "off");
 	int dump = 1;
 	PE_parse_boot_argn("b2l_decon_dump", &dump, sizeof(dump));
@@ -361,7 +407,33 @@ AppleCLCD::start(IOService *provider)
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+	/* Tables, as on Apple's devices: VideoToolbox (FigGetAlignmentForIOSurfaceOutputToDisplayService) looks into both
+	 * without checking what they are, and a number there ended mediaplaybackd at the first video. */
+	static const char *const kAlignment[2][2] = {
+		{ "DisplayPipePlaneBaseAlignment", "PlaneBaseAlignmentLinear" },
+		{ "DisplayPipeStrideRequirements", "StrideLinearHorizontal" },
+	};
+	for (unsigned i = 0; i < 2; i++) {
+		OSDictionary *table = OSDictionary::withCapacity(1);
+		OSNumber *bytes = OSNumber::withNumber(64ULL, 32);
+		if (table != NULL && bytes != NULL && table->setObject(kAlignment[i][1], bytes)) {
+			setProperty(kAlignment[i][0], table);
+		}
+		OSSafeReleaseNULL(bytes);
+		OSSafeReleaseNULL(table);
+	}
+	/* One picture and nothing on top of it. Without this table QuartzCore takes several layers and YUV planes for
+	 * granted (AppleDisplay::update_display_limits) and hands a video over as a layer of its own, in a format SwapEnd
+	 * cannot show: the film stayed black. With one layer it draws everything into the picture on the GPU. */
+	OSDictionary *layers = OSDictionary::withCapacity(2);
+	OSNumber *one = OSNumber::withNumber(1ULL, 32), *zero = OSNumber::withNumber(0ULL, 32);
+	if (layers != NULL && one != NULL && zero != NULL && layers->setObject("MaxNumLayers", one) &&
+	    layers->setObject("FullFrameRequired", zero)) {
+		setProperty("IOMFBNumLayers", layers);
+	}
+	OSSafeReleaseNULL(zero);
+	OSSafeReleaseNULL(one);
+	OSSafeReleaseNULL(layers);
 	registerService();
 	IOLog("B2L FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
@@ -389,15 +461,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		fb->fPerfReports++;
 		uint64_t wait_ns;
 		absolutetime_to_nanoseconds(fb->fPerfWaitTicks, &wait_ns);
-		uint64_t flip_ns = 0, clean_ns = 0;
+		uint64_t flip_ns = 0, clean_ns = 0, take_ns = 0;
 		absolutetime_to_nanoseconds(fb->fPerfFlipTicks, &flip_ns);
 		absolutetime_to_nanoseconds(fb->fPerfCleanTicks, &clean_ns);
-		IOLog("B2L FB PERF: vsync=%llu swaps=%u copies=%u full=%u kpix=%llu written_kb=%llu copy_ms=%llu max_copy_us=%llu waits=%u wait_ms=%llu flips=%u flip_ms=%llu clean_ms=%llu fallbacks=%u\n",
+		absolutetime_to_nanoseconds(fb->fPerfTakeTicks, &take_ns);
+		IOLog("B2L FB PERF: vsync=%llu swaps=%u copies=%u full=%u kpix=%llu written_kb=%llu copy_ms=%llu max_copy_us=%llu waits=%u wait_ms=%llu flips=%u flip_ms=%llu clean_ms=%llu fallbacks=%u take_ms=%llu\n",
 		    count, fb->fPerfSwaps, fb->fPerfCopies, fb->fPerfFull, fb->fPerfPixels / 1000,
 		    fb->fPerfWritten / 1024, total_ns / 1000000, max_ns / 1000, fb->fPerfWaits, wait_ns / 1000000,
-		    fb->fPerfFlips, flip_ns / 1000000, clean_ns / 1000000, fb->fPerfFallbacks);
+		    fb->fPerfFlips, flip_ns / 1000000, clean_ns / 1000000, fb->fPerfFallbacks, take_ns / 1000000);
 		fb->fPerfFlips = fb->fPerfFallbacks = 0;
-		fb->fPerfFlipTicks = fb->fPerfCleanTicks = 0;
+		fb->fPerfFlipTicks = fb->fPerfCleanTicks = fb->fPerfTakeTicks = 0;
 		fb->fPerfSwaps = fb->fPerfCopies = fb->fPerfFull = fb->fPerfWaits = 0;
 		fb->fPerfPixels = fb->fPerfTicks = fb->fPerfMaxTicks = fb->fPerfWritten = fb->fPerfWaitTicks = 0;
 	}
@@ -593,80 +666,162 @@ AppleCLCD::deconDump(void)
 	b2l_diag_record("B2L DECON: dump done\n");
 }
 
-/*
- * Point DMA channel 0 and window 5 at a frame. SRC_SIZE is the whole frame in
- * pixels, IMG_SIZE the part shown, both height in the high half; the window's
- * start and end are panel coordinates. SHADOW_REG_UPDATE_REQ for window 5 makes
- * the hardware take all of it at the next frame trigger, as Samsung's driver does.
- */
-void
-AppleCLCD::programChannel(uint32_t base, uint32_t stride_px, uint32_t w, uint32_t h, uint32_t top)
+/* Wait until the display reads what it was last given; then nothing reads the
+ * surface before that any more. fFlipLock held. False: it does not follow. */
+bool
+AppleCLCD::settleLocked(void)
 {
-	volatile uint32_t *dma = fDma + 0x1000 / 4, *win = fDecon + 0x1000 / 4 + 5 * 0x30 / 4;
-
-	dma[0x14 / 4] = 0;
-	dma[0x10 / 4] = (h << 16) | stride_px;
-	dma[0x18 / 4] = (h << 16) | w;
-	dma[0x40 / 4] = base;
-	win[0x8 / 4] = top << 16;
-	win[0xc / 4] = ((top + h - 1) << 16) | (w - 1);
-	__asm__ volatile("dsb sy":::"memory");
-	fDecon[0x60 / 4] = 1u << 5;
-	__asm__ volatile("dsb sy":::"memory");
+	if (!fPending) {
+		return true;
+	}
+	uint64_t start = mach_absolute_time(), waited = 0;
+	bool taken;
+	b2l_ret_enter(B2L_RET_DISPLAY, 2);
+	while (!(taken = b2l_scanout_taken(&fOut)) && waited < 100 * NSEC_PER_MSEC) {
+		IOSleepWithLeeway(1, 0);
+		absolutetime_to_nanoseconds(mach_absolute_time() - start, &waited);
+	}
+	b2l_ret_leave(B2L_RET_DISPLAY);
+	fPerfTakeTicks += mach_absolute_time() - start;
+	fPending = false;
+	if (!taken || fFlipLogs < 8) {
+		fFlipLogs++;
+		b2l_diag_record("B2L FB: display %s 0x%x after %llu us (request 0x%x, reads 0x%x)\n",
+		    taken ? "took" : "DID NOT TAKE", fOut.want, waited / 1000, fDecon[B2L_SCANOUT_REQ], fDma[B2L_SCANOUT_BASE_NOW]);
+	}
+	if (!taken) {
+		fScanout = false;       /* the next frame is copied, and points the display back */
+		b2l_diag_record("B2L FB: scanout from surfaces off until the next boot\n");
+	}
+	B2LSurface *gone = b2l_fb_leaving;
+	b2l_fb_leaving = NULL;
+	if (gone != NULL) {
+		__atomic_store_n(&gone->leaving, 0, __ATOMIC_RELEASE);
+		gone->release();
+	}
+	return taken;
 }
 
+/* The display was just pointed at next (NULL: the panel memory). fFlipLock held, nothing pending. */
+void
+AppleCLCD::leaveLocked(B2LSurface *next)
+{
+	if (next != NULL) {
+		next->retain();
+	}
+	IOLockLock(fLock);      /* b2l_fb_capture reads both */
+	B2LSurface *old = fShown;
+	fShown = next;
+	fFlipped = next != NULL;
+	IOLockUnlock(fLock);
+	fPending = true;
+	if (old != NULL) {
+		__atomic_store_n(&old->leaving, 1, __ATOMIC_RELEASE);
+		b2l_fb_leaving = old;   /* with the reference fShown had */
+	}
+}
+
+/* Before drawing in s: wait until the display has turned to the next picture. */
+void
+b2l_fb_let_go(B2LSurface *s)
+{
+	AppleCLCD *fb = gB2LFB;
+
+	if (fb == NULL || fb->fFlipLock == NULL || !__atomic_load_n(&s->leaving, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	IOLockLock(fb->fFlipLock);
+	if (b2l_fb_leaving == s) {
+		fb->settleLocked();
+	}
+	IOLockUnlock(fb->fFlipLock);
+}
+
+/* Back to the panel memory, which already holds the picture. */
 void
 AppleCLCD::pointAtPanel(void)
 {
 	if (!fFlipped) {
 		return;
 	}
-	programChannel((uint32_t)fPhys, fRowBytes / 4, fWidth, fHeight, 0);
-	IOLockLock(fLock);
-	fFlipped = false;
-	IOLockUnlock(fLock);
-	fShadowValid = false;   /* the panel memory is stale: the next copy fills it */
+	IOLockLock(fFlipLock);
+	settleLocked();
+	b2l_ret_enter(B2L_RET_DISPLAY, 1);
+	b2l_scanout_point(&fOut, fOut.panel, fOut.panel_px);
+	b2l_ret_leave(B2L_RET_DISPLAY);
+	leaveLocked(NULL);
+	IOLockUnlock(fFlipLock);
 	fPerfFallbacks++;
 }
 
 /*
- * Show a surface without copying it. It must be the whole panel area in BGRA
- * with 4-byte pixels, in contiguous memory under 4 GB (the base register is 32
- * bits). Its cache lines are cleaned first: the CPU drew into cached memory and
- * the controller reads DRAM. The surface stays referenced until two flips later.
+ * Copy the picture on screen into the shadow, and into the panel memory if
+ * asked: the copy path then goes on from it as if it had drawn it itself.
+ */
+bool
+AppleCLCD::keepShown(bool panel)
+{
+	const uint64_t bytes = (uint64_t)fRowBytes * fHeight;
+	B2LSurface *s = fShown;
+
+	if (!fFlipped || s == NULL || fShadow == NULL) {
+		return false;
+	}
+	b2l_blit(fShadow, bytes, fWidth, fHeight, fRowBytes, (const void *)s->kernelAddress(), s->allocSize,
+	    s->width, s->height, s->bytesPerRow, 0, 0, 0, 0, 0, (int32_t)fWidth, (int32_t)fHeight);
+	if (panel) {
+		b2l_blit_panel((void *)fPixels, bytes, fWidth, fHeight, fRowBytes, fShadow, bytes,
+		    fWidth, fHeight, fRowBytes, 0, 0, 0, 0, 0, (int32_t)fWidth, (int32_t)fHeight);
+	}
+	fShadowValid = true;
+	return true;
+}
+
+/*
+ * Show a surface without copying it: one that has a display block and fills
+ * the presented area. The controller reads DRAM, so what the CPU wrote since
+ * the last time is written back first; the GPU writes DRAM itself. Returns at
+ * once; the display changes over at its next frame.
  */
 bool
 AppleCLCD::flipTo(B2LSurface *s, const Layer *l)
 {
-	if (!fScanout || s->memory == NULL || s->pixelFormat != B2L_FB_FORMAT_BGRA || s->bytesPerElement != 4 ||
-	    s->elementWidth != 1 || s->elementHeight != 1 || l->dx != 0 || l->dy != 0 || l->sx != 0 || l->sy != 0 ||
+	if (!fScanout || s->block == 0 || l->dx != 0 || l->dy != 0 || l->sx != 0 || l->sy != 0 ||
 	    (l->w > 0 && l->w != (int32_t)fWidth) || (l->h > 0 && l->h != (int32_t)fHeight) ||
-	    s->width != fWidth || s->height != fHeight || (s->bytesPerRow & 3) || s->bytesPerRow / 4 > 0xffff ||
-	    s->kernelAddress() == 0) {
-		return false;
-	}
-	IOByteCount length = 0;
-	uint64_t bytes = (uint64_t)s->bytesPerRow * s->height;
-	addr64_t pa = s->memory->getPhysicalSegment(s->offset, &length, kIOMemoryMapperNone);
-	if (pa == 0 || length < bytes || pa + bytes > 0x100000000ull || (pa & 63)) {
+	    s->width != fWidth || s->height != fHeight) {
 		return false;
 	}
 	uint64_t start = mach_absolute_time();
-	flush_dcache64((addr64_t)s->kernelAddress() + s->offset, (unsigned)bytes, FALSE);
-	uint64_t cleaned = mach_absolute_time();
-	programChannel((uint32_t)pa, s->bytesPerRow / 4, s->width, s->height, fTopInset);
-	s->retain();
-	IOLockLock(fLock);      /* b2l_fb_capture reads fShown[0] and fFlipped */
-	B2LSurface *gone = fShown[1];
-	fFlipped = true;
-	fShown[1] = fShown[0];
-	fShown[0] = s;
-	IOLockUnlock(fLock);
-	if (gone != NULL) {
-		gone->release();
+	IOLockLock(fFlipLock);
+	if (!fChecked) {
+		fChecked = true;
+		if (!b2l_scanout_ready(&fOut)) {
+			fScanout = false;
+			b2l_diag_record("B2L FB: display not as expected (window 0x%x request 0x%x src 0x%x base 0x%x reads 0x%x); copying\n",
+			    fDecon[B2L_SCANOUT_WIN5], fDecon[B2L_SCANOUT_REQ], fDma[B2L_SCANOUT_SRC], fDma[B2L_SCANOUT_BASE],
+			    fDma[B2L_SCANOUT_BASE_NOW]);
+		}
 	}
+	if (!fScanout || !settleLocked()) {
+		IOLockUnlock(fFlipLock);
+		return false;
+	}
+	uint32_t seed = b2l_surface_current_seed(s);
+	if (!s->displayClean || s->displaySeed != seed) {
+		uint64_t before = mach_absolute_time();
+		flush_dcache64((addr64_t)s->kernelAddress(), (unsigned)(s->bytesPerRow * s->height), FALSE);
+		s->displayClean = true;
+		s->displaySeed = seed;
+		fPerfCleanTicks += mach_absolute_time() - before;
+	}
+	if (s != fShown) {
+		b2l_ret_enter(B2L_RET_DISPLAY, 1);
+		b2l_scanout_point(&fOut, s->scanoutBase, s->bytesPerRow / 4);
+		b2l_ret_leave(B2L_RET_DISPLAY);
+		leaveLocked(s);
+	}
+	IOLockUnlock(fFlipLock);
 	fPerfFlips++;
-	fPerfCleanTicks += cleaned - start;
 	fPerfFlipTicks += mach_absolute_time() - start;
 	return true;
 }
@@ -699,6 +854,9 @@ AppleCLCD::runCopy(void)
 	if (job.count) {
 		__atomic_fetch_add(&fFrames, 1, __ATOMIC_RELAXED);
 	}
+	for (uint32_t i = 0; i < job.count; i++) {
+		b2l_surface_gpu_wait(job.layer[i].s, 100);
+	}
 	if (job.count == 1 && !dark && flipTo(job.layer[0].s, &job.layer[0])) {
 		job.layer[0].s->release();
 		IOLockLock(fLock);
@@ -707,8 +865,10 @@ AppleCLCD::runCopy(void)
 		IOLockUnlock(fLock);
 		return;
 	}
-	if (!dark) {
-		pointAtPanel();         /* a frame the controller cannot take directly: copy it as before */
+	/* A frame the display cannot read where it lies: copy it as before, over
+	 * the picture on screen, and turn the display to it when it is complete. */
+	if (!dark && keepShown(true)) {
+		shadowValid = true;
 	}
 	uint64_t start = mach_absolute_time(), written = 0, pixels = 0;
 	uint32_t copies = 0, full = 0;
@@ -749,7 +909,7 @@ AppleCLCD::runCopy(void)
 				    l->sx, l->sy, l->dx, l->dy, w, h, &n);
 				written += n;
 			} else if (shown) {
-				b2l_blit((void *)fPixels, panelBytes, fWidth, fHeight, fRowBytes,
+				b2l_blit_panel((void *)fPixels, panelBytes, fWidth, fHeight, fRowBytes,
 				    (const void *)src, s->memory->getLength(), s->width, s->height, s->bytesPerRow, s->offset,
 				    l->sx, l->sy, l->dx, l->dy, w, h);
 				if (fShadow != NULL) {
@@ -784,6 +944,9 @@ AppleCLCD::runCopy(void)
 		s->release();
 	}
 	__asm__ volatile("dsb sy":::"memory");
+	if (!dark) {
+		pointAtPanel();
+	}
 	uint64_t ticks = mach_absolute_time() - start;
 
 	IOLockLock(fLock);
@@ -882,13 +1045,13 @@ AppleCLCD::swap(const uint8_t *rec)
 bool
 AppleCLCD::displayPower(bool on)
 {
-	uint32_t enabled = 0;
+	uint32_t enabled = 1;
 	PE_parse_boot_argn("b2l_fb_blank", &enabled, sizeof(enabled));
 	IOLockLock(fLock);
 	bool dark = fDark;
 	IOLockUnlock(fLock);
 	/* A wake is honoured even if the argument has gone: never strand a black panel. */
-	if ((!enabled && !(on && dark)) || fShadow == NULL || fDarkRow == NULL || fScanout) {
+	if ((!enabled && !(on && dark)) || fShadow == NULL || fDarkRow == NULL) {
 		return false;
 	}
 	IOLockLock(fLock);
@@ -907,14 +1070,16 @@ AppleCLCD::displayPower(bool on)
 	}
 	const uint64_t panelBytes = (uint64_t)fRowBytes * fHeight;
 	if (!on) {
+		keepShown(false);
 		for (uint32_t y = 0; y < fHeight; y++) {
 			memmove((uint8_t *)fPixels + (size_t)y * fRowBytes, fDarkRow, (size_t)fWidth * 4);
 		}
 	} else if (restore) {
-		b2l_blit((void *)fPixels, panelBytes, fWidth, fHeight, fRowBytes, fShadow, panelBytes,
+		b2l_blit_panel((void *)fPixels, panelBytes, fWidth, fHeight, fRowBytes, fShadow, panelBytes,
 		    fWidth, fHeight, fRowBytes, 0, 0, 0, 0, 0, (int32_t)fWidth, (int32_t)fHeight);
 	}
 	__asm__ volatile("dsb sy":::"memory");
+	pointAtPanel();
 	IOLockLock(fLock);
 	fDark = !on;
 	fBusy = false;
@@ -1115,6 +1280,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 			b2l_diag_record("B2L FB POWER: pid=%d request=%llu inputs=%u sec=%llu\n", proc_selfpid(),
 			    args->scalarInput[0], args->scalarInputCount, ns / NSEC_PER_SEC);
+		}
+		if (args->scalarInput[0] <= 1) {
+			__atomic_store_n(&fFB->fAskedOff, args->scalarInput[0] == 0, __ATOMIC_RELEASE);
 		}
 		if (args->scalarInput[0] > 1 || !fFB->displayPower(args->scalarInput[0] == 1)) {
 			ret = kIOReturnUnsupported;

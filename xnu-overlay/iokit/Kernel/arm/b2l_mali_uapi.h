@@ -37,8 +37,10 @@ struct b2l_mali_submit {
 /*
  * The buffer-object client: open the B2LMali service with type 1. It is what
  * a Mesa Panfrost driver needs from a kernel (docs/gpu-compositor.md) and it
- * opens only with boot argument b2l_gles=1. It and the drawing client above
- * exclude each other.
+ * opens only with boot argument b2l_gles=1 or b2l_metal=1 (docs/gpu-metal.md).
+ * Any number of processes may open it; each has its own handles and its own GPU
+ * address space. It and
+ * the drawing client above exclude each other.
  *
  * A buffer object is wired, zeroed memory at a GPU address the kernel picks.
  * Map it with IOConnectMapMemory64(connection, handle, ...). An import is an
@@ -89,8 +91,12 @@ struct b2l_mali_bo_info {
 	uint64_t arena_base, arena_bytes;
 	uint64_t memory_limit, heap_backed;
 	uint32_t options;               /* b2l_gles_flags, for the library */
-	uint32_t reserved;
+	uint32_t kernel;                /* B2L_MALI_BO_KERNEL_*; 0 from kernels before it existed */
 };
+
+/* Buffer objects are mapped uncached everywhere: what the CPU writes is in
+ * memory once a barrier has passed, and the library has nothing to clean. */
+#define B2L_MALI_BO_KERNEL_UNCACHED     (1u << 0)
 
 
 #endif /* _B2L_MALI_UAPI_H */

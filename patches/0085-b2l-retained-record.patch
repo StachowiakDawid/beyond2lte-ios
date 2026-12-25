@@ -1,0 +1,84 @@
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -50,6 +50,7 @@
+ 	b2l_cpu_affinity.h \
+ 	b2l_early.h \
+ 	b2l_diag.h \
++	b2l_retained.h \
+ 	b2l_mach_filter.h \
+ 	b2l_log_core.h \
+ 	b2l_persistent_log.h \
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -75,6 +75,9 @@
+ 
+ 
+ #include <libkern/section_keywords.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_retained.h>
++#endif
+ 
+ extern boolean_t        idle_enable;
+ extern uint64_t         wake_abstime;
+@@ -609,6 +612,9 @@
+ #if defined(APPLETYPHOON)
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+ 		typhoon_prepare_for_wfi();
++#endif
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		b2l_ret_idle((unsigned)cpu_data_ptr->cpu_number);
+ #endif
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3053,6 +3053,7 @@
+ 
+ #if defined(B2L)
+ extern void cpu_signal_handler(void);
++#include <arm64/b2l_retained.h>
+ extern uint32_t b2l_irq_ack(void);
+ extern void b2l_irq_eoi(uint32_t iar);
+ extern void b2l_irq_record(unsigned intid);
+@@ -3081,6 +3082,8 @@
+ 	/* GICv2 reserves 1020..1023 as special/spurious acknowledgements. */
+ 	if (intid < 1020) {
+ 		b2l_irq_record(intid);
++		b2l_ret_irq_enter((unsigned)cdp->cpu_number, get_saved_state_pc(state), get_saved_state_lr(state),
++		    get_saved_state_sp(state), get_saved_state_cpsr(state), intid, (uint64_t)current_thread());
+ 		if (intid == B2L_TIMER_INTID) {
+ 			cdp->cpu_decrementer = -1;
+ 			ml_interrupt_masked_debug_start(rtclock_intr, DBG_INTR_TYPE_TIMER);
+@@ -3093,6 +3096,7 @@
+ 			panic("B2L GIC: unexpected unregistered IRQ %u", intid);
+ 		}
+ 		b2l_irq_eoi(iar);
++		b2l_ret_irq_leave((unsigned)cdp->cpu_number);
+ 	}
+ #elif USE_APPLEARMSMP
+ 	PE_handle_ext_interrupt();
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -135,3 +135,4 @@
+ 
+ osfmk/arm64/b2l_log_core.c optional b2l
+ osfmk/arm64/b2l_persistent_log.c optional b2l
++osfmk/arm64/b2l_retained.c optional b2l
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -16,6 +16,7 @@
+ #include <kern/cpu_number.h>
+ extern bool b2l_cpu_signal_ready(unsigned cpu);
+ #include "b2l_gic_target.h"
++#include <arm64/b2l_retained.h>
+ /*
+  * Exynos 9820 exposes the GICv2 non-secure CPU interface.  The architected
+  * virtual timer is PPI 27 and is delivered as IRQ (Group 1), not Apple FIQ.
+@@ -133,6 +134,7 @@
+ 		if (!b2l_gicd || !b2l_gicc) {
+ 			panic("B2L GIC: cannot map controller");
+ 		}
++		b2l_retained_init();
+ 		/* No peripheral drivers exist in the first-boot target.  Mask stale
+ 		 * non-secure firmware SPIs; secure interrupt bits are RAZ/WI here. */
+ 		unsigned banks = (b2l_gic_read(b2l_gicd, 0x004) & 31U) + 1;

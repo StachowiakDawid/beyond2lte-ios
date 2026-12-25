@@ -12,6 +12,11 @@
  *     all a fence needs while jobs run to completion inside the submit call.
  * The caller supplies the storage, allocates and maps the pages, and runs
  * the jobs.
+ *
+ * Several clients (processes) can share one space: each buffer records the
+ * client that made it, and the *_owned calls see only that client's
+ * buffers, so a process can neither name nor run another's. The calls
+ * without an owner are owner 0, the one client of the GLES compositor.
  */
 #ifndef _B2L_MALI_BO_H
 #define _B2L_MALI_BO_H
@@ -51,6 +56,7 @@ struct b2l_bo {
 	uint32_t surface;       /* imports: surface id when imported, for logs */
 	uint64_t last_job;      /* sequence number of the last job that named it */
 	void *object;           /* the caller's: memory descriptor or surface */
+	uint32_t owner;         /* the client that made it (0: the only one) */
 };
 
 #define B2L_BO_RESULTS          64u
@@ -58,7 +64,7 @@ struct b2l_bo {
 struct b2l_bo_space {
 	uint64_t base;
 	uint32_t pages;         /* arena size */
-	uint32_t hint;          /* where the next search starts */
+	uint32_t hint;          /* where the next search for a small one starts */
 	uint64_t *bitmap;       /* pages / 64 words, set = taken */
 	struct b2l_bo *table;   /* capacity entries; handle = index + 1 */
 	uint32_t capacity, live;
@@ -156,25 +162,71 @@ b2l_bo_find_run(const struct b2l_bo_space *s, uint32_t from, uint32_t limit, uin
 	return limit;
 }
 
-/* A page range for `count` pages, or -1. Searches from the hint, then from the
- * start, so an address just freed is not the first one handed out again. */
+/* The last run of `count` free pages in the arena, or s->pages. */
+static inline uint32_t
+b2l_bo_find_run_down(const struct b2l_bo_space *s, uint32_t count)
+{
+	uint32_t page = s->pages, run = 0;
+
+	while (page > 0) {
+		if ((page & 63) == 0) {
+			const uint64_t word = s->bitmap[page / 64 - 1];
+
+			if (word == ~0ull || (word == 0 && run + 64 < count)) {
+				run = word ? 0 : run + 64;
+				page -= 64;
+				continue;
+			}
+		}
+		page--;
+		if (b2l_bo_page_taken(s, page)) {
+			run = 0;
+		} else if (++run == count) {
+			return page;
+		}
+	}
+	return s->pages;
+}
+
+/*
+ * A page range for `count` pages, or -1. Small buffers stay in the first quarter
+ * of the arena, where the search goes on from the last one, so an address just
+ * freed is not the first one handed out again; large ones go as high as they fit.
+ * With one moving search for all, backboardd's 800 small buffers lay spread over
+ * the whole arena and left no 27 MiB in one piece with two thirds of it free
+ * (boot 100).
+ */
+#define B2L_BO_LARGE_PAGES      256u    /* 1 MiB */
+
 static inline int64_t
 b2l_bo_take_pages(struct b2l_bo_space *s, uint32_t count)
 {
+	const uint32_t low = s->pages / 4;
 	uint32_t first;
 
 	if (!count || count > s->pages) {
 		return -1;
 	}
-	first = b2l_bo_find_run(s, s->hint, s->pages, count);
-	if (first == s->pages) {
-		first = b2l_bo_find_run(s, 0, s->pages, count);
+	if (count >= B2L_BO_LARGE_PAGES) {
+		first = b2l_bo_find_run_down(s, count);
 		if (first == s->pages) {
 			return -1;
 		}
+		b2l_bo_mark(s, first, count, 1);
+		return (int64_t)first;
+	}
+	first = b2l_bo_find_run(s, s->hint, low, count);
+	if (first == low) {
+		first = b2l_bo_find_run(s, 0, low, count);
+		if (first == low) {
+			first = b2l_bo_find_run(s, 0, s->pages, count);
+			if (first == s->pages) {
+				return -1;
+			}
+		}
 	}
 	b2l_bo_mark(s, first, count, 1);
-	s->hint = first + count < s->pages ? first + count : 0;
+	s->hint = first + count < low ? first + count : 0;
 	return (int64_t)first;
 }
 
@@ -229,6 +281,7 @@ b2l_bo_reserve(struct b2l_bo_space *s, uint64_t bytes, uint32_t flags, int impor
 	s->table[slot].seed = s->table[slot].cleaned = s->table[slot].surface = 0;
 	s->table[slot].last_job = 0;
 	s->table[slot].object = NULL;
+	s->table[slot].owner = 0;
 	if (import) {
 		s->import_bytes += rounded;
 	} else {
@@ -238,6 +291,43 @@ b2l_bo_reserve(struct b2l_bo_space *s, uint64_t bytes, uint32_t flags, int impor
 	*handle = slot + 1;
 	*out = &s->table[slot];
 	return B2L_BO_OK;
+}
+
+/* A live buffer of this client's, or NULL. */
+static inline struct b2l_bo *
+b2l_bo_lookup_owned(struct b2l_bo_space *s, uint32_t handle, uint32_t owner)
+{
+	struct b2l_bo *bo = b2l_bo_lookup(s, handle);
+
+	return bo != NULL && bo->owner == owner ? bo : NULL;
+}
+
+/* b2l_bo_reserve() for a client of a shared space. */
+static inline int
+b2l_bo_reserve_owned(struct b2l_bo_space *s, uint64_t bytes, uint32_t flags, int import, uint32_t owner,
+    uint32_t *handle, struct b2l_bo **out)
+{
+	int error = b2l_bo_reserve(s, bytes, flags, import, handle, out);
+
+	if (error == B2L_BO_OK) {
+		(*out)->owner = owner;
+	}
+	return error;
+}
+
+/* The next live handle of this client's after `after` (0 to start), or 0:
+ * what a closing client still holds. */
+static inline uint32_t
+b2l_bo_next_owned(const struct b2l_bo_space *s, uint32_t owner, uint32_t after)
+{
+	uint32_t slot;
+
+	for (slot = after; slot < s->capacity; slot++) {
+		if (s->table[slot].va && s->table[slot].owner == owner) {
+			return slot + 1;
+		}
+	}
+	return 0;
 }
 
 /* Give the handle and its address range back. The caller has unmapped it. */
@@ -265,17 +355,24 @@ b2l_bo_release(struct b2l_bo_space *s, uint32_t handle)
  * imported twice keeps its one handle, as a DRM file gives one handle per
  * imported buffer; the first free ends it. */
 static inline uint32_t
-b2l_bo_find_import(const struct b2l_bo_space *s, const void *object)
+b2l_bo_find_import_owned(const struct b2l_bo_space *s, const void *object, uint32_t owner)
 {
 	uint32_t slot;
 
 	for (slot = 0; slot < s->capacity; slot++) {
 		if (s->table[slot].va && (s->table[slot].flags & B2L_BO_IMPORT) &&
-		    s->table[slot].object == object) {
+		    s->table[slot].object == object && s->table[slot].owner == owner) {
 			return slot + 1;
 		}
 	}
 	return 0;
+}
+
+/* Each client has its own handle for a surface it imports. */
+static inline uint32_t
+b2l_bo_find_import(const struct b2l_bo_space *s, const void *object)
+{
+	return b2l_bo_find_import_owned(s, object, 0);
 }
 
 /*
@@ -284,7 +381,8 @@ b2l_bo_find_import(const struct b2l_bo_space *s, const void *object)
  * the buffers named. Anything else would fault on the GPU at best.
  */
 static inline int
-b2l_bo_check_submit(struct b2l_bo_space *s, uint64_t job, const uint32_t *handles, uint32_t count)
+b2l_bo_check_submit_owned(struct b2l_bo_space *s, uint64_t job, const uint32_t *handles, uint32_t count,
+    uint32_t owner)
 {
 	int inside = 0;
 	uint32_t i;
@@ -293,7 +391,7 @@ b2l_bo_check_submit(struct b2l_bo_space *s, uint64_t job, const uint32_t *handle
 		return B2L_BO_E_JOB;
 	}
 	for (i = 0; i < count; i++) {
-		const struct b2l_bo *bo = b2l_bo_lookup(s, handles[i]);
+		const struct b2l_bo *bo = b2l_bo_lookup_owned(s, handles[i], owner);
 
 		if (bo == NULL) {
 			return B2L_BO_E_ARGUMENT;
@@ -303,6 +401,12 @@ b2l_bo_check_submit(struct b2l_bo_space *s, uint64_t job, const uint32_t *handle
 		}
 	}
 	return inside ? B2L_BO_OK : B2L_BO_E_JOB;
+}
+
+static inline int
+b2l_bo_check_submit(struct b2l_bo_space *s, uint64_t job, const uint32_t *handles, uint32_t count)
+{
+	return b2l_bo_check_submit_owned(s, job, handles, count, 0);
 }
 
 /* Sequence number for a job about to run; every buffer it names remembers it. */

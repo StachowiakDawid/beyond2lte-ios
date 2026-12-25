@@ -19,6 +19,7 @@
  * loop); what is written there is that driver's business (b2l_muic.h).
  */
 #include <IOKit/IOService.h>
+#include <arm64/b2l_retained.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -107,8 +108,8 @@ class B2LBattery : public IOService {
 	struct b2l_battery_state last;
 	bool published;
 
-	uint32_t r(unsigned off) { uint32_t v = *(volatile uint32_t *)(i2c + off); __asm__ volatile("dmb oshld" ::: "memory"); return v; }
-	void w(unsigned off, uint32_t v) { *(volatile uint32_t *)(i2c + off) = v; __asm__ volatile("dsb oshst" ::: "memory"); }
+	uint32_t r(unsigned off) { b2l_ret_enter(B2L_RET_BATTERY, off); uint32_t v = *(volatile uint32_t *)(i2c + off); __asm__ volatile("dmb oshld" ::: "memory"); b2l_ret_leave(B2L_RET_BATTERY); return v; }
+	void w(unsigned off, uint32_t v) { b2l_ret_enter(B2L_RET_BATTERY, off | 1ull << 40); *(volatile uint32_t *)(i2c + off) = v; __asm__ volatile("dsb oshst" ::: "memory"); b2l_ret_leave(B2L_RET_BATTERY); }
 	static uint64_t uptimeUS() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000; }
 	static IOMemoryMap *mapPage(uint64_t phys);
 	void quiesce() { w(0x20, 0); w(0x24, r(0x24)); w(0x44, r(0x44) & ~(1u << 31)); w(0, r(0) & ~0xc0u); }

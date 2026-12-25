@@ -1,0 +1,51 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,9 @@
+ bsd/dev/b2l_sd_transport.c		optional b2l
+ bsd/dev/b2l_sd_log.c			optional b2l
+ bsd/dev/b2l_wifi_netif.c		optional b2l
++bsd/dev/b2l_hakios_net.c		optional b2l
++bsd/dev/b2l_hakios_sta.c		optional b2l
++bsd/dev/b2l_hakios_apple80211.c		optional b2l
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -195,5 +195,7 @@
+ iokit/Kernel/arm/B2LUSB.cpp optional iokitcpp b2l
+ 
+ iokit/Kernel/arm/B2LWifi.cpp optional iokitcpp b2l
++iokit/Kernel/arm/B2LHakiosWLAN.cpp optional iokitcpp b2l
++iokit/Kernel/arm/b2l_wpa.c optional b2l
+ 
+ iokit/Kernel/arm/B2LFlash.cpp optional iokitcpp b2l
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -8922,12 +8922,21 @@
+ 		total_size += event_msg->dv[i].data_length;
+ 	}
+ 
+-	if (total_size > MLEN) {
+-		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+-		return EMSGSIZE;
+-	}
++#if defined(B2L)
++	/* Apple80211's ASSOC_DONE of iOS 26 carries 464 bytes (bsd/dev/b2l_hakios_apple80211.c): a cluster.
++	 * From ios-b1lte (B1L-0204). */
++	if (total_size > MLEN && total_size <= MCLBYTES) {
++		m = m_getcl(wait, MT_DATA, 0);
++	} else
++#endif
++	{
++		if (total_size > MLEN) {
++			os_atomic_inc(&kevtstat.kes_toobig, relaxed);
++			return EMSGSIZE;
++		}
+ 
+-	m = m_get(wait, MT_DATA);
++		m = m_get(wait, MT_DATA);
++	}
+ 	if (m == 0) {
+ 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
+ 		return ENOMEM;

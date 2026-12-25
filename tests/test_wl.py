@@ -4,10 +4,13 @@
 firmware: its ring info and index arrays in the chip's RAM, the five common
 rings and one flow ring in host memory it reaches by DMA, an ioctl handler
 for the commands the driver sends, scan and join events, and an access point
-behind it that answers ARP and ICMP echo. The model refuses what the real
-firmware would not understand (wrong item sizes, work before host-ready, a
-scan request of the wrong version, a PMK that is not PBKDF2 of the
-passphrase). The passphrase must never appear in the log."""
+behind it that answers ARP and ICMP echo and runs the WPA2 four-way
+handshake and a group rekey (with CommonCrypto). As on the phone, the model
+firmware has no supplicant (sup_wpa is refused): the handshake is the host's,
+over EAPOL frames, and the keys come back through wsec_key. The model refuses
+what the real firmware would not understand (wrong item sizes, work before
+host-ready, a scan request of the wrong version). The passphrase must never
+appear in the log, and no key may stay behind in the command buffer."""
 from pathlib import Path
 import hashlib, subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +20,8 @@ TEST = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <CommonCrypto/CommonHMAC.h>
+#include <CommonCrypto/CommonSymmetricKeywrap.h>
 #include "b2l_wl.h"
 
 #define RAM_BASE 0x170000u
@@ -46,6 +51,10 @@ static struct {
  uint32_t auth, wsec, wpa_auth, sup, infra; int have_pmk, wpaie_len;
  struct { uint64_t at; uint32_t type, status, reason, flags; int scan; } q[32]; unsigned nq;
  uint32_t tx_seen, echo_from_host; uint8_t last_tx[1600]; uint32_t last_tx_len;
+ /* the access point's side of the handshake, and the keys the firmware was given */
+ int other_rsn, no_noise; int hs, msg4_before_keys, msg2_rsn_ok, group_replies, key_pair, key_group, key_group_rsc_ok; uint64_t ap_replay;
+ uint8_t anonce[32], kck[16], kek[16], tk[16], gtk[32], key_pair_v[32], key_pair_ea[6], key_group_v[32]; unsigned gtk_len, gtk_idx;
+ uint32_t key_pair_algo, key_group_algo, key_group_flags, key_group_idx, join_len; uint8_t join_bssid[6];
  char log[65536]; size_t log_len;
 } m;
 static uint8_t expect_pmk[32], clm_blob[3001];
@@ -93,10 +102,70 @@ static void rx_frame(const uint8_t *f, uint32_t n) {
  item[0] = MB_RX_CPL; b2l_mb_put32(item + 4, m.rxb_id[m.nrx]); b2l_mb_put16(item + 14, n); b2l_mb_put16(item + 18, 1); d2h(4, item);
 }
 static uint16_t csum(const uint8_t *p, uint32_t n) { uint32_t s = 0; for (uint32_t i = 0; i + 1 < n; i += 2) s += (uint32_t)p[i] << 8 | p[i + 1]; if (n & 1) s += (uint32_t)p[n - 1] << 8; while (s >> 16) s = (s & 0xffff) + (s >> 16); return (uint16_t)~s; }
+static const uint8_t rsn_psk[] = { 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
+/* WPA2 as the access point does it: PRF-384, HMAC-SHA1 MICs, the AES key wrap of the group key */
+static void ap_prf(const uint8_t *pmk, const uint8_t *data, uint32_t n, uint8_t *out, uint32_t len) {
+ static const char label[] = "Pairwise key expansion"; uint8_t buf[128], d[20]; size_t ll = sizeof label;   /* with its 0 */
+ memcpy(buf, label, ll); memcpy(buf + ll, data, n);
+ for (uint32_t i = 0, done = 0; done < len; i++) { buf[ll + n] = (uint8_t)i; CCHmac(kCCHmacAlgSHA1, pmk, 32, buf, ll + n + 1, d);
+  uint32_t k = len - done < 20 ? len - done : 20; memcpy(out + done, d, k); done += k; }
+}
+static int ap_mic_ok(const uint8_t *e, uint32_t n) {
+ uint8_t c[700], d[20]; if (n > sizeof c || n < 99) return 0; memcpy(c, e, n); memset(c + 81, 0, 16);
+ CCHmac(kCCHmacAlgSHA1, m.kck, 16, c, n, d); return !memcmp(d, e + 81, 16);
+}
+static void ap_eapol(uint16_t info, const uint8_t *nonce, const uint8_t *rsc, const uint8_t *data, uint32_t dlen) {
+ uint8_t f[14 + 99 + 160], d[20]; uint32_t n = 99 + dlen; uint8_t *e = f + 14;
+ assert(dlen <= 160); memset(f, 0, sizeof f); memcpy(f, m.mac, 6); memcpy(f + 6, AP_MAC, 6); f[12] = 0x88; f[13] = 0x8e;
+ e[0] = 2; e[1] = 3; e[2] = (uint8_t)((n - 4) >> 8); e[3] = (uint8_t)(n - 4); e[4] = 2; e[5] = (uint8_t)(info >> 8); e[6] = (uint8_t)info; e[8] = 16;
+ m.ap_replay++; for (int i = 0; i < 8; i++) e[9 + i] = (uint8_t)(m.ap_replay >> (56 - 8 * i));
+ if (nonce) memcpy(e + 17, nonce, 32);
+ if (rsc) memcpy(e + 65, rsc, 8);
+ e[97] = (uint8_t)(dlen >> 8); e[98] = (uint8_t)dlen; if (dlen) memcpy(e + 99, data, dlen);
+ if (info & 0x100) { CCHmac(kCCHmacAlgSHA1, m.kck, 16, e, n, d); memcpy(e + 81, d, 16); }
+ rx_frame(f, 14 + n);
+}
+static uint32_t ap_wrap(uint8_t *out, int with_rsn) {
+ uint8_t plain[128]; uint32_t n = 0; size_t ol = 136;
+ if (with_rsn) { memcpy(plain, rsn_psk, sizeof rsn_psk); n = sizeof rsn_psk; if (m.other_rsn) plain[n - 2] ^= 0x80; }
+ plain[n++] = 0xdd; plain[n++] = (uint8_t)(6 + m.gtk_len); plain[n++] = 0; plain[n++] = 0x0f; plain[n++] = 0xac; plain[n++] = 1;
+ plain[n++] = (uint8_t)m.gtk_idx; plain[n++] = 0; memcpy(plain + n, m.gtk, m.gtk_len); n += m.gtk_len;
+ if (n % 8 || n < 16) { plain[n++] = 0xdd; while (n % 8) plain[n++] = 0; }
+ assert(CCSymmetricKeyWrap(kCCWRAPAES, CCrfc3394_iv, CCrfc3394_ivLen, m.kek, 16, plain, n, out, &ol) == 0); return (uint32_t)ol;
+}
+static void ap_msg1(void) {
+ for (int i = 0; i < 32; i++) m.anonce[i] = (uint8_t)(0xa0 + i);
+ m.hs = 1; m.ap_replay = 0; ap_eapol(0x008a, m.anonce, NULL, NULL, 0);
+}
+static void ap_rekey(void) {
+ uint8_t w[136]; static const uint8_t rsc[8] = { 9, 0, 0, 0, 0, 0, 0, 0 };
+ m.gtk_idx = 2; for (unsigned i = 0; i < m.gtk_len; i++) m.gtk[i] = (uint8_t)(0x55 ^ i);
+ uint32_t n = ap_wrap(w, 0); ap_eapol(0x1382, NULL, rsc, w, n);
+}
+/* A key message from the station. */
+static void ap_key(const uint8_t *e, uint32_t n) {
+ uint32_t info = (uint32_t)e[5] << 8 | e[6];
+ if (m.hs == 1 && (info & 0x0308) == 0x0108) {                     /* message 2 */
+  uint8_t data[76], ptk[48], w[136]; static const uint8_t rsc[8] = { 5, 4, 3, 2, 1, 0, 0, 0 };
+  int own_first = memcmp(AP_MAC, m.mac, 6) < 0, an_first = memcmp(m.anonce, e + 17, 32) < 0;
+  memcpy(data, own_first ? AP_MAC : m.mac, 6); memcpy(data + 6, own_first ? m.mac : AP_MAC, 6);
+  memcpy(data + 12, an_first ? m.anonce : e + 17, 32); memcpy(data + 44, an_first ? e + 17 : m.anonce, 32);
+  ap_prf(expect_pmk, data, 76, ptk, 48); memcpy(m.kck, ptk, 16); memcpy(m.kek, ptk + 16, 16); memcpy(m.tk, ptk + 32, 16);
+  if (!ap_mic_ok(e, n)) { m.hs = 0; later(40, WL_E_DEAUTH_IND, 0, 15, 0, -1); later(50, WL_E_LINK, 0, 15, 0, -1); return; }   /* a wrong PMK */
+  m.msg2_rsn_ok = e[97] == 0 && e[98] == sizeof rsn_psk && !memcmp(e + 99, rsn_psk, sizeof rsn_psk);
+  m.hs = 2; m.gtk_len = 16; m.gtk_idx = 1; for (int i = 0; i < 16; i++) m.gtk[i] = (uint8_t)(0x30 + i);
+  uint32_t wn = ap_wrap(w, 1); ap_eapol(0x13ca, m.anonce, rsc, w, wn);
+ } else if (m.hs == 2 && (info & 0x0308) == 0x0308 && ap_mic_ok(e, n)) {   /* message 4: before any key */
+  m.hs = 3; m.msg4_before_keys = !m.key_pair && !m.key_group;
+ } else if (m.hs == 3 && (info & 0x0308) == 0x0300 && ap_mic_ok(e, n)) {
+  m.group_replies++;
+ } else fault("a key message the access point did not expect");
+}
 /* the access point's side of the air */
 static void air(const uint8_t *f, uint32_t n) {
  uint8_t r[1600];
  m.tx_seen++; memcpy(m.last_tx, f, n); m.last_tx_len = n;
+ if (n >= 14 + 99 && f[12] == 0x88 && f[13] == 0x8e) { if (memcmp(f, AP_MAC, 6)) fault("EAPOL to someone else"); else ap_key(f + 14, n - 14); return; }
  if (n >= 42 && f[12] == 0x08 && f[13] == 0x06 && f[21] == 1 && b2l_wl_be32(f + 38) == AP_IP) {
   memcpy(r, f, 42); memcpy(r, f + 6, 6); memcpy(r + 6, AP_MAC, 6); r[21] = 2; memcpy(r + 22, AP_MAC, 6); memcpy(r + 28, f + 38, 4);
   memcpy(r + 32, f + 22, 10); rx_frame(r, 42);
@@ -107,7 +176,6 @@ static void air(const uint8_t *f, uint32_t n) {
  } else if (n >= 42 && f[12] == 0x08 && f[13] == 0x00 && f[23] == 1 && f[34] == 0) m.echo_from_host++;
 }
 static void bss(uint8_t *b, const uint8_t *bssid, const char *ssid, int rssi, int ch, int kind) {
- static const uint8_t rsn_psk[] = { 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
  static const uint8_t rsn_sae[] = { 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0xc0, 0 };
  memset(b, 0, 160); b2l_mb_put32(b, 109); b2l_mb_put32(b + 4, 160); memcpy(b + 8, bssid, 6); b2l_mb_put16(b + 16, kind ? 0x11 : 0x01);
  b[18] = (uint8_t)strlen(ssid); memcpy(b + 19, ssid, strlen(ssid)); b2l_mb_put16(b + 72, 0x1000 | ch); b2l_mb_put16(b + 78, (uint16_t)rssi);
@@ -148,7 +216,7 @@ static int32_t ioctl(uint32_t cmd, uint8_t *b, uint32_t in, uint32_t *out) {
    if (b2l_mb_get32(d) != (m.scan_v2 ? 2u : 1u) || b2l_mb_get16(d + 4) != 1 || n != 8 + fixed + 36) return -2;
    if (m.scan_v2 && (b2l_mb_get16(d + 8) != 2 || b2l_mb_get16(d + 10) != fixed + 36)) return -2;
    const uint8_t *p = d + 8 + (m.scan_v2 ? 4 : 0);
-   if (b2l_mb_get32(p) != 0 || p[36] != 0xff || p[41] != 0xff || p[42] != 2 || b2l_mb_get32(d + 8 + fixed - 4) != 0x10000) return -2;
+   if (b2l_mb_get32(p) > 32 || p[36] != 0xff || p[41] != 0xff || p[42] != 2 || b2l_mb_get32(d + 8 + fixed - 4) != 0x10000) return -2;
    if ((int32_t)b2l_mb_get32(d + 8 + fixed - 20) != -1 || (int32_t)b2l_mb_get32(d + 8 + fixed - 8) != -1) return -2;
    for (int i = 0; i < 4; i++) later(100 + 150 * i, WL_E_ESCAN_RESULT, WL_STATUS_PARTIAL, 0, 0, i);
    later(900, WL_E_ESCAN_RESULT, 0, 0, 0, -1); return 0;
@@ -160,7 +228,16 @@ static int32_t ioctl(uint32_t cmd, uint8_t *b, uint32_t in, uint32_t *out) {
    if (!strcmp(name, "wsec")) { m.wsec = v; return 0; }
    if (!strcmp(name, "wpa_auth")) { m.wpa_auth = v; return 0; }
    if (!strcmp(name, "mfp")) return 0;
-   if (!strcmp(name, "sup_wpa")) { m.sup = v; return 0; }
+   if (!strcmp(name, "sup_wpa")) { m.sup = v; return -23; }                /* 18.41.117: no supplicant */
+   if (!strcmp(name, "wsec_key")) {
+    static const uint8_t zero[6]; uint32_t len = b2l_mb_get32(d + 4), flags = b2l_mb_get32(d + 116);
+    if (n != 164 || (len != 16 && len != 32) || m.hs < 3) return -2;
+    if (flags == 0 && memcmp(d + 156, zero, 6)) { m.key_pair++; memcpy(m.key_pair_v, d + 8, len); m.key_pair_algo = b2l_mb_get32(d + 112); memcpy(m.key_pair_ea, d + 156, 6); }
+    else if (flags == 2) { m.key_group++; memcpy(m.key_group_v, d + 8, len); m.key_group_algo = b2l_mb_get32(d + 112); m.key_group_flags = flags; m.key_group_idx = v;
+     m.key_group_rsc_ok = b2l_mb_get32(d + 132) == 1 && b2l_mb_get32(d + 140) == (m.key_group == 1 ? 0x00010203u : 0) && b2l_mb_get16(d + 144) == (m.key_group == 1 ? 0x0405u : 9u); }
+    else return -2;
+    return 0;
+   }
    if (!strcmp(name, "wpaie")) { m.wpaie_len = (int)n; return 0; }
    if (!strcmp(name, "sae_password")) { if (n != 130 || b2l_mb_get16(d) > 63) return -2; memset(m.sae, 0, sizeof m.sae); memcpy(m.sae, d + 2, b2l_mb_get16(d)); return 0; }
   }
@@ -173,18 +250,22 @@ static int32_t ioctl(uint32_t cmd, uint8_t *b, uint32_t in, uint32_t *out) {
  case WLC_SET_PM: case WLC_SET_SCAN_CHANNEL_TIME: case WLC_SET_SCAN_UNASSOC_TIME: return in == 4 ? 0 : -2;
  case WLC_DISASSOC: return 0;
  case WLC_GET_RSSI: b2l_mb_put32(b, (uint32_t)-47); *out = 4; return 0;
+ case WLC_GET_PHY_NOISE: if (m.no_noise) return -23; b2l_mb_put32(b, (uint32_t)-91); *out = 4; return 0;
+ case WLC_GET_RATE: b2l_mb_put32(b, 1733); *out = 4; return 0;
+ case WLC_GET_BSSID: memcpy(b, AP_MAC, 6); *out = 6; return 0;
  case WLC_SET_WSEC_PMK: if (in != 132 || b2l_mb_get16(b) != 32 || b2l_mb_get16(b + 2) != 0) return -2; memcpy(m.pmk, b + 4, 32); m.have_pmk = 1; return 0;
  case WLC_SET_SSID: {
   uint32_t n = b2l_mb_get32(b); int ours = n == 7 && !memcmp(b + 4, "TestNet", 7), open = n == 4 && !memcmp(b + 4, "Cafe", 4), three = n == 5 && !memcmp(b + 4, "Only3", 5);
   if (!m.isup) return -4;
-  if (in != 36 || m.infra != 1) return -2;
-  if (ours && (m.wsec != 4 || m.wpa_auth != 0x80 || m.sup != 1 || m.auth != 0 || !m.have_pmk || m.wpaie_len != 22)) { later(300, WL_E_SET_SSID, 1, 0, 0, -1); return 0; }
-  if (open && (m.wsec || m.wpa_auth || m.sup)) { later(300, WL_E_SET_SSID, 1, 0, 0, -1); return 0; }
-  if (three && (m.wpa_auth != 0x40000 || m.auth != 3 || m.sup != 1 || strcmp((char *)m.sae, PASS))) { later(300, WL_E_SET_SSID, 1, 0, 0, -1); return 0; }
-  if (!ours && !open && !three) { later(2500, WL_E_SET_SSID, 3, 0, 0, -1); return 0; }
+  if (in != 52 || m.infra != 1) return -2;
+  m.join_len = in; memcpy(m.join_bssid, b + 36, 6);
+  if (three) fault("a WPA3-only network was asked for");
+  if (ours && (m.wsec != 4 || m.wpa_auth != 0x80 || m.auth != 0 || m.wpaie_len != 22)) { later(300, WL_E_SET_SSID, 1, 0, 0, -1); return 0; }
+  if (open && (m.wsec || m.wpa_auth)) { later(300, WL_E_SET_SSID, 1, 0, 0, -1); return 0; }
+  if (!ours && !open) { later(2500, WL_E_SET_SSID, 3, 0, 0, -1); return 0; }
+  m.hs = 0; m.key_pair = m.key_group = 0; m.msg4_before_keys = m.msg2_rsn_ok = 0;
   later(200, WL_E_AUTH, 0, 0, 0, -1); later(260, WL_E_ASSOC, 0, 0, 0, -1); later(300, WL_E_LINK, 0, 0, 1, -1); later(310, WL_E_SET_SSID, 0, 0, 0, -1);
-  if (ours && memcmp(m.pmk, expect_pmk, 32)) { later(3300, WL_E_PSK_SUP, 2, 15, 0, -1); later(3350, WL_E_DEAUTH, 0, 15, 0, -1); later(3400, WL_E_LINK, 0, 2, 0, -1); }
-  else if (!open) later(420, WL_E_PSK_SUP, 6, 0, 0, -1);
+  if (ours) later(330, 0, 0, 0, 0, -2);                              /* the access point's message 1 */
   return 0; }
  }
  return -23;
@@ -238,7 +319,8 @@ static void fw_run(void) {
  }
  for (unsigned i = 0; i < m.nq;) {
   if (m.q[i].at > m.now_us) { i++; continue; }
-  if (m.q[i].scan >= 0) scan_result(m.q[i].scan); else event(m.q[i].type, m.q[i].status, m.q[i].reason, m.q[i].flags, AP_MAC, NULL, 0);
+  if (m.q[i].scan >= 0) scan_result(m.q[i].scan); else if (m.q[i].scan == -2) ap_msg1(); else if (m.q[i].scan == -3) ap_rekey();
+  else event(m.q[i].type, m.q[i].status, m.q[i].reason, m.q[i].flags, AP_MAC, NULL, 0);
   memmove(&m.q[i], &m.q[i + 1], (m.nq - i - 1) * sizeof m.q[0]); m.nq--;
  }
 }
@@ -338,17 +420,29 @@ int main(int argc, char **argv) {
   assert(strstr(m.log, "scan finished with status 0: 3 networks (5 result events)"));
   assert(strstr(m.log, "  02:aa:bb:cc:dd:01  ch   6   -44 dBm  WPA2-PSK      TestNet") && strstr(m.log, "  02:11:22:33:44:55  ch  36   -71 dBm  open          Cafe"));
   assert(strstr(m.log, "WPA3-SAE      Only3") && m.nevt == 8);
-  /* join with the right passphrase; the system is told once the keys are in. */
+  /* the scan kept each network's elements, for whoever reads its protection */
+  assert(wl.bss[0].ie_len == 22 && wl.bss[0].ie[0] == 48 && b2l_wl_find_rsn(&wl.bss[0]) == wl.bss[0].ie && wl.bss[0].capability == 0x11);
+  assert(b2l_wl_frequency(6) == 2437 && b2l_wl_frequency(36) == 5180 && b2l_wl_frequency(14) == 2484);
+  /* join with the right passphrase: the handshake on the host, the keys into the firmware, then the system is told. */
   m.log_len = 0; OK(b2l_wl_join(&wl, (const uint8_t *)"TestNet", 7, PASS)); NO_FAULT();
-  assert(wl.link && wl.keyed && os_link_state == 1 && m.flow && wl.mb.flow_open && !memcmp(wl.bssid, AP_MAC, 6) && !memcmp(m.pmk, expect_pmk, 32));
-  assert(strstr(m.log, "join: WPA2-PSK, firmware supplicant, network seen in the last scan as WPA2-PSK") && strstr(m.log, "joined: BSSID 02:aa:bb:cc:dd:01, keys installed"));
-  assert(strstr(m.log, "event PSK_SUP (46) status 6") && strstr(m.log, "flow ring 2 for transmit: created") && !strstr(m.log, PASS) && !strstr(m.log, "horse"));
-  for (unsigned i = 0; i + 32 <= sizeof wl.io; i++) assert(memcmp(wl.io + i, expect_pmk, 32));
+  assert(wl.link && wl.keyed && os_link_state == 1 && m.flow && wl.mb.flow_open && !memcmp(wl.bssid, AP_MAC, 6) && wl.join_error == B2L_WL_JOIN_OK);
+  assert(m.join_len == 52 && !memcmp(m.join_bssid, "\xff\xff\xff\xff\xff\xff", 6) && m.sup == 0);
+  assert(m.hs == 3 && m.msg2_rsn_ok && m.msg4_before_keys && m.key_pair == 1 && !memcmp(m.key_pair_v, m.tk, 16) && m.key_pair_algo == 4 && !memcmp(m.key_pair_ea, AP_MAC, 6));
+  assert(m.key_group == 1 && m.key_group_idx == 1 && !memcmp(m.key_group_v, m.gtk, 16) && m.key_group_algo == 4 && m.key_group_flags == 2 && m.key_group_rsc_ok);
+  assert(strstr(m.log, "join: WPA2-PSK, handshake on the host, network seen as WPA2-PSK on channel 6 at -44 dBm") && strstr(m.log, "joined: BSSID 02:aa:bb:cc:dd:01, keys installed"));
+  assert(strstr(m.log, "handshake: message 1 in, message 2 out (0)") && strstr(m.log, "handshake: message 3 in, reply out (0); pairwise key in, key for group 1 in (0)"));
+  assert(strstr(m.log, "flow ring 2 for transmit: created") && !strstr(m.log, PASS) && !strstr(m.log, "horse") && !strstr(m.log, "PSK_SUP"));
+  for (unsigned i = 0; i + 16 <= sizeof wl.io; i++) assert(memcmp(wl.io + i, expect_pmk, 16) && memcmp(wl.io + i, m.tk, 16) && memcmp(wl.io + i, m.gtk, 16));
+  for (unsigned i = 0; i + 16 <= sizeof wl.wpa; i++) assert(memcmp((uint8_t *)&wl.wpa + i, m.tk, 16) && memcmp((uint8_t *)&wl.wpa + i, m.gtk, 16));
+  /* a new group key later on: answered from the poll loop, and put in. */
+  later(5, 0, 0, 0, 0, -3); for (int i = 0; i < 20; i++) { delay_us(NULL, 1000); b2l_mb_poll(&wl.mb); b2l_wl_service(&wl); }
+  NO_FAULT(); assert(m.group_replies == 1 && m.key_group == 2 && m.key_group_idx == 2 && !memcmp(m.key_group_v, m.gtk, 16) && m.key_group_rsc_ok && wl.rekeys == 1 && wl.keyed);
+  assert(os_frames == 0);
   /* ping the gateway through our own end point: ARP, then three echoes. */
   wl.ip = OUR_IP; wl.mask = 0xffffff00; wl.gw = AP_IP; wl.answer = true; m.log_len = 0;
   assert(b2l_wl_ping(&wl, AP_IP, 3) == 3); NO_FAULT();
   assert(strstr(m.log, "ping: 192.0.2.1 is at 02:aa:bb:cc:dd:01") && strstr(m.log, "ping: reply 3 from 192.0.2.1 after") && strstr(m.log, "ping: 3 of 3 answered"));
-  assert(wl.mb.stats.tx == 4 && wl.mb.stats.tx_done == 4 && wl.mb.stats.rx == 4 && m.nrx == 511 && os_frames == 0);
+  assert(wl.mb.stats.tx == 7 && wl.mb.stats.tx_done == 7 && wl.mb.stats.rx == 7 && m.nrx == 511 && os_frames == 0);   /* 3 + 3 of the handshakes */
   /* someone pings us and asks for our address: answered here while `answer` is set ... */
   { uint8_t q[98]; memset(q, 0, sizeof q); memcpy(q, BOOT_MAC, 6); memcpy(q + 6, AP_MAC, 6); q[12] = 8; q[14] = 0x45; q[17] = 84; q[22] = 64; q[23] = 1;
     b2l_wl_put_be32(q + 26, AP_IP); b2l_wl_put_be32(q + 30, OUR_IP); uint16_t c = csum(q + 14, 20); q[24] = (uint8_t)(c >> 8); q[25] = (uint8_t)c;
@@ -363,20 +457,38 @@ int main(int argc, char **argv) {
   { uint8_t f[60]; for (unsigned i = 0; i < 60; i++) f[i] = (uint8_t)(i + 3); assert(b2l_wl_tx(&wl, f, 60) == 0); delay_us(NULL, 1000); b2l_mb_poll(&wl.mb);
     NO_FAULT(); assert(m.last_tx_len == 60 && !memcmp(m.last_tx, f, 60)); }
   m.log_len = 0; b2l_wl_status(&wl); NO_FAULT(); assert(strstr(m.log, "joined to TestNet (keys installed)") && strstr(m.log, "signal -47 dBm") && strstr(m.log, "ring tx-complete"));
+  /* what the firmware measures; a refusal and a value out of range change nothing. */
+  { int v = 7; assert(b2l_wl_ask(&wl, WLC_GET_RSSI, -120, -1, &v) && v == -47 && b2l_wl_ask(&wl, WLC_GET_PHY_NOISE, -120, -1, &v) && v == -91);
+    assert(b2l_wl_ask(&wl, WLC_GET_RATE, 2, 4804, &v) && v == 1733 && !b2l_wl_ask(&wl, WLC_GET_RATE, 2, 1000, &v) && v == 1733);
+    m.no_noise = 1; assert(!b2l_wl_ask(&wl, WLC_GET_PHY_NOISE, -120, -1, &v) && v == 1733); m.no_noise = 0; NO_FAULT(); }
   /* the access point drops us: the system is told. */
   later(5, WL_E_DEAUTH_IND, 0, 2, 0, -1); later(6, WL_E_LINK, 0, 2, 0, -1); for (int i = 0; i < 20; i++) { delay_us(NULL, 1000); b2l_mb_poll(&wl.mb); }
-  NO_FAULT(); assert(!wl.link && os_link_state == 0 && b2l_wl_tx(&wl, m.last_tx, 60) == B2L_MB_E_DEAD);
+  NO_FAULT(); assert(!wl.link && os_link_state == 0 && wl.lost && b2l_wl_tx(&wl, m.last_tx, 60) == B2L_MB_E_DEAD);
 
-  /* the wrong passphrase: the handshake fails, said so, never the passphrase. */
+  /* the wrong passphrase: the access point finds message 2 badly signed and sends us away; said so, never the passphrase. */
   m.log_len = 0; why = b2l_wl_join(&wl, (const uint8_t *)"TestNet", 7, "wrong horse battery"); NO_FAULT();
-  assert(why && !strcmp(why, "not joined") && !wl.link && strstr(m.log, "join failed: event PSK_SUP status 2 reason 15 (the handshake: most often a wrong passphrase)"));
+  assert(why && !strcmp(why, "not joined: the handshake failed") && wl.join_error == B2L_WL_JOIN_AUTH && !wl.link && !wl.handshake && !wl.lost);
+  assert(strstr(m.log, "join failed: event DEAUTH_IND status 0 reason 15 (the handshake: most often a wrong passphrase)") && m.key_pair == 0);
   assert(!strstr(m.log, "wrong horse") && os_link_state == 0);
-  /* a network that is not there. */
+  /* message 3 with another RSN element than the beacon's: no keys, and not called a wrong passphrase. */
+  m.other_rsn = 1; m.log_len = 0; why = b2l_wl_join(&wl, (const uint8_t *)"TestNet", 7, PASS); NO_FAULT();
+  assert(why && wl.join_error == B2L_WL_JOIN_FAILED && !wl.link && !m.key_pair && !m.key_group && strstr(m.log, "its RSN element is not the beacon's"));
+  assert(strstr(m.log, "(the network's protection is not what its beacon says)") && !strstr(m.log, "most often a wrong passphrase"));
+  { int v; assert(!b2l_wl_ask(&wl, WLC_GET_RSSI, -120, -1, &v)); }
+  /* ... unless told not to look. */
+  wl.rsn_unchecked = true; OK(b2l_wl_join(&wl, (const uint8_t *)"TestNet", 7, PASS)); NO_FAULT(); assert(wl.keyed); wl.rsn_unchecked = false; m.other_rsn = 0;
+  /* a network that is not there: asked for by name, then given up. */
   m.log_len = 0; why = b2l_wl_join(&wl, (const uint8_t *)"Nowhere", 7, PASS); NO_FAULT();
-  assert(why && strstr(m.log, "network not in the last scan") && strstr(m.log, "join failed: event SET_SSID status 3"));
-  /* an open network, and a WPA3-only one (the password itself goes to the firmware). */
+  assert(why && wl.join_error == B2L_WL_JOIN_NOT_FOUND && strstr(m.log, "scanning for it by name") && strstr(m.log, "no network of that name in range"));
+  /* a PMK instead of a passphrase, and a passphrase written as 64 hexadecimal digits. */
+  m.log_len = 0; OK(b2l_wl_join_with(&wl, (const uint8_t *)"TestNet", 7, AP_MAC, NULL, expect_pmk)); NO_FAULT();
+  assert(wl.keyed && !memcmp(m.join_bssid, AP_MAC, 6));
+  { char hexkey[65]; for (int i = 0; i < 32; i++) snprintf(hexkey + 2 * i, 3, "%02x", expect_pmk[i]);
+    m.log_len = 0; OK(b2l_wl_join(&wl, (const uint8_t *)"TestNet", 7, hexkey)); NO_FAULT(); assert(wl.keyed && !strstr(m.log, hexkey)); }
+  /* an open network; a WPA3-only one is refused before anything is sent; and an open join of a protected one. */
   m.log_len = 0; OK(b2l_wl_join(&wl, (const uint8_t *)"Cafe", 4, NULL)); NO_FAULT(); assert(wl.link && !wl.secured && os_link_state == 1 && strstr(m.log, "join: open network"));
-  m.log_len = 0; OK(b2l_wl_join(&wl, (const uint8_t *)"Only3", 5, PASS)); NO_FAULT(); assert(wl.link && wl.keyed && strstr(m.log, "join: WPA3-SAE") && !strstr(m.log, PASS));
+  why = b2l_wl_join(&wl, (const uint8_t *)"Only3", 5, PASS); NO_FAULT(); assert(why && strstr(why, "WPA3-SAE only") && wl.join_error == B2L_WL_JOIN_UNSUPPORTED && wl.link);
+  why = b2l_wl_join(&wl, (const uint8_t *)"TestNet", 7, NULL); NO_FAULT(); assert(why && wl.join_error == B2L_WL_JOIN_AUTH && wl.link);
   /* bad arguments are refused before anything is sent. */
   assert(b2l_wl_join(&wl, (const uint8_t *)"TestNet", 7, "short") && b2l_wl_join(&wl, (const uint8_t *)"", 0, PASS)); assert(wl.link);
   b2l_wl_leave(&wl); NO_FAULT(); assert(!wl.link && !m.flow && os_link_state == 0);
@@ -412,7 +524,8 @@ def test_wl():
         src = Path(tmp) / 'wl_test.c'; exe = Path(tmp) / 'wl_test'
         src.write_text(TEST)
         subprocess.run(['cc', '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror', '-g', '-fsanitize=address,undefined',
-                        '-I', str(ROOT / 'common/wifi'), '-I', str(ROOT / 'common/boot'), str(src), '-o', str(exe)], check=True)
+                        '-I', str(ROOT / 'common/wifi'), '-I', str(ROOT / 'common/boot'), str(src), str(ROOT / 'common/wifi/b2l_wpa.c'),
+                        '-o', str(exe)], check=True)
         out = subprocess.run([str(exe), pmk, ieee], capture_output=True, text=True)
         assert out.returncode == 0 and out.stdout.strip() == 'wl: ok', out.stdout + out.stderr[-6000:]
 
@@ -437,8 +550,32 @@ def test_wired_into_the_kernel():
     # The DMA region is not taken before the first stage 6 (ADB needs low memory first).
     start = glue[glue.index('wifi_thread(void *unused'):glue.index('b2l_wifi_start(void)')]
     assert 'wifi_alloc_dma' not in start and 'wifi_alloc_dma(run)' in glue
+    # en0 and the station are HakiOS's (0075); b2l_wifi_netif.c only sets a static address.
     netif = (ROOT / 'xnu-overlay/bsd/dev/b2l_wifi_netif.c').read_text()
-    assert 'ifnet_allocate_extended' in netif and 'ether_demux' in netif and 'b2l_wifi_xmit' in netif
+    assert 'b2l_wifi_netif_ip' in netif and 'ifnet_allocate_extended' not in netif
+    patch = (ROOT / 'patches/0075-b2l-wifi-station.patch').read_text()
+    for line in ('+bsd/dev/b2l_hakios_net.c', '+bsd/dev/b2l_hakios_sta.c', '+bsd/dev/b2l_hakios_apple80211.c',
+                 '+iokit/Kernel/arm/B2LHakiosWLAN.cpp optional iokitcpp b2l', '+iokit/Kernel/arm/b2l_wpa.c optional b2l',
+                 '+\t\tm = m_getcl(wait, MT_DATA, 0);'):
+        assert line in patch, line
+    assert '0075-b2l-wifi-station.patch' in (ROOT / 'scripts/prepare-xnu.sh').read_text()
+    for name in ('hakios_sta_attach(&sta_ops)', 'hakios_net_attach(&sta_link)', 'hakios_net_input(frame, len)',
+                 'hakios_net_link_state(up)', 'b2l_wl_service(wl)', 'hakios_sta_lost(ECONNRESET)'):
+        assert name in glue, name
+    # The system's join: the passphrase copy is wiped and never logged; nothing leaves in the clear before the keys.
+    join = glue[glue.index('sta_join(const struct hakios_sta_join *what)'):glue.index('sta_leave(void)')]
+    assert 'b2l_wl_wipe(pass, sizeof(pass))' in join
+    for call in join.split('wifi_log(')[1:]:
+        assert 'pass' not in call[:call.index(';')]
+    tx = glue[glue.index('sta_transmit(mbuf_t packet'):glue.index('static struct hakios_sta_ops')]
+    assert '(wl->keyed || !wl->secured)' in tx
+    # state() may not sleep: no wifi_lock in it.
+    state = glue[glue.index('sta_state(struct hakios_sta_state *state)'):glue.index('sta_power(bool on)')]
+    assert 'IOLockLock' not in state
+    # Every imported file says where it is from.
+    for f in ('bsd/sys/hakios.sta.h', 'bsd/sys/hakios.net.h', 'bsd/dev/b2l_hakios_sta.c', 'bsd/dev/b2l_hakios_net.c',
+              'bsd/dev/b2l_hakios_apple80211.c', 'iokit/Kernel/arm/B2LHakiosWLAN.cpp'):
+        assert 'github.com/malthiscode/ios-b1lte' in (ROOT / 'xnu-overlay' / f).read_text()[:400], f
 
 if __name__ == '__main__':
     test_wl(); test_headers_are_cxx_clean(); test_wired_into_the_kernel(); print('ok')

@@ -1,0 +1,20 @@
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -85,6 +85,17 @@
+ 	clock_interval_to_absolutetime_interval(50, NSEC_PER_USEC, &abstime);
+ 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
+ 	min_rt_quantum = (uint32_t)abstime;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/*
++	 * CoreAudio asks for its I/O thread with a computation of 1200 ticks,
++	 * which is 50 us only with Apple's 24 MHz counter. This one runs at 26 MHz:
++	 * 1200 ticks are 46 us, the request was refused, and no audio device, not
++	 * even the one without hardware, ever ran a cycle.
++	 */
++	if (min_rt_quantum > 1200) {
++		min_rt_quantum = 1200;
++	}
++#endif
+ 
+ 	/* maximum rt computation (50 ms) */
+ 	clock_interval_to_absolutetime_interval(

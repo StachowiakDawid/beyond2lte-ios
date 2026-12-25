@@ -105,7 +105,21 @@ int main(void) {
     assert(path(0, 20, out) == ERANGE);                            /* buffer too small */
     lookup_mode = 1; assert(path(0, 256, out) == ENOENT);          /* HOME is not a directory */
     lookup_mode = 2; assert(path(0, 256, out) == ENOENT); lookup_mode = 0;
-    self.ent = 0; assert(path(0, 256, out) == ENOENT); self.ent = 2;
+    /* PhotosPicker: no entitlement and no spawn container, only a HOME that is one. */
+    self.ent = 0; assert(check(0, 0) == 0);
+    lookup_mode = 2; assert(path(0, 256, out) == ENOENT && check(0, 0) == 0); lookup_mode = 0;   /* gone: nothing remembered */
+    assert(!path(0, 256, out) && !strcmp(out, "/private/var/mobile/Containers/Data/PluginKitPlugin/1234"));
+    assert(check(0, 0) == 1);                                      /* and it reads as sandboxed from then on */
+    b2l_sandbox_container_forget(self.uniqueid); assert(check(0, 0) == 0);
+    { static const char *const homes[] = {"HOME=/var/mobile", "HOME=/private/var/mobile", "HOME=/private/var/mobile/Containers/Data",
+          "HOME=/private/var/mobile/Containers/Data/PluginKitPlugin", "HOME=/private/var/mobile/Containers/Data/PluginKitPlugin/",
+          "HOME=/private/var/mobile/Containers/Data//1234", "HOME=/private/var/mobile/Containers/Data/PluginKitPlugin/../../x",
+          "HOME=/x/private/var/mobile/Containers/Data/PluginKitPlugin/1234"};
+      for (size_t i = 0; i < sizeof(homes) / sizeof(homes[0]); i++) {
+          args_area(&homes[i], 1); assert(path(0, 256, out) == ENOENT && check(0, 0) == 0); } }
+    { const char *h = "HOME=/var/mobile/Containers/Data/PluginKitPlugin/1234"; args_area(&h, 1);
+      assert(!path(0, 256, out) && !strcmp(out, h + 5)); b2l_sandbox_container_forget(self.uniqueid); }
+    args_area(env, 6); self.ent = 2;
     assert(!path(0, 256, out));                                    /* embedded-profile entitlement */
     const char *nohome[] = {"executable_path=/x", "x", "HOMEDIR=/nope", "HOME=relative"};
     args_area(nohome, 4); assert(path(0, 256, out) == ENOENT);
@@ -134,7 +148,8 @@ int main(void) {
     assert(b2l_sandbox_spawn_container(attr, sizeof(attr), &pp) == 0);              /* too long */
 
     /* Unentitled process with a spawn container: sandboxed, container answered. */
-    self.ent = 0; args_area(env, 6);
+    const char *plain[] = {"executable_path=/x", "HOME=/var/mobile"};
+    self.ent = 0; args_area(plain, 2);
     an = SPAWN("/private/var/mobile/Containers/Data/PluginKitPlugin/AB");
     b2l_sandbox_container_record(self.uniqueid, attr, an);
     assert(check(0, 0) == 1);

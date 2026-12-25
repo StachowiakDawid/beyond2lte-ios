@@ -1,0 +1,18 @@
+--- a/bsd/dev/arm/kern_machdep.c
++++ b/bsd/dev/arm/kern_machdep.c
+@@ -225,7 +225,13 @@
+ b2l_arm64e_current_task(void)
+ {
+ 	proc_t process = current_proc();
+-	return process && process->p_cputype == CPU_TYPE_ARM64 &&
+-	       (process->p_cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E;
++	/*
++	 * Plain arm64 programs count too: they run the same arm64e system
++	 * libraries, and Apple's cores execute the authenticating instructions
++	 * there with authentication switched off for the process, which is what
++	 * the emulation does. Without it the first RETAB that the offline rewrite
++	 * left in a library ended the program with SIGILL (STExtractionService).
++	 */
++	return process && process->p_cputype == CPU_TYPE_ARM64;
+ }
+ #endif

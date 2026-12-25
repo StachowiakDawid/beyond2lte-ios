@@ -1,0 +1,22 @@
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -412,6 +412,19 @@
+ 		int master_id               = master_processor->cpu_id;
+ 		user_arch_info->cpu_type    = slot_type(master_id);
+ 		user_arch_info->cpu_subtype = slot_subtype(master_id);
++#if defined(B2L)
++		/*
++		 * iOS 26 is built for arm64e, and this kernel runs its arm64e
++		 * programs. MobileGestalt derives the capability "arm64e" from this
++		 * answer; with the CPU's own subtype lsd dropped every plug-in
++		 * inside an app (widgets). HOST_BASIC_INFO still gives the CPU's.
++		 */
++		uint32_t arm64e = 1;
++		PE_parse_boot_argn("b2l_user_arm64e", &arm64e, sizeof(arm64e));
++		if (arm64e != 0 && user_arch_info->cpu_type == CPU_TYPE_ARM64) {
++			user_arch_info->cpu_subtype = CPU_SUBTYPE_ARM64E;
++		}
++#endif
+ #endif
+ 
+ 

@@ -14,6 +14,8 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <kern/locks.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <miscfs/devfs/devfs.h>
@@ -24,6 +26,11 @@
 #include "b2l_ufs_aux.h"
 #include "b2l_sd_log.h"
 #include <arm64/b2l_persistent_log.h>
+#include <arm64/b2l_early.h>
+#include <arm64/b2l_diag.h>
+#include "b2l_sd_readahead.h"
+#include "b2l_sd_trace.h"
+#include <kern/kalloc.h>
 #include "../kern/b2l_native_cache.h"
 #include "../kern/b2l_cache_core.h"
 #include "b2l_plan.h"
@@ -62,6 +69,10 @@ static struct b2l_disk b2l_disks[B2L_DISK_UNITS] = {
 	[B2L_DISK_UFS] = { .node = "b2lufs0", .tag = "B2L UFS" },
 	[B2L_DISK_SD] = { .node = "b2lsd0", .tag = "B2L SD" },
 };
+/* Read-ahead from the card, and what the card spends its time on. */
+static LCK_MTX_DECLARE(b2l_sd_queue_lock, &b2l_ufs_disk_group);
+static struct b2l_ra_queue b2l_sd_queue = { .lock = &b2l_sd_queue_lock };
+static struct b2l_sd_trace b2l_sd_trace;
 static unsigned char b2l_read_scratch[B2L_DISK_UNITS][B2L_UFS_MAX_BLOCK_SIZE];
 static unsigned char b2l_batch_probe[B2L_UFS_MAX_IO_BYTES];
 static int b2l_block_major = -1, b2l_char_major = -1;
@@ -106,8 +117,18 @@ b2l_close(__unused dev_t dev, __unused int flags, __unused int type,
 	return 0;
 }
 
+static uint64_t
+b2l_sd_us(uint64_t ticks)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(ticks, &ns);
+	return ns / 1000;
+}
+
+/* The whole transfer, in this thread. bp is finished (and may be gone) on
+ * return. ahead: called by the card's read-ahead worker. */
 static void
-b2l_strategy(struct buf *bp)
+b2l_strategy_now(struct buf *bp, int ahead)
 {
 	struct b2l_disk *d = b2l_disk_of(buf_device(bp));
 	struct b2l_ufs_view *v = b2l_view(buf_device(bp));
@@ -115,6 +136,8 @@ b2l_strategy(struct buf *bp)
 	size_t done = 0;
 	caddr_t data = NULL;
 	int error = 0;
+	int card = d == &b2l_disks[B2L_DISK_SD], reading = (buf_flags(bp) & B_READ) != 0;
+	uint64_t asked = 0, begun = 0, ended = 0;
 	buf_setresid(bp, count);
 	if (!v) {
 		error = ENXIO;
@@ -123,7 +146,9 @@ b2l_strategy(struct buf *bp)
 	} else if (buf_blkno(bp) < 0) {
 		error = EINVAL;
 	} else {
+		if (card) asked = mach_absolute_time();
 		lck_mtx_lock(&b2l_ufs_disk_lock);
+		if (card) begun = mach_absolute_time();
 		uint64_t block = (uint64_t)buf_blkno(bp);
 		if (block > UINT64_MAX / v->sector_size) {
 			error = EINVAL;
@@ -136,11 +161,29 @@ b2l_strategy(struct buf *bp)
 				    block * v->sector_size, count, data, &done);
 			buf_unmap(bp);
 		}
+		if (card) ended = mach_absolute_time();
+		if (card && b2l_sd_trace.open && done)
+			b2l_sd_trace_add(&b2l_sd_trace, b2l_sd_trace_kind(buf_flags(bp)),
+			    v->base / 512 + block * v->sector_size / 512, (uint32_t)done / 512,
+			    b2l_sd_us(begun) / 1000, b2l_sd_us(ended - begun));
 		lck_mtx_unlock(&b2l_ufs_disk_lock);
 	}
+	if (ended)
+		b2l_ra_account(&b2l_sd_queue, ahead ? B2L_RA_AHEAD : reading ? B2L_RA_DEMAND : B2L_RA_WRITE,
+		    (uint32_t)done, begun - asked, ended - begun);
 	buf_setresid(bp, count - (uint32_t)done);
 	if (error) buf_seterror(bp, error);
 	buf_biodone(bp);
+}
+
+static void
+b2l_strategy(struct buf *bp)
+{
+	int card = b2l_disk_of(buf_device(bp)) == &b2l_disks[B2L_DISK_SD];
+	if (card && b2l_ra_eligible(buf_flags(bp)) && b2l_ra_submit(&b2l_sd_queue, bp)) return;
+	if (card) b2l_ra_demand_begin(&b2l_sd_queue);
+	b2l_strategy_now(bp, 0);
+	if (card) b2l_ra_demand_end(&b2l_sd_queue);
 }
 
 static int
@@ -860,6 +903,141 @@ b2l_sd_flash_sync(void)
 	return error;
 }
 
+static uint64_t
+b2l_sd_ms(uint64_t ticks)
+{
+	return b2l_sd_us(ticks) / 1000;
+}
+
+/* One line on what the card did since the last one: per kind, transfers, KiB,
+ * ms spent waiting for the disk and ms in the transfer. waits= is how often
+ * the transport put a thread to sleep or polled again. */
+static void
+b2l_sd_report(void)
+{
+	static struct b2l_ra_stats last;
+	static uint64_t last_waits;
+	struct b2l_ra_stats s;
+	unsigned deepest;
+	uint64_t longest;
+	if (!b2l_ra_delta(&b2l_sd_queue, &last, &s, &deepest, &longest)) return;
+	uint64_t waits = b2l_sd_transport_waits();
+	const struct b2l_ra_count *r = &s.kind[B2L_RA_DEMAND], *a = &s.kind[B2L_RA_AHEAD], *w = &s.kind[B2L_RA_WRITE];
+	b2l_diag_record("B2L SD PERF: ms=%llu read=%llu/%lluK wait=%llu busy=%llu max=%llu ahead=%llu/%lluK wait=%llu busy=%llu write=%llu/%lluK wait=%llu busy=%llu sizes=%llu/%llu/%llu/%llu deep=%u full=%llu held=%llu waits=%llu\n",
+	    b2l_early_ms(), r->ops, r->bytes >> 10, b2l_sd_ms(r->wait), b2l_sd_ms(r->busy), b2l_sd_ms(longest),
+	    a->ops, a->bytes >> 10, b2l_sd_ms(a->wait), b2l_sd_ms(a->busy),
+	    w->ops, w->bytes >> 10, b2l_sd_ms(w->wait), b2l_sd_ms(w->busy),
+	    s.size[0], s.size[1], s.size[2], s.size[3], deepest, s.full, s.held, waits - last_waits);
+	last_waits = waits;
+}
+
+/* Does the queued reads and, in between, reports: every 2 s while the system
+ * starts, every 10 s until ten minutes, then once a minute. */
+static void
+b2l_sd_worker(__unused void *arg, __unused wait_result_t result)
+{
+	uint64_t reported = 0;
+	for (;;) {
+		struct buf *bp = b2l_ra_next(&b2l_sd_queue, 2);
+		if (bp) b2l_strategy_now(bp, 1);
+		uint64_t now = b2l_sd_ms(mach_absolute_time());
+		if (now - reported >= (now < 180000 ? 2000 : now < 600000 ? 10000 : 60000)) {
+			reported = now;
+			b2l_sd_report();
+		}
+	}
+}
+
+/* Boot argument b2l_sd_async=0: every read in its caller, as before; the
+ * thread then only reports. */
+static void
+b2l_sd_worker_start(void)
+{
+	thread_t thread;
+	int on = 1;
+	(void)PE_parse_boot_argn("b2l_sd_async", &on, sizeof(on));
+	if (kernel_thread_start(b2l_sd_worker, NULL, &thread) != KERN_SUCCESS) {
+		printf("B2L SD: no read-ahead thread; reads stay in their callers\n");
+		return;
+	}
+	thread_deallocate(thread);
+	lck_mtx_lock(&b2l_sd_queue_lock);
+	b2l_sd_queue.enabled = on != 0;
+	lck_mtx_unlock(&b2l_sd_queue_lock);
+	printf("B2L SD: read-ahead %s\n", on ? "in the background" : "in its caller (b2l_sd_async=0)");
+}
+
+/* Three minutes of trace, then its text at about 10 KB/s: the log keeps up,
+ * and the system has started by then. */
+#define B2L_SD_TRACE_ENTRIES 100000U
+#define B2L_SD_TRACE_MS 180000U
+extern void IOSleep(unsigned int milliseconds);
+extern kern_return_t thread_terminate(thread_t);
+static void
+b2l_sd_trace_worker(__unused void *arg, __unused wait_result_t result)
+{
+	static char line[1000];
+	unsigned at = 0;
+	size_t n;
+	while (b2l_sd_ms(mach_absolute_time()) < B2L_SD_TRACE_MS) IOSleep(1000);
+	lck_mtx_lock(&b2l_ufs_disk_lock);
+	b2l_sd_trace.open = 0;
+	lck_mtx_unlock(&b2l_ufs_disk_lock);
+	b2l_diag_record("B2L SD TRACE begin: entries=%u lost=%u until_ms=%u\n", b2l_sd_trace.count, b2l_sd_trace.lost, B2L_SD_TRACE_MS);
+	while ((n = b2l_sd_trace_line(&b2l_sd_trace, &at, line, sizeof(line)))) {
+		b2l_log_append_bytes(line, n);
+		IOSleep(100);
+	}
+	b2l_diag_record("B2L SD TRACE end: entries=%u\n", at);
+	kfree_data(b2l_sd_trace.entry, B2L_SD_TRACE_ENTRIES * sizeof(struct b2l_sd_trace_entry));
+	b2l_sd_trace.entry = NULL;
+	thread_terminate(current_thread());
+}
+
+/* Boot argument b2l_sd_trace=1. Off otherwise: its text was two thirds of a boot's log. */
+static void
+b2l_sd_trace_start(void)
+{
+	thread_t thread;
+	int on = 0;
+	(void)PE_parse_boot_argn("b2l_sd_trace", &on, sizeof(on));
+	if (!on) return;
+	b2l_sd_trace.entry = kalloc_data(B2L_SD_TRACE_ENTRIES * sizeof(struct b2l_sd_trace_entry), Z_WAITOK | Z_ZERO);
+	if (!b2l_sd_trace.entry) return;
+	b2l_sd_trace.capacity = B2L_SD_TRACE_ENTRIES;
+	if (kernel_thread_start(b2l_sd_trace_worker, NULL, &thread) != KERN_SUCCESS) return;
+	thread_deallocate(thread);
+	lck_mtx_lock(&b2l_ufs_disk_lock);
+	b2l_sd_trace.open = 1;
+	lck_mtx_unlock(&b2l_ufs_disk_lock);
+}
+
+/* The least the system reads around a missing page. XNU's 32 KiB suit
+ * internal storage; a command to the card costs about 0.45 ms before any data
+ * comes, as much as 45 KiB take on the bus. From there XNU goes up to 512 KiB
+ * by itself for files whose extra pages get used. Boot argument
+ * b2l_pagein_kb=N: 16 to 512, 32 as XNU has it. */
+#define B2L_PAGEIN_KB 128U
+extern unsigned int preheat_min_bytes, preheat_max_bytes;
+static unsigned
+b2l_pagein_bytes(unsigned kb, unsigned page, unsigned most)
+{
+	unsigned bytes = kb * 1024;
+	if (kb < 16 || kb > 512 || bytes > most || bytes < page || bytes % page) return 0;
+	return bytes;
+}
+
+static void
+b2l_pagein_size(void)
+{
+	unsigned kb = B2L_PAGEIN_KB, before = preheat_min_bytes;
+	(void)PE_parse_boot_argn("b2l_pagein_kb", &kb, sizeof(kb));
+	unsigned bytes = b2l_pagein_bytes(kb, PAGE_SIZE, preheat_max_bytes);
+	if (bytes) preheat_min_bytes = bytes;
+	printf("B2L SD: page-ins read %u KiB at least (was %u, at most %u)%s\n", preheat_min_bytes / 1024,
+	    before / 1024, preheat_max_bytes / 1024, bytes ? "" : "; b2l_pagein_kb refused");
+}
+
 void
 b2l_ufs_disk_init(void)
 {
@@ -867,6 +1045,7 @@ b2l_ufs_disk_init(void)
 	struct b2l_ufs_geometry geometry;
 	struct b2l_sd_geometry card;
 	int ufs_ready = 0, sd_ready = 0;
+	b2l_diag_record("B2L TIME: storage begins ms=%llu\n", b2l_early_ms());
 	int error = b2l_ufs_transport_init(&geometry);
 	if (error) {
 		printf("B2L UFS: transport unavailable error=%d; root search unchanged\n", error);
@@ -878,6 +1057,7 @@ b2l_ufs_disk_init(void)
 		ufs_ready = !b2l_disk_start(ufs, geometry.block_count, geometry.block_size);
 	}
 	/* ENOENT: the loader handed no card over. Nothing to say, nothing changes. */
+	b2l_diag_record("B2L TIME: UFS done, card begins ms=%llu\n", b2l_early_ms());
 	error = b2l_sd_transport_init(&card);
 	if (error) {
 		if (error != ENOENT) printf("B2L SD: transport unavailable error=%d; card ignored\n", error);
@@ -889,7 +1069,14 @@ b2l_ufs_disk_init(void)
 		sd->reader.max_io_bytes = B2L_SD_MAX_TRANSFER_BYTES;
 		sd->sync = b2l_sd_transport_sync;
 		sd_ready = !b2l_disk_start(sd, card.block_count, card.block_size);
+		if (sd_ready) {
+			b2l_sd_worker_start();
+			b2l_sd_trace_start();
+			/* Only with the root on the card: UFS keeps XNU's. */
+			if (b2l_root_on_card()) b2l_pagein_size();
+		}
 	}
+	b2l_diag_record("B2L TIME: card done ms=%llu\n", b2l_early_ms());
 	/* One console log a boot. With the root on the card it goes to the card's
 	 * b2llog when that is usable; a UFS root keeps the SYSTEM tail. Either
 	 * falls back to the other. */
@@ -913,4 +1100,5 @@ b2l_ufs_disk_init(void)
 		b2l_disk_partitions(sd);
 		printf("B2L SD: native BSD devices ready; only a validated HFS b2lroot partition can be a writable root\n");
 	}
+	b2l_diag_record("B2L TIME: storage ready ms=%llu\n", b2l_early_ms());
 }

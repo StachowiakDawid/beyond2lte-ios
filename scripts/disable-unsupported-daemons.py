@@ -11,6 +11,17 @@ an xpcproxy, a dyld start and a 32 MiB shared-region unnest per launch):
   com.apple.fairplayd.H2   no secure enclave; exits with status 190
   com.apple.identityservicesd  cannot make its keybag-protected key; retries
                            identity generation all boot (0193)
+  com.apple.nanotimekitcompaniond  Watch faces; quits because the Watch app is
+                           not installed, and the message that started it stays
+                           unread, so launchd starts it again at once
+  com.apple.lskdd          FairPlay streaming keys; the same loop, once a second
+  com.apple.prngseedd      seeds from the secure enclave; the same loop
+  com.apple.watchdogd      finds our watchdog driver switched off and exits; a
+                           message to it stays unread, so launchd restarts it
+                           every 10 s for ever
+
+com.apple.WebBookmarks.webbookmarksd was meant to be here, under a wrong name,
+while this iOS had no Safari. It has one now, which needs that job: leave it on.
 
 The script writes launchd's own override file,
 /private/var/db/com.apple.xpc.launchd/disabled.plist, exactly what
@@ -34,6 +45,12 @@ JOBS = {
     # big-number keys (~60 s of CPU in all), then fails on a keybag-protected
     # P-256 key (SecKeyCreateRandomKey -26276). No activation or network here.
     'com.apple.identityservicesd': 'no keybag-protected key generation (endless identity retries)',
+    'com.apple.nanotimekitcompaniond': 'no Watch app in this iOS (exit 0 every 10 s)',
+    # Quits before it reads the message that started it, so launchd starts it
+    # again at once: about once a second from minute 7 on (boot 31: 3037 times).
+    'com.apple.lskdd': 'FairPlay keys need the secure enclave (exit 92 every second)',
+    'com.apple.prngseedd': 'seputil, no secure enclave (exit 0 every 10 s)',
+    'com.apple.watchdogd': 'the watchdog driver says it is off (exit 0 every 10 s)',
 }
 RELATIVE = 'private/var/db/com.apple.xpc.launchd/disabled.plist'
 

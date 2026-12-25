@@ -1,0 +1,39 @@
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -135,6 +135,9 @@
+ #include <security/mac_framework.h>
+ #endif
+ #include <os/overflow.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <pexpert/pexpert.h>
++#endif
+ 
+ /*
+  * this function implements the same logic as dyld's "dyld_fall_2020_os_versions"
+@@ -475,6 +478,26 @@
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/*
++	 * iOS flushes new JIT code with ic ivau alone, which these cores do not find enough, so WebKit runs stale
++	 * code and dies on valid instructions. With the flush corrected in the kernel, ios-b1lte's phone froze as
++	 * soon as the JIT ran (its B1L-0218 to 0223). So WebKit gets the answer of a process without the JIT
++	 * entitlement and JavaScriptCore interprets: slower pages. From ios-b1lte (B1L-0283).
++	 * The boot argument b2l_wk_jit=1 gives the JIT back.
++	 */
++	if (flags & MAP_JIT) {
++		char b2l_name[2 * MAXCOMLEN + 1];
++		int b2l_wk_jit = 0;
++
++		proc_name(proc_pid(p), b2l_name, sizeof(b2l_name));
++		if (strncmp(b2l_name, "com.apple.WebKit", 16) == 0 &&
++		    !(PE_parse_boot_argn("b2l_wk_jit", &b2l_wk_jit, sizeof(b2l_wk_jit)) && b2l_wk_jit != 0)) {
++			printf("B2L: JIT mapping refused for %s[%d]\n", b2l_name, proc_pid(p));
++			return EPERM;
++		}
++	}
++#endif
+ 	/* Entitlement check against code signing monitor */
+ 	if ((flags & MAP_JIT) && (vm_map_csm_allow_jit(user_map) != KERN_SUCCESS)) {
+ 		printf("[%d] code signing monitor denies JIT mapping\n", proc_pid(p));

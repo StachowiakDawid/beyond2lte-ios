@@ -33,14 +33,30 @@ int main(void){
    assert(r.structure[9]==2&&r.structure[10]==1&&r.structure[11]==3);
    for(size_t i=12;i<256;i++)assert(r.structure[i]==0);
    for(size_t cap=0;cap<12;cap++){c.structure_output_capacity=cap;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NO_SPACE);zero_reply(&r);}
-   c.structure_output_capacity=12;n=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NOT_FOUND);zero_reply(&r);
-   n=UINT64_MAX;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NOT_FOUND);zero_reply(&r);
+   c.structure_output_capacity=12;/* any bag has the same state */
+   n=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS&&r.structure_size==12);
+   n=UINT64_MAX;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS&&r.structure_size==12);
    n=0;c.scalar_input_count=0;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
    c.scalar_input_count=1;c.scalar_output_capacity=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
    c.scalar_output_capacity=0;c.structure_input=&n;c.structure_input_size=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
  }
  c=(struct b2l_aks_call){0};
  c.selector=6;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_UNSUPPORTED);zero_reply(&r);
+ /* Wrap and unwrap: a round trip for every size, exact space, and refusals that leave no bytes behind. */
+ for(unsigned size=0;size<=72;size++){
+   uint8_t key[72],wrapped[80];uint64_t hc[2]={0,6};
+   for(unsigned i=0;i<72;i++)key[i]=(uint8_t)(i*31+7);
+   struct b2l_aks_call w={10,hc,2,key,size,1,size+8u};
+   enum b2l_aks_result z=b2l_aks_dispatch(&s,&w,&r);
+   if(size==0||size>64){assert(z==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);continue;}
+   assert(z==B2L_AKS_SUCCESS&&r.structure_size==size+8&&r.scalar_count==1&&r.scalars[0]==6);
+   memcpy(wrapped,r.structure,size+8);
+   w.structure_output_capacity=size+7u;assert(b2l_aks_dispatch(&s,&w,&r)==B2L_AKS_NO_SPACE);zero_reply(&r);
+   struct b2l_aks_call u={11,hc,2,wrapped,size+8u,0,size};
+   assert(b2l_aks_dispatch(&s,&u,&r)==B2L_AKS_SUCCESS&&r.structure_size==size&&!memcmp(r.structure,key,size));
+   u.structure_output_capacity=size-1u;assert(b2l_aks_dispatch(&s,&u,&r)==B2L_AKS_NO_SPACE);zero_reply(&r);
+   u.structure_output_capacity=size;wrapped[2]^=1;assert(b2l_aks_dispatch(&s,&u,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
+ }
  /* Exhaust actual shapes; zero structure capacity: only the three original shapes may succeed. */
  for(unsigned sel=0;sel<256;sel++)for(unsigned in=0;in<6;in++)for(unsigned out=0;out<6;out++)for(unsigned st=0;st<3;st++){
    uint64_t a[6]={0};uint8_t bytes[2]={0};struct b2l_aks_client q={1,0};

@@ -434,6 +434,25 @@ static void mock_write(void *context, uint32_t offset, uint32_t value)
 static uint64_t mock_clock(void *context) { (void)context; return ++m.now; }
 static void mock_pause(void *context) { (void)context; m.now += 10; }
 
+/* The data moves with the status reads, so a sleep stands for the pauses it
+ * replaces. Only a DMA read may sleep: once for what the bus needs, less an
+ * eighth, from 64 blocks on, and then in short steps. */
+static int sleeping;
+static unsigned long_sleeps, short_sleeps;
+static void mock_sleep(void *context, uint64_t ticks)
+{
+    (void)context;
+    assert(m.dma_cmd == 1 && (engine_on() || (m.idsts & B2L_SD_IDSTS_FBE)));
+    if (ticks != 44) {
+        uint64_t least = (uint64_t)m.reg[B2L_SD_BYTCNT / 4] / 512 * 132;
+        assert(m.reg[B2L_SD_BYTCNT / 4] >= 64 * 512 && ticks == least - least / 8);
+        long_sleeps++;
+    } else {
+        short_sleeps++;
+    }
+    for (uint64_t t = 0; t < ticks; t += 11) { tick(); m.now += 11; }
+}
+
 static struct b2l_sd_io io;
 static void fresh(unsigned item)
 {
@@ -454,6 +473,7 @@ static void fresh(unsigned item)
     for (size_t i = 0; i < sizeof(m.image); i++) m.image[i] = (unsigned char)(i * 31 + i / 512);
     io = (struct b2l_sd_io){ .read = mock_read, .write = mock_write, .clock = mock_clock,
         .pause = mock_pause, .command_ticks = 1000, .data_ticks = 5000, .busy_ticks = 10000 };
+    if (sleeping) { io.sleep = mock_sleep; io.block_ticks = 132; io.poll_ticks = 44; }
 }
 
 static struct b2l_sd_dma dma;
@@ -548,6 +568,7 @@ static void dma_read_tests(unsigned item, int trickle, int latch)
     assert(!b2l_sd_dma_read_blocks(&io, 100, 128, out + 1) && !memcmp(out + 1, m.image + 100 * 512, 65536));
     assert(!b2l_sd_dma_read_blocks(&io, BLOCKS - 256, 256, out + 1));
     assert(!memcmp(out + 1, m.image + (BLOCKS - 256) * 512, 131072) && out[131073] == 0xa5);
+    assert(!sleeping == !long_sleeps && !(long_sleeps % 2));
     assert(m.dma_commands == 3 && m.idmac_resets == 3 && m.dma_resets == 3 && !m.stops);
     assert_engine_off();
     /* Larger than the bounce buffer: not by DMA. The transfer picks PIO. */
@@ -887,14 +908,22 @@ int main(void)
 {
     inherit_tests();
     uhs_inherit_tests();
-    for (unsigned item = 4; item <= 8; item += 4)
-        for (int trickle = 0; trickle < 2; trickle++)
-            for (int latch = 0; latch < 2; latch++) {
-                dma_read_tests(item, trickle, latch);
-                dma_write_tests(item, trickle, latch);
-            }
-    dma_fault_tests();
-    dma_threshold_tests();
+    for (sleeping = 0; sleeping < 2; sleeping++) {
+        for (unsigned item = 4; item <= 8; item += 4)
+            for (int trickle = 0; trickle < 2; trickle++)
+                for (int latch = 0; latch < 2; latch++) {
+                    dma_read_tests(item, trickle, latch);
+                    dma_write_tests(item, trickle, latch);
+                }
+        dma_fault_tests();
+        dma_threshold_tests();
+    }
+    assert(long_sleeps && short_sleeps);
+    /* An unknown card clock: only the short steps. */
+    sleeping = 0; fresh(8); io.sleep = mock_sleep; io.poll_ticks = 44;
+    assert(!b2l_sd_inherit(&io)); dma_on(131072); long_sleeps = 0;
+    { static unsigned char out[65536];
+      assert(!b2l_sd_dma_read_blocks(&io, 5, 128, out) && !memcmp(out, m.image + 5 * 512, 65536) && !long_sleeps); }
     for (unsigned item = 4; item <= 8; item += 4) {
         for (int trickle = 0; trickle < 2; trickle++) {
             read_tests(item, trickle);

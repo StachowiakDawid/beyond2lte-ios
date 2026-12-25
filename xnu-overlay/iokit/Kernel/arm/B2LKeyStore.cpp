@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Bounded IOUserClient adapter for the B2L volatile no-passcode development ABI.
- * Unsupported cryptographic operations never return fabricated wrapped keys.
+ * Keychain item keys are "wrapped" without protection (b2l_aks_core.c); other key operations are refused.
  */
 #ifndef B2L_AKS_HOST_TEST
 #include <IOKit/IOService.h>
@@ -21,6 +21,13 @@ static bool b2l_aks_enabled(void)
 /* Globally saturating, concurrency-safe diagnostic budget; never log payloads. */
 static void b2l_aks_log(uint32_t selector,IOReturn result)
 {
+    static uint32_t fails;
+    /* Failures have a budget of their own: they name the selectors iOS still needs. */
+    if(result!=kIOReturnSuccess){
+        if(os_atomic_load(&fails,relaxed)<64&&os_atomic_inc_orig(&fails,relaxed)<64)
+            IOLog("B2L AKS: selector=%u result=0x%x\n",selector,(unsigned)result);
+        return;
+    }
     static uint32_t count;uint32_t n=os_atomic_load(&count,relaxed);
     while(n<24){
         if(os_atomic_cmpxchgv(&count,n,n+1,&n,relaxed)){
@@ -43,7 +50,7 @@ bool AppleKeyStore::start(IOService*provider)
     }
     setProperty("B2LDevelopmentVolatileNoPasscode",true);
     registerService();
-    IOLog("B2L AKS: volatile no-passcode service registered; no SEP or wrapped-key support\n");
+    IOLog("B2L AKS: volatile no-passcode service registered; no SEP, keychain keys are not protected\n");
     return true;
 }
 class AppleKeyStoreUserClient : public IOUserClient {

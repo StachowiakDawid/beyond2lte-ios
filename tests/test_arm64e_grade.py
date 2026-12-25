@@ -63,7 +63,9 @@ assert(host==CPU_SUBTYPE_ARM64_V8);
 assert(!b2l_arm64e_current_task());current=&process;
 process.p_cputype=CPU_TYPE_ARM64;process.p_cpusubtype=CPU_SUBTYPE_ARM64E|CPU_SUBTYPE_PTRAUTH_ABI;
 assert(b2l_arm64e_current_task());process.p_cputype=7;assert(!b2l_arm64e_current_task());
-process.p_cputype=CPU_TYPE_ARM64;process.p_cpusubtype=CPU_SUBTYPE_ARM64_V8;assert(!b2l_arm64e_current_task());
+process.p_cputype=CPU_TYPE_ARM64;process.p_cpusubtype=CPU_SUBTYPE_ARM64_V8;
+/* a plain arm64 program runs the arm64e system libraries as well */
+assert(b2l_arm64e_current_task());current=0;assert(!b2l_arm64e_current_task());
 puts("Actual-source ARM64e grade/process opt-in gate PASS");return 0;}
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-grade-') as d:

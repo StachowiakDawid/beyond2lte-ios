@@ -13,6 +13,7 @@
 #include "b2l_cache_exclusion.h"
 #include <arm64/b2l_arm64e_compat.h>
 #include <arm64/b2l_early.h>
+#include <arm64/b2l_diag.h>
 #include <machine/machine_routines.h>
 #include <kern/thread.h>
 #include <mach/thread_info.h>
@@ -298,6 +299,7 @@ static void worker(void*arg,wait_result_t why __unused){
  }
 }
 void b2l_native_cache_before_init(void){
+ b2l_diag_record("B2L TIME: root mounted, before launchd ms=%llu\n",b2l_early_ms());
  if(precompiled_root()){printf("B2L NCACHE: precompiled root; pre-init apply, learning and workers skipped\n");return;}
  if(!enabled()||!storage_ready){printf("B2L NCACHE: unavailable; emulation retained\n");return;}
  DTEntry dt;const void*prop;unsigned n;uint64_t range[2];

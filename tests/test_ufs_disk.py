@@ -48,6 +48,7 @@ def main():
 #include <string.h>
 #include <sys/types.h>
 #include <sys/fcntl.h>
+#include <time.h>
 #include "b2l_ufs_core.h"
 #include "b2l_ufs_transport.h"
 #include "b2l_sd_transport.h"
@@ -62,6 +63,9 @@ def main():
 #define minor(x) ((unsigned)(x) & 0xffffU)
 #define makedev(m,n) ((dev_t)(((unsigned)(m)<<16)|(n)))
 #define B_READ 1
+#define B_ASYNC 2
+#define B_CLUSTER 0x40
+#define B_PAGEIO 0x80
 #define DKIOCGETBLOCKSIZE 1
 #define DKIOCGETPHYSICALBLOCKSIZE 2
 #define DKIOCGETBLOCKCOUNT 3
@@ -82,7 +86,7 @@ def main():
 #define UIO_WRITE 1
 struct proc;
 struct uio { int64_t offset, resid; int rw; unsigned char *data; size_t cursor; size_t iov_len[8]; unsigned iov_index,iov_count; };
-struct buf { dev_t dev; uint32_t count,resid; int flags,error,completed,mapped; int64_t blkno; unsigned char *data; };
+struct buf { dev_t dev; uint32_t count,resid; int flags,error,completed,mapped; int64_t blkno; unsigned char *data; void *drv; };
 static unsigned held, read_calls, write_calls, sync_calls, map_calls, fault_call, fault_write_call;
 static int map_error, sync_error, move_error, move_calls, fault_move_call, b2l_ufs_disk_lock;
 static unsigned char image[256*4096], scratch[4096], sd_scratch[4096];
@@ -116,6 +120,15 @@ static int host_printf(const char *fmt,...){va_list ap;va_start(ap,fmt);int n=vs
 static void lck_mtx_lock(int *l){(void)l; assert(!held);held=1;}
 static void lck_mtx_unlock(int *l){(void)l;assert(held);held=0;}
 static dev_t buf_device(struct buf*b){return b->dev;}
+typedef int lck_mtx_t;
+#define PRIBIO 16
+static void *buf_drvdata(struct buf*b){return b->drv;}
+static void buf_setdrvdata(struct buf*b,void*p){b->drv=p;}
+static unsigned sleeps,wakeups;static uint64_t host_now;
+static void wakeup(void*c){(void)c;wakeups++;}
+static int msleep(void*c,lck_mtx_t*l,int pri,const char*why,struct timespec*t){(void)c;(void)l;(void)pri;(void)why;assert(held&&t);sleeps++;return 35;}
+static uint64_t mach_absolute_time(void){return ++host_now;}
+static void absolutetime_to_nanoseconds(uint64_t t,uint64_t*ns){*ns=t*1000;}
 static uint32_t buf_count(struct buf*b){return b->count;}
 static void buf_setresid(struct buf*b,uint32_t n){b->resid=n;}
 static int buf_flags(struct buf*b){return b->flags;}
@@ -174,8 +187,11 @@ static int sd_write(uint64_t lba,uint32_t count,const void*in){
 }
 static int sd_sync(void){assert(held);sd_sync_calls++;return 0;}
 '''.replace("DISK_TYPES", disk_types).replace("DISK_TABLE", disk_table)
-    bodies = "\n".join(function(source, name) for name in
-                         ("b2l_disk_of", "b2l_view", "b2l_minor", "b2l_open", "b2l_strategy", "b2l_write", "b2l_ioctl_common",
+    queue = "static int b2l_sd_queue_lock;\n" + (dev_root / "b2l_sd_readahead.h").read_text() + \
+        (dev_root / "b2l_sd_trace.h").read_text() + "static struct b2l_sd_trace b2l_sd_trace;\n" + \
+        "static struct b2l_ra_queue b2l_sd_queue = { .lock = &b2l_sd_queue_lock };\n"
+    bodies = queue + "\n".join(function(source, name) for name in
+                         ("b2l_disk_of", "b2l_view", "b2l_minor", "b2l_open", "b2l_sd_us", "b2l_strategy_now", "b2l_strategy", "b2l_write", "b2l_ioctl_common",
                           "b2l_root_on_sd", "b2l_probe_selected", "b2l_root_holder", "b2l_root_disk", "b2l_ufs_root_device",
                           "b2l_ufs_root_name", "b2l_publish"))
     post = r'''
@@ -499,6 +515,60 @@ static void sd_disk_tests(void){
  sd_fixture();boot_rd="b2l-sd";SD->reader.write=NULL;b2l_probe_selected(SD);assert(!SD->root_index);
  b2l_probe_selected(UFS);assert(!b2l_root_index&&!b2l_root_holder()&&b2l_ufs_root_device(&dev)==ENXIO);
 }
+/* Which transfers the caller does and which the worker gets. */
+static void read_ahead_tests(void){
+ unsigned char out[8192],in[512];memset(in,0x77,sizeof(in));
+ const int ahead=B_READ|B_ASYNC|B_CLUSTER;struct buf b;
+ sd_fixture();boot_rd="b2l-sd";b2l_probe_selected(SD);memset(b2l_views,0,sizeof(b2l_views));
+ assert(!b2l_publish(UFS,0,0,256*512)&&!b2l_publish(SD,0,0,256*512)&&!b2l_publish(SD,2,32*512,16*512));
+ struct b2l_ra_queue *q=&b2l_sd_queue;q->stats=(struct b2l_ra_stats){0};
+#define GO(DEV,FLAGS,BLOCK,BYTES,DATA) (b=(struct buf){.dev=(DEV),.count=(BYTES),.flags=(FLAGS),.blkno=(BLOCK),.data=(DATA)},b2l_strategy(&b))
+ /* Off: everything in the caller. */
+ q->enabled=0;GO(512,ahead,4,8192,out);assert(b.completed&&!b.error&&!q->depth&&!memcmp(out,image+4*512,8192)&&!q->demand);
+ q->enabled=1;
+ /* Not queued: reads somebody waits for, page-ins, buffers without a UPL, writes, UFS. */
+ const int inline_flags[]={B_READ|B_CLUSTER,ahead|B_PAGEIO,B_READ|B_ASYNC,B_READ};
+ for(unsigned i=0;i<4;i++){GO(512,inline_flags[i],4,512,out);assert(b.completed&&!q->depth&&!q->demand);}
+ GO(514,B_ASYNC|B_CLUSTER,2,512,in);assert(b.completed&&!b.error&&!q->depth&&!memcmp(image+34*512,in,512));
+ GO(0,ahead,4,512,out);assert(b.completed&&!q->depth);
+ assert(q->stats.kind[B2L_RA_DEMAND].ops==5&&q->stats.kind[B2L_RA_WRITE].ops==1&&q->stats.kind[B2L_RA_WRITE].bytes==512&&!q->stats.queued);
+ /* Queued, untouched until the worker takes it, in order. */
+ struct buf many[B2L_RA_DEPTH+1];
+ for(unsigned i=0;i<=B2L_RA_DEPTH;i++){
+  many[i]=(struct buf){.dev=512,.count=512,.flags=ahead,.blkno=i,.data=out};unsigned calls=sd_read_calls;b2l_strategy(&many[i]);
+  assert(many[i].completed==(i==B2L_RA_DEPTH)&&sd_read_calls==calls+(i==B2L_RA_DEPTH));
+ }
+ assert(q->depth==B2L_RA_DEPTH&&q->deepest==B2L_RA_DEPTH&&q->stats.full==1&&q->stats.queued==B2L_RA_DEPTH);
+ for(unsigned i=0;i<B2L_RA_DEPTH;i++){
+  struct buf*n=b2l_ra_next(q,1);assert(n==&many[i]&&!n->completed);b2l_strategy_now(n,1);
+  assert(n->completed&&!n->error&&!n->resid&&!n->mapped&&!memcmp(out,image+i*512,512));
+ }
+ assert(!q->depth&&!q->head&&!q->tail&&q->stats.kind[B2L_RA_AHEAD].ops==B2L_RA_DEPTH);
+ unsigned slept=sleeps;assert(!b2l_ra_next(q,1)&&sleeps==slept+1);
+ /* Held back once while somebody waits, never for good. */
+ GO(512,ahead,1,512,out);b2l_ra_demand_begin(q);slept=sleeps;
+ assert(b2l_ra_next(q,1)==&b&&sleeps==slept+1&&q->stats.held==1);b2l_ra_demand_end(q);b2l_strategy_now(&b,1);assert(b.completed);
+ /* A short read and errors reach the buffer from the worker as well. */
+ GO(512,ahead,255,1024,out);assert(!b.completed&&b2l_ra_next(q,1)==&b);b2l_strategy_now(&b,1);assert(b.completed&&!b.error&&b.resid==512);
+ GO(512,ahead,-1,512,out);assert(b2l_ra_next(q,1)==&b);b2l_strategy_now(&b,1);assert(b.completed&&b.error==EINVAL&&b.resid==512);
+ GO(515,ahead,0,512,out);assert(b2l_ra_next(q,1)==&b);b2l_strategy_now(&b,1);assert(b.completed&&b.error==ENXIO&&b.resid==512);
+ /* The trace: whole-card blocks of what was transferred, by kind; no UFS,
+  * nothing that failed, nothing once full or closed. */
+ {struct b2l_sd_trace_entry e[6];struct b2l_sd_trace*t=&b2l_sd_trace;*t=(struct b2l_sd_trace){.entry=e,.capacity=6,.open=1};
+  GO(514,B_READ|B_CLUSTER|B_PAGEIO,2,1024,out);GO(512,B_READ|B_CLUSTER,7,512,out);GO(512,B_READ,9,512,out);GO(514,B_CLUSTER,2,512,in);
+  GO(0,B_READ,4,512,out);GO(515,B_READ,0,512,out);GO(512,B_READ,-1,512,out);
+  GO(512,ahead,1,512,out);assert(b2l_ra_next(q,1)==&b);b2l_strategy_now(&b,1);
+  const struct{char kind;uint32_t block;uint16_t blocks;}want[]={{'p',34,2},{'r',7,1},{'m',9,1},{'w',34,1},{'a',1,1}};
+  assert(t->count==5&&!t->lost);for(unsigned i=0;i<5;i++)assert(e[i].kind==want[i].kind&&e[i].block==want[i].block&&e[i].blocks==want[i].blocks);
+  GO(512,B_READ,1,512,out);GO(512,B_READ,1,512,out);assert(t->count==6&&t->lost==1);
+  t->open=0;GO(512,B_READ,1,512,out);assert(t->count==6&&t->lost==1);*t=(struct b2l_sd_trace){0};}
+ /* The report: what is new since the last one, and nothing for nothing. */
+ struct b2l_ra_stats last={0},d;unsigned deep;uint64_t longest;
+ assert(b2l_ra_delta(q,&last,&d,&deep,&longest)&&d.queued==q->stats.queued&&deep==B2L_RA_DEPTH&&longest);
+ assert(!b2l_ra_delta(q,&last,&d,&deep,&longest)&&!d.queued&&!deep&&!longest);
+ GO(512,B_READ,0,8192,out);assert(b2l_ra_delta(q,&last,&d,&deep,&longest)&&d.kind[B2L_RA_DEMAND].ops==1&&d.kind[B2L_RA_DEMAND].bytes==8192&&d.size[0]==1&&longest);
+ q->enabled=0;boot_rd=NULL;
+}
 static void run_read_tests(void){
  /* Opt-in whole-block runs: unaligned head and tail still go through scratch. */
  sd_fixture();for(size_t i=0;i<sizeof(image);i++)image[i]=(unsigned char)(i*29+i/512);
@@ -514,7 +584,7 @@ static void run_read_tests(void){
  assert(b2l_ufs_read_bytes(&SD->reader,255*512,1024,out,&done)==EINVAL&&done==0);
  free(out);
 }
-int main(void){sd_disk_tests();run_read_tests();auxiliary_view_test();gpt_tests();read_tests();write_view_tests();strategy_tests();write_adapter_tests();signature_tests();userdata_selector_tests();puts("UFS and SD GPT/root selection, write boundaries, RMW, strategy and flush tests passed");return 0;}
+int main(void){sd_disk_tests();read_ahead_tests();run_read_tests();auxiliary_view_test();gpt_tests();read_tests();write_view_tests();strategy_tests();write_adapter_tests();signature_tests();userdata_selector_tests();puts("UFS and SD GPT/root selection, write boundaries, RMW, strategy and flush tests passed");return 0;}
 '''
     with tempfile.TemporaryDirectory(prefix="b2l-ufs-test-") as td:
         path = Path(td)

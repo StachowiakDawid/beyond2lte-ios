@@ -1,0 +1,18 @@
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -458,6 +458,15 @@
+ 	mrs		x2, DAIF									// Load current DAIF
+ 	msr		DAIFSet, #(DAIFSC_STANDARD_DISABLE)		// Disable all asynchronous exceptions
+ 	at		s1e1w, x0									// Translation Stage 1 EL1
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/*
++	 * Arm's cores need this before PAR_EL1 may be read, as in mmu_kvtop.
++	 * Without it the answer is that of an earlier address translation; a
++	 * stale "invalid" made bcopy_phys_internal copy with preemption off,
++	 * where a source that is not in memory yet cannot be paged in (EFAULT).
++	 */
++	isb		sy
++#endif
+ 	mrs		x1, PAR_EL1									// Read result
+ 	msr		DAIF, x2									// Restore interrupt state
+ 	tbnz	x1, #0, L_mmu_kvtop_wpreflight_invalid		// Test Translation not valid

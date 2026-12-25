@@ -10,6 +10,7 @@
  * into recovery on its own, so a boot can be tested without anyone present.
  */
 #include <IOKit/IOLib.h>
+#include <arm64/b2l_retained.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/thread.h>
 #include <sys/reboot.h>
@@ -39,14 +40,19 @@ static uint32_t b2l_wdt_feed_count, b2l_run_seconds, b2l_run_flags;
 static uint32_t
 pmu_read(void *ctx __unused, uint32_t offset)
 {
-	return *(volatile uint32_t *)(b2l_power_pmu + offset);
+	b2l_ret_enter(B2L_RET_PMU, offset);
+	uint32_t v = *(volatile uint32_t *)(b2l_power_pmu + offset);
+	b2l_ret_leave(B2L_RET_PMU);
+	return v;
 }
 
 static void
 pmu_write(void *ctx __unused, uint32_t offset, uint32_t value)
 {
+	b2l_ret_enter(B2L_RET_PMU, offset | 1ull << 40);
 	*(volatile uint32_t *)(b2l_power_pmu + offset) = value;
 	__builtin_arm_dsb(15);
+	b2l_ret_leave(B2L_RET_PMU);
 }
 
 static int
@@ -66,14 +72,19 @@ static const struct b2l_power_io b2l_power_ops = { NULL, pmu_read, pmu_write, po
 static uint32_t
 wdt_read(void *ctx __unused, uint32_t offset)
 {
-	return *(volatile uint32_t *)(b2l_wdt_regs + offset);
+	b2l_ret_enter(B2L_RET_WDT, offset);
+	uint32_t v = *(volatile uint32_t *)(b2l_wdt_regs + offset);
+	b2l_ret_leave(B2L_RET_WDT);
+	return v;
 }
 
 static void
 wdt_write(void *ctx __unused, uint32_t offset, uint32_t value)
 {
+	b2l_ret_enter(B2L_RET_WDT, offset | 1ull << 40);
 	*(volatile uint32_t *)(b2l_wdt_regs + offset) = value;
 	__builtin_arm_dsb(15);
+	b2l_ret_leave(B2L_RET_WDT);
 }
 
 static const struct b2l_wdt_io b2l_wdt_ops = { NULL, wdt_read, wdt_write, pmu_read, pmu_write };

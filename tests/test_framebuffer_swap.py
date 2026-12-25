@@ -18,11 +18,9 @@ code=r'''
 #include <cstdarg>
 #include <climits>
 static unsigned spans;
-static void span_check(uintptr_t row,size_t a,size_t b,size_t n){
- ++spans;assert(a<b&&b<=n&&a%4==0&&b%4==0);
- assert((row+a)%64==0||a==0);assert((row+b)%64==0||b==n);
-}
-#define B2L_BLIT_SPAN_CHECK(row,a,b,n) span_check(row,a,b,n)
+// Whole 64-byte blocks only, also at the edge of a rectangle (boot 106).
+static void span_check(uintptr_t at,size_t n){++spans;assert(n&&at%64==0&&n%64==0);}
+#define B2L_BLIT_SPAN_CHECK(at,n) span_check((uintptr_t)(at),n)
 #include "B2LBlit.h"
 #define B2L_FB_LAYERS 4
 #define B2L_FB_FORMAT_BGRA 0x42475241
@@ -42,6 +40,7 @@ struct B2LSurface {
  uintptr_t kernelAddress(){return (uintptr_t)data;}
  void release(){assert(refs>0);--refs;}
 };
+static bool b2l_surface_gpu_wait(B2LSurface*,uint32_t){return true;}
 static B2LSurface surfaces[6];
 static B2LSurface *b2l_surface_copy(uint32_t id){
  if(id<1||id>5)return nullptr;++surfaces[id].refs;return &surfaces[id];
@@ -74,19 +73,20 @@ static void IOLockSleep(void*,void*,int){assert(locks==1);++sleeps;--locks;run_w
 static void IOLockWakeup(void*,void*,bool){++wakeups;}
 class AppleCLCD {
  public:
- uintptr_t fPixels;uintptr_t fPanelPixels=0;uint32_t fTopInset=0;uint32_t fWidth=4,fHeight=3,fRowBytes=20;
+ uintptr_t fPixels;uintptr_t fPanelPixels=0;uint32_t fTopInset=0;uint32_t fWidth=4,fHeight=3,fRowBytes=64;
  B2LSurface *fSurface=nullptr;void *fLock=nullptr;bool fConsolePaused=false;
  uint32_t fPerfSwaps=0,fPerfCopies=0,fPerfFull=0,fPerfReports=0,fPerfWaits=0,fCopyLogs=0,fFrames=0;
  uint64_t fPerfPixels=0,fPerfTicks=0,fPerfMaxTicks=0,fPerfWritten=0,fPerfWaitTicks=0;
  struct Layer { B2LSurface *s; int32_t sx, sy, dx, dy, w, h; };
  struct Job { uint32_t count; Layer layer[B2L_FB_LAYERS]; };
  Job fJob{};bool fBusy=false;thread_call_t fCopyCall=nullptr;uint8_t *fShadow=nullptr;bool fShadowValid=false;
- bool fDark=false,fScanout=false;uint8_t *fDarkRow=nullptr;uint32_t fPowerLogs=0;
+ bool fDark=false;uint8_t *fDarkRow=nullptr;uint32_t fPowerLogs=0;
  void swap(const uint8_t*);void waitIdle(void);void runCopy(void);bool displayPower(bool on);
  static void copyWorker(thread_call_param_t owner, thread_call_param_t unused);
- /* Scanout is off in this harness: every frame takes the copy path under test. */
+ /* Scanout is off in this harness (test_scanout.py has it): every frame is copied. */
  bool flipTo(B2LSurface*,const Layer*){return false;}
  void pointAtPanel(){}
+ bool keepShown(bool){return false;}
 };
 static AppleCLCD *the_fb;
 static void run_worker(){if(pending_owner){pending_owner=nullptr;AppleCLCD::copyWorker(the_fb,nullptr);}}
@@ -101,7 +101,7 @@ static void layer(uint8_t *client,unsigned i,unsigned id,unsigned mask=0,unsigne
  put(client,0x124+i*16,0);put(client,0x128+i*16,0);
  put(client,0x12c+i*16,w);put(client,0x130+i*16,h);
 }
-static uint8_t client[0x5a0],panel[68],shadow[60];
+static uint8_t client[0x5a0];alignas(64) static uint8_t panel[5*64],shadow[3*64];
 static AppleCLCD fb;
 static void fill(unsigned id){
  for(unsigned y=0;y<3;++y)for(unsigned x=0;x<4;++x)
@@ -109,18 +109,18 @@ static void fill(unsigned id){
 }
 static void check(unsigned id){
  for(unsigned y=0;y<3;++y){
-  assert(!memcmp(panel+4+y*20,surfaces[id].data+8+y*24,16));
-  for(unsigned x=16;x<20;++x)assert(panel[4+y*20+x]==0xa5);
+  assert(!memcmp(panel+64+y*64,surfaces[id].data+8+y*24,16));
+  for(unsigned x=16;x<64;++x)assert(panel[64+y*64+x]==0xa5);
  }
- for(unsigned x=0;x<4;++x)assert(panel[x]==0xa5&&panel[64+x]==0xa5);
+ for(unsigned x=0;x<64;++x)assert(panel[x]==0xa5&&panel[4*64+x]==0xa5);
  if(fb.fShadow&&fb.fShadowValid)
-  for(unsigned y=0;y<3;++y)assert(!memcmp(shadow+y*20,panel+4+y*20,16));
+  for(unsigned y=0;y<3;++y)assert(!memcmp(shadow+y*64,panel+64+y*64,16));
 }
 static void released(){for(unsigned i=1;i<=5;++i)assert(surfaces[i].refs==0);assert(locks==0&&!fb.fBusy);}
 static void present(unsigned i,unsigned id){memset(client,0,sizeof(client));layer(client,i,id);fb.swap(client+0x18);fb.waitIdle();}
 static uint64_t written(){uint64_t w=fb.fPerfWritten;fb.fPerfWritten=0;return w;}
 int main(){
- the_fb=&fb;fb.fPixels=(uintptr_t)(panel+4);
+ the_fb=&fb;fb.fPixels=(uintptr_t)(panel+64);
  for(unsigned id=1;id<=5;++id)fill(id);
 
  /* Synchronous fallback, no shadow: every layer slot, full writes. */
@@ -146,22 +146,22 @@ int main(){
  put(client,0x164,15);fb.swap(client+0x18);check(4);released();
 
  /* Worker and shadow. */
- fb.fCopyCall=(thread_call_t)1;fb.fShadow=shadow;memset(shadow,0,sizeof(shadow));written();
+ fb.fCopyCall=(thread_call_t)1;fb.fShadow=shadow;memset(shadow,0xa5,sizeof(shadow));written();
  // A partial first copy does not validate the shadow: still full writes.
  memset(panel,0xa5,sizeof(panel));memset(client,0,sizeof(client));layer(client,0,1,0,2,2);
  fb.swap(client+0x18);assert(surfaces[1].refs==1&&fb.fBusy&&pending_owner);  // queued, still referenced
  fb.waitIdle();released();assert(!fb.fShadowValid&&written()==16);
- for(unsigned y=0;y<2;++y)assert(!memcmp(panel+4+y*20,surfaces[1].data+8+y*24,8));
+ for(unsigned y=0;y<2;++y)assert(!memcmp(panel+64+y*64,surfaces[1].data+8+y*24,8));
  // A full copy validates it.
  present(0,1);check(1);released();assert(fb.fShadowValid&&written()==48);
  // Unchanged frame: nothing written to the panel.
  present(0,1);check(1);released();assert(written()==0);
- // One changed pixel: its 64-byte aligned span, here the whole 16-byte row.
- put(surfaces[1].data,8+1*24+2*4,0x12345678);present(0,1);check(1);released();assert(written()==16&&spans);
+ // One changed pixel: the 64-byte block it lies in, here the whole row.
+ put(surfaces[1].data,8+1*24+2*4,0x12345678);present(0,1);check(1);released();assert(written()==64&&spans);
  // Changes at both row ends: one span covering them.
- put(surfaces[1].data,8+2*24+0,0x1);put(surfaces[1].data,8+2*24+12,0x2);present(0,1);check(1);released();assert(written()==16);
- // A different full-screen surface rewrites only differing pixels.
- present(0,2);check(2);released();assert(written()==48);
+ put(surfaces[1].data,8+2*24+0,0x1);put(surfaces[1].data,8+2*24+12,0x2);present(0,1);check(1);released();assert(written()==64);
+ // A different full-screen surface rewrites only the blocks that differ.
+ present(0,2);check(2);released();assert(written()==192);
  surfaces[3]=surfaces[2];surfaces[3].refs=0;present(0,3);check(3);released();assert(written()==0);
 
  // The next SwapEnd waits for the queued copy before taking a new one.
@@ -183,38 +183,38 @@ int main(){
   for(unsigned e=0;e<edits;++e){unsigned y=rand()%3,x=rand()%4;
    put(surfaces[4].data,8+y*24+x*4,rand()%3?(uint32_t)rand():0);}
   for(unsigned y=0;y<3;++y)rows+=memcmp(before+8+y*24,surfaces[4].data+8+y*24,16)!=0;
-  present(0,4);check(4);released();uint64_t w=written();assert(w<=rows*16u&&(rows==0)==(w==0));
+  present(0,4);check(4);released();uint64_t w=written();assert(w<=rows*64u&&(rows==0)==(w==0));
  }
  assert(fb.fCopyLogs==64&&begins==64&&ends==64);   /* bounded, always paired */
 
  /* Display power (selector 12). Not available until enabled: nothing changes. */
  uint8_t black[16];for(unsigned x=0;x<4;++x)put(black,x*4,0xff000000);
- auto dark=[&]{for(unsigned y=0;y<3;++y){assert(!memcmp(panel+4+y*20,black,16));
-  for(unsigned x=16;x<20;++x)assert(panel[4+y*20+x]==0xa5);}
-  for(unsigned x=0;x<4;++x)assert(panel[x]==0xa5&&panel[64+x]==0xa5);};
+ auto dark=[&]{for(unsigned y=0;y<3;++y){assert(!memcmp(panel+64+y*64,black,16));
+  for(unsigned x=16;x<64;++x)assert(panel[64+y*64+x]==0xa5);}
+  for(unsigned x=0;x<64;++x)assert(panel[x]==0xa5&&panel[4*64+x]==0xa5);};
  assert(!fb.displayPower(false)&&!fb.fDark);check(4);
- fb.fDarkRow=black;assert(!fb.displayPower(false)&&!fb.fDark);check(4);   // argument absent
+ fb.fDarkRow=black;assert(fb.displayPower(false)&&fb.fDark);dark();            // argument absent: on
+ assert(fb.displayPower(true)&&!fb.fDark);check(4);
  blank_arg_present=true;assert(!fb.displayPower(false)&&!fb.fDark);check(4);  // b2l_fb_blank=0
  blank_arg=1;
- fb.fScanout=true;assert(!fb.displayPower(false)&&!fb.fDark);fb.fScanout=false;
  // On while on is accepted and does nothing.
  assert(fb.displayPower(true)&&!fb.fDark);check(4);
  // Off: the presented pixels go black, padding and guards stay, the shadow keeps the frame.
  written();assert(fb.displayPower(false)&&fb.fDark&&!fb.fBusy&&locks==0);dark();
- for(unsigned y=0;y<3;++y)assert(!memcmp(shadow+y*20,surfaces[4].data+8+y*24,16));
+ for(unsigned y=0;y<3;++y)assert(!memcmp(shadow+y*64,surfaces[4].data+8+y*24,16));
  assert(fb.displayPower(false)&&fb.fDark);dark();
  // Frames while off reach the shadow only, are released, and still count as presented.
  uint32_t frames=fb.fFrames;
  present(0,2);dark();released();assert(written()==0&&fb.fFrames==frames+1&&fb.fShadowValid);
- for(unsigned y=0;y<3;++y)assert(!memcmp(shadow+y*20,surfaces[2].data+8+y*24,16));
+ for(unsigned y=0;y<3;++y)assert(!memcmp(shadow+y*64,surfaces[2].data+8+y*24,16));
  // On: the newest frame comes back, and later frames take the dirty path again.
  assert(fb.displayPower(true)&&!fb.fDark&&!fb.fBusy&&locks==0);check(2);
  present(0,2);check(2);released();assert(written()==0);
- present(0,1);check(1);released();assert(written()==48);
+ present(0,1);check(1);released();assert(written()==192);
  // Off waits for a queued copy instead of painting under it.
  fill(5);memset(client,0,sizeof(client));layer(client,0,5);fb.swap(client+0x18);assert(fb.fBusy&&pending_owner);
  unsigned slept=sleeps;assert(fb.displayPower(false)&&sleeps==slept+1&&!pending_owner);dark();released();
- for(unsigned y=0;y<3;++y)assert(!memcmp(shadow+y*20,surfaces[5].data+8+y*24,16));
+ for(unsigned y=0;y<3;++y)assert(!memcmp(shadow+y*64,surfaces[5].data+8+y*24,16));
  // On without a whole frame in the shadow: stay black, the next frame fills the panel.
  fb.fShadowValid=false;assert(fb.displayPower(true)&&!fb.fDark);dark();
  written();present(0,3);check(3);released();assert(written()==48&&fb.fShadowValid);

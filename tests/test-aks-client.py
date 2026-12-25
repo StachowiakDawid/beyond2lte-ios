@@ -19,6 +19,7 @@ pre=r'''
 #define __unused __attribute__((unused))
 #endif
 #define os_atomic_load(p,order) (*(p))
+#define os_atomic_inc_orig(p,order) ((*(p))++)
 #define os_atomic_cmpxchgv(p,o,n,out,order) ((*(p)==(o))?(*(p)=(n),true):(*(out)=*(p),false))
 enum {kIODirectionIn=1,kIODirectionOut=2};
 using IOReturn=int;using IOByteCount=size_t;using UInt32=uint32_t;using task_t=void*;

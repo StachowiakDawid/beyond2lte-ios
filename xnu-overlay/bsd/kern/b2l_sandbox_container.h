@@ -47,13 +47,11 @@ b2l_sandbox_spawn_container(const void *attr, size_t n, const char **path)
     return len;
 }
 
-/* Record (or, for an exec without a container, clear) the owner's container. */
+/* Remember (or, for a length of 0, drop) the owner's container. */
 static void
-b2l_sandbox_container_record(uint64_t owner, const void *attr, size_t n)
+b2l_sandbox_container_store(uint64_t owner, const char *path, size_t len)
 {
-    const char *path;
-    size_t len = b2l_sandbox_spawn_container(attr, n, &path);
-    if (owner == 0) return;
+    if (owner == 0 || len >= B2L_SANDBOX_PATH_MAX) return;
     B2L_SANDBOX_CONTAINER_LOCK();
     struct b2l_sandbox_container *slot = NULL, *oldest = NULL;
     for (unsigned i = 0; i < B2L_SANDBOX_CONTAINERS; i++) {
@@ -72,6 +70,15 @@ b2l_sandbox_container_record(uint64_t owner, const void *attr, size_t n)
         memset(slot, 0, sizeof(*slot));
     }
     B2L_SANDBOX_CONTAINER_UNLOCK();
+}
+
+/* Record (or, for an exec without a container, clear) what launchd assigned. */
+static void
+b2l_sandbox_container_record(uint64_t owner, const void *attr, size_t n)
+{
+    const char *path;
+    size_t len = b2l_sandbox_spawn_container(attr, n, &path);
+    b2l_sandbox_container_store(owner, path, len);
 }
 
 /* Copy the owner's container into out (B2L_SANDBOX_PATH_MAX bytes); its length or 0. */

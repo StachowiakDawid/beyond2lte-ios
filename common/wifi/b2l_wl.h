@@ -5,12 +5,15 @@
  *   up      MAC address, firmware version, regulatory blob, country, events,
  *           interface up
  *   scan    one active scan of all channels; the results as a table
- *   join    WPA2-PSK (the firmware's own supplicant does the handshake; it
- *           is given the PMK, computed here from the passphrase), WPA3-SAE
- *           (the firmware is given the password) or an open network.
- *           Samsung's firmware for this phone (18.41.117) has no supplicant:
- *           it refuses sup_wpa and wpa_ie with -23, so a WPA2 join fails
- *           there until the handshake is done on the host
+ *   join    WPA2-PSK, WPA3-SAE (the firmware is given the password) or an
+ *           open network. Samsung's firmware for this phone (18.41.117) has
+ *           no supplicant (it refuses sup_wpa with -23), so for WPA2 the
+ *           firmware only associates and the four-way handshake runs here:
+ *           EAPOL frames from the access point never reach the operating
+ *           system, b2l_wpa.c answers them (from ios-pipa, MIT, by way of
+ *           the Galaxy S10 port ios-b1lte), and the pairwise and group keys
+ *           go into the firmware with the wsec_key iovar. Group rekeys are
+ *           answered the same way for as long as the network is joined
  *   frames  Ethernet frames out through the flow ring, in through the
  *           rx-complete ring; an upcall for the operating system's stack
  *   ip      a very small IPv4 end point of our own: it resolves and
@@ -28,13 +31,17 @@
 #ifndef B2L_WL_H
 #define B2L_WL_H
 #include "b2l_msgbuf.h"
+#include "b2l_wpa.h"
 
 #define WLC_UP                2u
 #define WLC_SET_INFRA         20u
+#define WLC_GET_RATE          12u         /* of the last frame sent, in units of 500 kbit/s */
+#define WLC_GET_BSSID         23u
 #define WLC_SET_SSID          26u
 #define WLC_DISASSOC          52u
 #define WLC_SET_PM            86u
 #define WLC_GET_RSSI          127u
+#define WLC_GET_PHY_NOISE     135u        /* dBm */
 #define WLC_SET_SCAN_CHANNEL_TIME 185u
 #define WLC_SET_SCAN_UNASSOC_TIME 187u
 #define WLC_GET_VAR           262u
@@ -55,6 +62,7 @@
 #define WL_E_MASK_BYTES       27u          /* the length brcmfmac uses with this firmware family */
 #define WL_STATUS_PARTIAL     8u
 #define WL_SUP_KEYED          6u
+#define WL_REASON_RSN_DIFFERS 17u         /* IEEE 802.11: an element of the handshake is not the beacon's */
 
 #define WL_SEC_PRIVACY        0x01u
 #define WL_SEC_WPA1           0x02u
@@ -67,14 +75,32 @@
 #define B2L_WL_SCAN_MS        12000u
 #define B2L_WL_JOIN_MS        15000u
 #define B2L_WL_CLM_CHUNK      1400u
+#define B2L_WL_IE_MAX         768u         /* of a beacon's elements, kept for whoever reads its protection */
+#define B2L_WL_EAPOL_MAX      640u         /* the longest key message b2l_wpa.c takes */
+#define B2L_WL_HANDSHAKE_MS   8000u        /* from the association to the keys */
+#define B2L_WL_TX_WAIT_MS     1000u
+
+/* Why a join failed, for whoever maps it to its own error numbers. */
+enum b2l_wl_join_error {
+	B2L_WL_JOIN_OK,
+	B2L_WL_JOIN_ARGUMENT,        /* refused before anything was sent */
+	B2L_WL_JOIN_NOT_FOUND,       /* no such network in range */
+	B2L_WL_JOIN_AUTH,            /* the handshake failed: most often a wrong passphrase */
+	B2L_WL_JOIN_TIMEOUT,
+	B2L_WL_JOIN_UNSUPPORTED,     /* a kind of network this station cannot join */
+	B2L_WL_JOIN_FAILED,          /* refused, lost, or the firmware failed */
+};
 
 struct b2l_wl_bss {
 	uint8_t bssid[6], ssid_len, channel, security;
 	int16_t rssi;
 	char ssid[33];
+	uint16_t capability, beacon, ie_len;
+	uint8_t ie[B2L_WL_IE_MAX];
 };
 
 struct b2l_wl {
+	char country[2];                /* the regulatory domain the firmware says it uses; 0: not known */
 	struct b2l_mb mb;
 	uint8_t io[B2L_MB_CTL_BYTES];
 	uint8_t mac[6];
@@ -89,6 +115,19 @@ struct b2l_wl {
 	uint32_t fail_event, fail_status, fail_reason;
 	uint8_t bssid[6], ssid_len;
 	char ssid[33];
+	enum b2l_wl_join_error join_error;   /* of the last join */
+	bool lost;                   /* a joined network went away by itself; the caller clears it */
+	/* WPA2-PSK on the host */
+	bool handshake;              /* EAPOL frames are ours while this is set */
+	bool msg2_sent;              /* this join's handshake has begun */
+	bool eapol_have;
+	uint16_t eapol_len;
+	uint8_t eapol[B2L_WL_EAPOL_MAX];
+	uint8_t rsn_ie[22];          /* the element we associate with, and repeat in message 2 */
+	uint8_t ap_bssid[6], ap_rsn[257];   /* whose beacon had which RSN element, for message 3; length in wpa */
+	bool rsn_unchecked;          /* set by the caller: join even if message 3 does not repeat it */
+	uint32_t rekeys;
+	struct lx_wpa wpa;
 	/* our own IPv4 end point; addresses in host byte order */
 	uint32_t ip, mask, gw;
 	bool answer;                 /* echo requests and ARP for `ip` are answered here */
@@ -480,11 +519,69 @@ b2l_wl_scan_bss(struct b2l_wl *w, const uint8_t *b, uint32_t n)
 	}
 	slot->rssi = (int16_t)b2l_mb_get16(b + 78);
 	slot->channel = b[88] ? b[88] : b[72];           /* control channel, else the chanspec's */
+	slot->beacon = (uint16_t)b2l_mb_get16(b + 14);
+	slot->capability = (uint16_t)b2l_mb_get16(b + 16);
 	if (ie_at >= 128 && ie_at <= length && ie_len <= length - ie_at) {
-		slot->security = b2l_wl_security(b + ie_at, ie_len, b2l_mb_get16(b + 16));
+		slot->security = b2l_wl_security(b + ie_at, ie_len, slot->capability);
+		/* Whole elements only: a list cut in the middle of one would mislead its reader. */
+		uint32_t keep = 0;
+		for (uint32_t at = 0; at + 2 <= ie_len && at + 2 + b[ie_at + at + 1] <= ie_len; at += 2 + b[ie_at + at + 1]) {
+			if (at + 2 + b[ie_at + at + 1] > B2L_WL_IE_MAX) {
+				break;
+			}
+			keep = at + 2 + b[ie_at + at + 1];
+		}
+		__builtin_memcpy(slot->ie, b + ie_at, keep);
+		slot->ie_len = (uint16_t)keep;
 	} else {
-		slot->security = (b2l_mb_get16(b + 16) & 0x10) ? WL_SEC_PRIVACY : 0;
+		slot->security = (slot->capability & 0x10) ? WL_SEC_PRIVACY : 0;
 	}
+}
+
+/* The centre frequency of a channel number, in MHz (2.4 GHz up to 14, 5 GHz above). */
+static inline uint16_t
+b2l_wl_frequency(uint32_t channel)
+{
+	return (uint16_t)(channel == 14 ? 2484 : channel < 14 ? 2407 + 5 * channel : 5000 + 5 * channel);
+}
+
+/* The RSN element of a network, or NULL. */
+static inline const uint8_t *
+b2l_wl_find_rsn(const struct b2l_wl_bss *bss)
+{
+	for (uint32_t at = 0; at + 2 <= bss->ie_len && at + 2 + bss->ie[at + 1] <= bss->ie_len; at += 2 + bss->ie[at + 1]) {
+		if (bss->ie[at] == 48 && bss->ie[at + 1] >= 6) {
+			return bss->ie + at;
+		}
+	}
+	return NULL;
+}
+
+/* Message 3 of the access point bssid has to repeat the RSN element of its
+ * beacon: the one in the last scan, or the one already held for it. An access
+ * point that was never heard cannot be checked, and the log says so. */
+static inline void
+b2l_wl_expect_rsn(struct b2l_wl *w, const uint8_t *bssid)
+{
+	if (w->rsn_unchecked) {
+		w->wpa.peer_rsn = NULL;
+		return;
+	}
+	if (w->wpa.peer_rsn != NULL && __builtin_memcmp(w->ap_bssid, bssid, 6) == 0) {
+		return;
+	}
+	w->wpa.peer_rsn = NULL;
+	for (unsigned i = 0; i < w->nbss; i++) {
+		const uint8_t *rsn = __builtin_memcmp(w->bss[i].bssid, bssid, 6) == 0 ? b2l_wl_find_rsn(&w->bss[i]) : NULL;
+		if (rsn != NULL) {
+			w->wpa.peer_rsn_length = rsn[1] + 2u;
+			__builtin_memcpy(w->ap_rsn, rsn, w->wpa.peer_rsn_length);
+			__builtin_memcpy(w->ap_bssid, bssid, 6);
+			w->wpa.peer_rsn = w->ap_rsn;
+			return;
+		}
+	}
+	b2l_wl_log(w, "handshake: this access point is not in the last scan: its RSN element cannot be checked\n");
 }
 
 static inline void
@@ -495,6 +592,10 @@ b2l_wl_link_change(struct b2l_wl *w, bool up)
 	}
 	w->link = up;
 	if (!up) {
+		/* Gone by itself: not while a join runs (it fails instead), not after a leave. */
+		if (!w->joining && w->ssid_len != 0 && (w->keyed || !w->secured)) {
+			w->lost = true;
+		}
 		w->keyed = w->assoc_ok = false;
 		for (unsigned i = 0; i < 4; i++) {
 			w->arp[i].valid = false;
@@ -554,6 +655,9 @@ b2l_wl_event(void *ctx, const uint8_t *p, uint32_t n)
 		}
 		break;
 	case WL_E_PSK_SUP:
+		if (w->handshake) {
+			break;                               /* the host's handshake: the firmware's word does not count */
+		}
 		if (status == WL_SUP_KEYED) {
 			w->keyed = true;
 			if (w->link && w->os_link != NULL) {
@@ -724,6 +828,20 @@ b2l_wl_rx(void *ctx, const uint8_t *frame, uint32_t len)
 
 	if (b2l_wl_be16(frame + 12) == 0x886c) {
 		return;                                      /* firmware events do not come this way */
+	}
+	if (b2l_wl_be16(frame + 12) == 0x888e) {
+		/* EAPOL: the handshake's, never the system's. One waits at a time;
+		 * b2l_wl_service() answers it outside the receive path. */
+		if (w->handshake && !w->eapol_have && len > 14 && len - 14 <= sizeof(w->eapol)) {
+			__builtin_memcpy(w->eapol, frame + 14, len - 14);
+			w->eapol_len = (uint16_t)(len - 14);
+			w->eapol_have = true;
+			if (!w->wpa.have_keys) {
+				__builtin_memcpy(w->wpa.peer, frame + 6, 6);   /* who sends message 1 is who we answer */
+				b2l_wl_expect_rsn(w, frame + 6);
+			}
+		}
+		return;
 	}
 	if (!b2l_wl_ip_input(w, frame, len) && w->os_rx != NULL) {
 		w->os_rx(w->os_ctx, frame, len);
@@ -963,6 +1081,8 @@ b2l_wl_up(struct b2l_wl *w, const uint8_t *mac, const uint8_t *clm, uint32_t clm
 			error = b2l_wl_set(w, "country", cc, sizeof(cc));
 		}
 		if (b2l_wl_get(w, "country", 12) == 0) {
+			w->country[0] = (char)w->io[8];
+			w->country[1] = (char)w->io[9];
 			b2l_wl_log(w, "country %c%c asked (%d); the firmware reports %c%c%c revision %d\n", country[0], country[1], error,
 			    w->io[8] ? w->io[8] : '?', w->io[9] ? w->io[9] : '?', w->io[10] ? w->io[10] : ' ', (int)b2l_mb_get32(w->io + 4));
 		} else {
@@ -982,8 +1102,10 @@ b2l_wl_up(struct b2l_wl *w, const uint8_t *mac, const uint8_t *clm, uint32_t clm
 
 /* ---- scan ----------------------------------------------------------------------- */
 
+/* One active scan of all channels; with an SSID, asked for by name (which a
+ * hidden network answers). */
 static inline const char *
-b2l_wl_scan(struct b2l_wl *w)
+b2l_wl_scan_for(struct b2l_wl *w, const uint8_t *ssid, uint32_t ssid_len)
 {
 	uint8_t p[8 + 72 + 36];
 	uint32_t fixed = w->scan_v2 ? 72 : 64, base = 8 + (w->scan_v2 ? 4 : 0);
@@ -992,7 +1114,14 @@ b2l_wl_scan(struct b2l_wl *w)
 	if (!w->up) {
 		return "the interface is not up (wifi 6 first)";
 	}
+	if (ssid_len > 32) {
+		return "an SSID has 1 to 32 bytes";
+	}
 	__builtin_memset(p, 0, sizeof(p));
+	if (ssid_len != 0) {
+		b2l_mb_put32(p + base, ssid_len);
+		__builtin_memcpy(p + base + 4, ssid, ssid_len);
+	}
 	b2l_mb_put32(p, w->scan_v2 ? 2 : 1);             /* request version */
 	b2l_mb_put16(p + 4, 1);                          /* start */
 	b2l_mb_put16(p + 6, 0x1234);                     /* an id that comes back with the results */
@@ -1041,7 +1170,21 @@ b2l_wl_scan(struct b2l_wl *w)
 	return w->scan_status == 0 ? NULL : "the scan ended with an error status";
 }
 
+static inline const char *
+b2l_wl_scan(struct b2l_wl *w)
+{
+	return b2l_wl_scan_for(w, NULL, 0);
+}
+
 /* ---- join ----------------------------------------------------------------------- */
+
+static inline void
+b2l_wl_forget_keys(struct b2l_wl *w)
+{
+	w->handshake = w->msg2_sent = w->eapol_have = false;
+	b2l_wl_wipe(&w->wpa, sizeof(w->wpa));
+	b2l_wl_wipe(w->eapol, sizeof(w->eapol));
+}
 
 static inline void
 b2l_wl_leave(struct b2l_wl *w)
@@ -1050,122 +1193,373 @@ b2l_wl_leave(struct b2l_wl *w)
 		return;
 	}
 	w->joining = false;
+	w->ssid_len = 0;                             /* first: the link going now is a leave, not a loss */
 	b2l_mb_flow_close(&w->mb);
 	(void)b2l_wl_cmd(w, WLC_DISASSOC, NULL, 0, 0);
 	b2l_wl_link_change(w, false);
-	w->ssid_len = 0;
+	b2l_wl_forget_keys(w);
+	w->lost = false;
 }
 
-/* passphrase NULL or empty: an open network. Never logged; the caller wipes
- * its own copy. */
-static inline const char *
-b2l_wl_join(struct b2l_wl *w, const uint8_t *ssid, uint32_t ssid_len, const char *passphrase)
+/* An EAPOL frame to the access point. With wait: until the firmware says it
+ * has gone, so that message 4 leaves before the keys that would cipher it. */
+static inline int
+b2l_wl_eapol_send(struct b2l_wl *w, const uint8_t *body, uint32_t len, bool wait)
 {
-	uint32_t pass_len = passphrase ? b2l_wl_strlen(passphrase) : 0;
-	uint8_t security = 0;
-	bool known = false, sae;
+	uint8_t f[14 + LX_WPA_REPLY_MOST];
 	int error;
 
+	if (len > LX_WPA_REPLY_MOST) {
+		return B2L_MB_E_ARG;
+	}
+	__builtin_memcpy(f, w->wpa.peer, 6);
+	__builtin_memcpy(f + 6, w->mac, 6);
+	f[12] = 0x88;
+	f[13] = 0x8e;
+	__builtin_memcpy(f + 14, body, len);
+	error = b2l_wl_tx(w, f, 14 + len);
+	b2l_wl_wipe(f, sizeof(f));
+	if (error != 0 || !wait) {
+		return error;
+	}
+	uint32_t slot = (w->mb.tx_next + B2L_MB_TX_SLOTS - 1) % B2L_MB_TX_SLOTS;
+	for (uint32_t t = 0; w->mb.tx_busy[slot] && t < B2L_WL_TX_WAIT_MS && w->mb.dead == NULL; t++) {
+		w->mb.hw->delay_us(w->mb.hw->ctx, 1000);
+		b2l_mb_poll(&w->mb);
+	}
+	return w->mb.tx_busy[slot] ? B2L_MB_E_TIMEOUT : 0;
+}
+
+/* A key into the firmware: wl_wsec_key_t (164 bytes) through the wsec_key
+ * iovar, as bcmdhd and brcmfmac lay it out. peer NULL: a group key, with the
+ * index and the receive counter the access point gave. */
+static inline int
+b2l_wl_set_key(struct b2l_wl *w, uint32_t index, const uint8_t *key, uint32_t len, const uint8_t *peer, const uint8_t *rsc)
+{
+	uint8_t k[164];
+	int error;
+
+	if (len != 16 && len != 32) {
+		return B2L_MB_E_ARG;
+	}
+	__builtin_memset(k, 0, sizeof(k));
+	b2l_mb_put32(k, index);
+	b2l_mb_put32(k + 4, len);
+	__builtin_memcpy(k + 8, key, len);
+	b2l_mb_put32(k + 112, len == 32 ? 2u : 4u);  /* algo: CRYPTO_ALGO_TKIP, CRYPTO_ALGO_AES_CCM */
+	b2l_mb_put32(k + 116, peer ? 0 : 2u);        /* flags: WL_PRIMARY_KEY for the group key */
+	if (rsc != NULL) {
+		b2l_mb_put32(k + 132, 1);                    /* iv_initialized */
+		b2l_mb_put32(k + 140, (uint32_t)rsc[2] | (uint32_t)rsc[3] << 8 | (uint32_t)rsc[4] << 16 | (uint32_t)rsc[5] << 24);
+		b2l_mb_put16(k + 144, (uint32_t)rsc[0] | (uint32_t)rsc[1] << 8);
+	}
+	if (peer != NULL) {
+		__builtin_memcpy(k + 156, peer, 6);          /* ea */
+	}
+	error = b2l_wl_set(w, "wsec_key", k, sizeof(k));
+	b2l_wl_wipe(k, sizeof(k));
+	b2l_wl_wipe(w->io, 16 + sizeof(k));
+	return error;
+}
+
+static inline bool
+b2l_wl_starts(const char *s, const char *with)
+{
+	while (*with) {
+		if (*s++ != *with++) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* The handshake's next step: the waiting key message answered and, after
+ * message 3 or a group message, the keys put in. Never from inside the
+ * receive path: it sends, waits and gives the firmware commands. The join
+ * calls it while it waits, and the caller's poll loop for as long as the
+ * network is joined (group rekeys). */
+static inline void
+b2l_wl_service(struct b2l_wl *w)
+{
+	uint8_t reply[LX_WPA_REPLY_MOST];
+	unsigned reply_len = 0;
+	const char *why = "";
+	int r;
+
+	/* A message that came before the firmware said the link is up waits for it:
+	 * nothing can be sent until then. */
+	if (!w->eapol_have || !w->handshake || !w->link || w->mb.in_poll || w->mb.dead != NULL) {
+		return;
+	}
+	r = lx_wpa_message(&w->wpa, w->eapol, w->eapol_len, reply, &reply_len, &why);
+	w->eapol_have = false;
+	b2l_wl_wipe(w->eapol, sizeof(w->eapol));
+	if (r == LX_WPA_BAD) {
+		b2l_wl_log(w, "handshake: a key message refused: %s\n", why);
+		if (w->joining && !w->join_failed && b2l_wl_starts(why, "its signature")) {
+			w->join_failed = true;
+			w->fail_event = WL_E_PSK_SUP;
+			w->fail_status = w->fail_reason = 0;
+		} else if (w->joining && !w->join_failed && b2l_wl_starts(why, "its RSN element")) {
+			w->join_failed = true;
+			w->fail_event = WL_E_PSK_SUP;
+			w->fail_status = 0;
+			w->fail_reason = WL_REASON_RSN_DIFFERS;
+		}
+	} else if (r == LX_WPA_ANSWER) {
+		int error = b2l_wl_eapol_send(w, reply, reply_len, false);
+		w->msg2_sent = w->msg2_sent || error == 0;
+		b2l_wl_log(w, "handshake: message 1 in, message 2 %s (%d)\n", error ? "NOT sent" : "out", error);
+	} else if (r == LX_WPA_KEYS || r == LX_WPA_GROUP) {
+		int sent = b2l_wl_eapol_send(w, reply, reply_len, true);
+		int pairwise = r == LX_WPA_KEYS ? b2l_wl_set_key(w, 0, w->wpa.pairwise, w->wpa.pairwise_length, w->wpa.peer, NULL) : 0;
+		int group = b2l_wl_set_key(w, w->wpa.group_index, w->wpa.group, w->wpa.group_length, NULL, w->wpa.group_counter);
+		b2l_wl_wipe(w->wpa.pairwise, sizeof(w->wpa.pairwise));
+		b2l_wl_wipe(w->wpa.group, sizeof(w->wpa.group));
+		b2l_wl_log(w, "handshake: %s in, reply %s (%d); %skey for group %u %s (%d)\n", r == LX_WPA_KEYS ? "message 3" : "a new group key",
+		    sent ? "NOT sent" : "out", sent, r == LX_WPA_KEYS ? (pairwise ? "pairwise key REFUSED, " : "pairwise key in, ") : "",
+		    w->wpa.group_index, group ? "REFUSED" : "in", r == LX_WPA_KEYS ? (pairwise ? pairwise : group) : group);
+		if (r == LX_WPA_GROUP) {
+			w->rekeys++;
+		} else if (sent == 0 && pairwise == 0 && group == 0) {
+			w->keyed = true;
+			if (w->link && w->os_link != NULL) {
+				w->os_link(w->os_ctx, true);
+			}
+		} else if (w->joining && !w->join_failed) {
+			w->join_failed = true;
+			w->fail_event = WL_E_PSK_SUP;
+			w->fail_status = 1;
+			w->fail_reason = 0;
+		}
+	}
+	b2l_wl_wipe(reply, sizeof(reply));
+}
+
+static inline int
+b2l_wl_hex(char c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* The RSN element we associate with and repeat in message 2: version 1, the
+ * access point's group cipher (CCMP or TKIP), CCMP pairwise, PSK. */
+static inline void
+b2l_wl_make_rsn(struct b2l_wl *w, const struct b2l_wl_bss *bss, bool *tkip_group)
+{
+	static const uint8_t base[22] = { 48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0 };
+	const uint8_t *rsn = bss ? b2l_wl_find_rsn(bss) : NULL;
+
+	__builtin_memcpy(w->rsn_ie, base, sizeof(base));
+	*tkip_group = rsn != NULL && rsn[4] == 0x00 && rsn[5] == 0x0f && rsn[6] == 0xac && rsn[7] == 2;
+	if (*tkip_group) {
+		w->rsn_ie[7] = 2;
+	}
+}
+
+/* Joins a network: by name, at the access point bssid when that is not NULL
+ * or all zero (else the one of that name heard best), with a passphrase (8 to
+ * 63 characters, or 64 hexadecimal digits), a PMK, or neither for an open
+ * network. Neither is ever logged; the caller wipes its own copies. NULL on
+ * success, else why not, and w->join_error says it as a number. */
+static inline const char *
+b2l_wl_join_with(struct b2l_wl *w, const uint8_t *ssid, uint32_t ssid_len, const uint8_t *bssid, const char *passphrase,
+    const uint8_t *pmk)
+{
+	static const uint8_t zero[6] = { 0 }, any[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	uint32_t pass_len = passphrase ? b2l_wl_strlen(passphrase) : 0;
+	const struct b2l_wl_bss *best = NULL;
+	bool secured = pass_len != 0 || pmk != NULL, tkip_group = false, hex_key = pass_len == 64;
+	int error;
+
+	w->join_error = B2L_WL_JOIN_ARGUMENT;
 	if (!w->up) {
+		w->join_error = B2L_WL_JOIN_FAILED;
 		return "the interface is not up (wifi 6 first)";
 	}
 	if (ssid_len == 0 || ssid_len > 32) {
 		return "an SSID has 1 to 32 bytes";
 	}
-	if (pass_len != 0 && (pass_len < 8 || pass_len > 63)) {
+	for (uint32_t i = 0; hex_key && i < 64; i++) {
+		hex_key = b2l_wl_hex(passphrase[i]) >= 0;
+	}
+	if (pass_len != 0 && (pass_len < 8 || pass_len > 63) && !hex_key) {
 		return "a passphrase has 8 to 63 characters";
 	}
-	for (unsigned i = 0; i < w->nbss; i++) {
-		if (w->bss[i].ssid_len == ssid_len && __builtin_memcmp(w->bss[i].ssid, ssid, ssid_len) == 0) {
-			security |= w->bss[i].security;
-			known = true;
+	if (bssid != NULL && __builtin_memcmp(bssid, zero, 6) == 0) {
+		bssid = NULL;
+	}
+	/* The access point: from the last scan, else from one asked for by name. */
+	for (unsigned pass = 0; pass < 2 && best == NULL; pass++) {
+		if (pass == 1) {
+			b2l_wl_log(w, "join: the network is not in the last scan; scanning for it by name\n");
+			(void)b2l_wl_scan_for(w, ssid, ssid_len);
+		}
+		for (unsigned i = 0; i < w->nbss; i++) {
+			const struct b2l_wl_bss *b = &w->bss[i];
+			if (b->ssid_len == ssid_len && __builtin_memcmp(b->ssid, ssid, ssid_len) == 0 &&
+			    (bssid == NULL || __builtin_memcmp(b->bssid, bssid, 6) == 0) && (best == NULL || b->rssi > best->rssi)) {
+				best = b;
+			}
 		}
 	}
-	/* WPA3 only where the last scan showed the network without WPA2. */
-	sae = pass_len != 0 && known && (security & WL_SEC_SAE) && !(security & WL_SEC_PSK);
+	if (best == NULL) {
+		w->join_error = B2L_WL_JOIN_NOT_FOUND;
+		b2l_wl_log(w, "join: no network of that name in range\n");
+		return "no network of that name in range";
+	}
+	uint8_t security = best->security;
+	b2l_wl_log(w, "join: %s, network seen as %s on channel %u at %d dBm\n", secured ? "WPA2-PSK, handshake on the host" : "open network",
+	    b2l_wl_security_name(security), best->channel, best->rssi);
+	if (secured && !(security & WL_SEC_PSK)) {
+		w->join_error = B2L_WL_JOIN_UNSUPPORTED;
+		return (security & WL_SEC_SAE) ? "WPA3-SAE only: neither this firmware nor the host does SAE" :
+		       (security & WL_SEC_EAP) ? "WPA2-Enterprise is not supported" :
+		       (security & WL_SEC_WPA1) ? "WPA (the first kind) is not supported" : "this network takes no passphrase";
+	}
+	if (!secured && (security & (WL_SEC_RSN | WL_SEC_WPA1 | WL_SEC_PRIVACY))) {
+		w->join_error = B2L_WL_JOIN_AUTH;
+		return "this network needs a passphrase";
+	}
+	struct b2l_wl_bss chosen = *best;               /* a scan below could overwrite the table */
 	b2l_wl_leave(w);
-	w->secured = pass_len != 0;
-	b2l_wl_log(w, "join: %s, %s%s\n", pass_len == 0 ? "open network" : sae ? "WPA3-SAE, password given to the firmware" :
-	    "WPA2-PSK, firmware supplicant", known ? "network seen in the last scan as " : "network not in the last scan",
-	    known ? b2l_wl_security_name(security) : "");
+	w->secured = secured;
 	(void)b2l_wl_cmd_int(w, WLC_SET_INFRA, 1);
-	error = b2l_wl_set_int(w, "auth", sae ? 3 : 0);
+	b2l_wl_make_rsn(w, &chosen, &tkip_group);
+	error = b2l_wl_set_int(w, "auth", 0);
 	if (error == 0) {
-		error = b2l_wl_set_int(w, "wsec", pass_len ? 0x4 : 0);            /* AES-CCMP */
+		error = b2l_wl_set_int(w, "wsec", !secured ? 0 : tkip_group ? 0x6 : 0x4);     /* TKIP for the group, AES-CCMP */
 	}
 	if (error == 0) {
-		error = b2l_wl_set_int(w, "wpa_auth", pass_len == 0 ? 0 : sae ? 0x40000 : 0x80);
+		error = b2l_wl_set_int(w, "wpa_auth", secured ? 0x80 : 0);                    /* WPA2_AUTH_PSK */
 	}
-	(void)b2l_wl_set_int(w, "mfp", sae ? 2 : 0);
-	if (error == 0) {
-		error = b2l_wl_set_int(w, "sup_wpa", pass_len ? 1 : 0);
-	}
-	if (error == 0 && pass_len != 0 && !sae) {
-		/* The RSN element a WPA2-PSK station sends, then the PMK. */
-		static const uint8_t rsn[] = { 48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0 };
-		uint8_t key[132];
-		(void)b2l_wl_set(w, "wpaie", rsn, sizeof(rsn));
-		__builtin_memset(key, 0, sizeof(key));
-		b2l_mb_put16(key, 32);
-		b2l_wl_pmk(passphrase, pass_len, ssid, ssid_len, key + 4);
-		error = b2l_wl_cmd(w, WLC_SET_WSEC_PMK, key, sizeof(key), 0);
-		b2l_wl_wipe(key, sizeof(key));
-	} else if (error == 0 && sae) {
-		uint8_t key[130];
-		(void)b2l_wl_set(w, "wpaie", key, 0);
-		__builtin_memset(key, 0, sizeof(key));
-		b2l_mb_put16(key, pass_len);
-		__builtin_memcpy(key + 2, passphrase, pass_len);
-		error = b2l_wl_set(w, "sae_password", key, sizeof(key));
-		b2l_wl_wipe(key, sizeof(key));
-	}
-	/* Whatever carried key material through our buffers is gone now; the
-	 * copy in the DMA region is overwritten by the next command. */
-	b2l_wl_wipe(w->io, 256);
 	if (error != 0) {
+		w->join_error = B2L_WL_JOIN_FAILED;
 		b2l_wl_log(w, "join: security settings refused: %d (%s)\n", error, b2l_wl_error(error));
 		return "the firmware refused the security settings";
 	}
-	uint8_t join[36];
+	(void)b2l_wl_set_int(w, "mfp", 0);
+	(void)b2l_wl_set_int(w, "sup_wpa", 0);           /* 18.41.117 has none and says -23: fine */
+	error = b2l_wl_set(w, "wpaie", w->rsn_ie, secured ? sizeof(w->rsn_ie) : 0);
+	if (error != 0) {
+		b2l_wl_log(w, "join: wpaie refused (%d, %s): the firmware builds its own RSN element\n", error, b2l_wl_error(error));
+	}
+	if (secured) {
+		if (hex_key) {
+			for (unsigned i = 0; i < 32; i++) {
+				w->wpa.pmk[i] = (uint8_t)(b2l_wl_hex(passphrase[2 * i]) << 4 | b2l_wl_hex(passphrase[2 * i + 1]));
+			}
+		} else if (pass_len != 0) {
+			b2l_wl_pmk(passphrase, pass_len, ssid, ssid_len, w->wpa.pmk);
+		} else {
+			__builtin_memcpy(w->wpa.pmk, pmk, 32);
+		}
+		__builtin_memcpy(w->wpa.own, w->mac, 6);
+		__builtin_memcpy(w->wpa.peer, chosen.bssid, 6);
+		w->wpa.peer_rsn = NULL;                  /* the last scan's, not an earlier join's */
+		b2l_wl_expect_rsn(w, chosen.bssid);
+		for (unsigned i = 0; i < 32; i += 4) {
+			uint32_t v = w->mb.hw->random32(w->mb.hw->ctx);
+			__builtin_memcpy(w->wpa.own_nonce + i, &v, 4);
+		}
+		w->wpa.rsn = w->rsn_ie;
+		w->wpa.rsn_length = sizeof(w->rsn_ie);
+		w->wpa.pairwise_length = 16;
+		w->wpa.descriptor_version = 2;
+		w->handshake = true;
+	}
+	/* wl_join_params: the SSID, then the access point (all ones: any) and no channel list. */
+	uint8_t join[52];
 	__builtin_memset(join, 0, sizeof(join));
 	b2l_mb_put32(join, ssid_len);
 	__builtin_memcpy(join + 4, ssid, ssid_len);
-	w->assoc_ok = w->keyed = w->join_failed = false;
+	__builtin_memcpy(join + 36, bssid ? chosen.bssid : any, 6);
+	w->assoc_ok = w->keyed = w->join_failed = w->lost = false;
+	w->fail_event = w->fail_status = w->fail_reason = 0;
 	w->joining = true;
 	__builtin_memcpy(w->ssid, ssid, ssid_len);
 	w->ssid[ssid_len] = 0;
 	w->ssid_len = (uint8_t)ssid_len;
+	__builtin_memcpy(w->bssid, chosen.bssid, 6);
 	if ((error = b2l_wl_cmd(w, WLC_SET_SSID, join, sizeof(join), 0)) != 0) {
 		w->joining = false;
+		w->ssid_len = 0;
+		b2l_wl_forget_keys(w);
+		w->join_error = B2L_WL_JOIN_FAILED;
 		b2l_wl_log(w, "join: not started: %d (%s)\n", error, b2l_wl_error(error));
 		return "the firmware refused the join";
 	}
 	for (uint32_t t = 0; t < B2L_WL_JOIN_MS && w->mb.dead == NULL && !w->join_failed; t++) {
-		if (w->link && w->assoc_ok && (w->keyed || !w->secured)) {
+		b2l_wl_service(w);
+		if (w->link && (w->keyed || !w->secured)) {
 			break;
 		}
 		w->mb.hw->delay_us(w->mb.hw->ctx, 1000);
 		b2l_mb_poll(&w->mb);
 	}
 	w->joining = false;
-	if (w->link && w->assoc_ok && (w->keyed || !w->secured)) {
+	if (w->link && (w->keyed || !w->secured) && w->mb.dead == NULL) {
+		uint8_t at[6];
+		if ((__builtin_memset(at, 0, 6), b2l_wl_cmd(w, WLC_GET_BSSID, at, 6, 6)) == 0 && __builtin_memcmp(at, zero, 6) != 0) {
+			__builtin_memcpy(w->bssid, at, 6);
+		}
 		b2l_wl_log(w, "joined: BSSID %02x:%02x:%02x:%02x:%02x:%02x%s\n", w->bssid[0], w->bssid[1], w->bssid[2], w->bssid[3], w->bssid[4],
 		    w->bssid[5], w->secured ? ", keys installed" : "");
 		/* The transmit ring now, so that answers from the receive path
-		 * never have to wait for it. */
-		error = b2l_mb_flow_open(&w->mb, w->bssid, w->mac);
-		b2l_wl_log(w, "flow ring %u for transmit: %s\n", B2L_MB_FLOW_RING_ID, error ? "NOT created" : "created");
-		return error ? "joined, but the firmware gave no transmit ring" : NULL;
+		 * never have to wait for it. A WPA2 join made it for message 2. */
+		if (!w->mb.flow_open) {
+			error = b2l_mb_flow_open(&w->mb, w->bssid, w->mac);
+			b2l_wl_log(w, "flow ring %u for transmit: %s\n", B2L_MB_FLOW_RING_ID, error ? "NOT created" : "created");
+			if (error != 0) {
+				b2l_wl_leave(w);
+				w->join_error = B2L_WL_JOIN_FAILED;
+				return "joined, but the firmware gave no transmit ring";
+			}
+		}
+		w->join_error = B2L_WL_JOIN_OK;
+		return NULL;
 	}
 	if (w->join_failed) {
+		bool no_network = w->fail_event == WL_E_SET_SSID && w->fail_status == 3;
+		bool downgrade = w->fail_event == WL_E_PSK_SUP && w->fail_reason == WL_REASON_RSN_DIFFERS;
+		w->join_error = no_network ? B2L_WL_JOIN_NOT_FOUND : downgrade ? B2L_WL_JOIN_FAILED : (w->msg2_sent || w->fail_event == WL_E_PSK_SUP) ? B2L_WL_JOIN_AUTH :
+		    B2L_WL_JOIN_FAILED;
 		b2l_wl_log(w, "join failed: event %s status %u reason %u%s\n", b2l_wl_event_name(w->fail_event), w->fail_status, w->fail_reason,
-		    w->fail_event == WL_E_PSK_SUP ? " (the handshake: most often a wrong passphrase)" :
+		    downgrade ? " (the network's protection is not what its beacon says)" :
+		    w->join_error == B2L_WL_JOIN_AUTH ? " (the handshake: most often a wrong passphrase)" :
 		    w->fail_event == WL_E_SET_SSID ? " (no such network in range, or it refused us)" : "");
 	} else {
-		b2l_wl_log(w, "join: nothing decisive within %u ms: link %u, associated %u, keys %u\n", B2L_WL_JOIN_MS, w->link, w->assoc_ok, w->keyed);
+		w->join_error = w->msg2_sent ? B2L_WL_JOIN_AUTH : B2L_WL_JOIN_TIMEOUT;
+		b2l_wl_log(w, "join: nothing decisive within %u ms: link %u, associated %u, keys %u%s\n", B2L_WL_JOIN_MS, w->link, w->assoc_ok, w->keyed,
+		    w->msg2_sent ? " (no message 3 after our message 2: most often a wrong passphrase)" : "");
 	}
+	const char *dead = w->mb.dead;
 	b2l_wl_leave(w);
-	return w->mb.dead ? w->mb.dead : "not joined";
+	return dead ? dead : w->join_error == B2L_WL_JOIN_AUTH ? "not joined: the handshake failed" : "not joined";
+}
+
+static inline const char *
+b2l_wl_join(struct b2l_wl *w, const uint8_t *ssid, uint32_t ssid_len, const char *passphrase)
+{
+	return b2l_wl_join_with(w, ssid, ssid_len, NULL, passphrase, NULL);
+}
+
+/* The joined network as the firmware measures it now. False, and nothing
+ * changed, when it does not say or says something impossible. */
+static inline bool
+b2l_wl_ask(struct b2l_wl *w, uint32_t cmd, int least, int most, int *value)
+{
+	uint8_t v[4] = { 0 };
+
+	if (!w->link || w->mb.dead != NULL || b2l_wl_cmd(w, cmd, v, 4, 4) != 0) {
+		return false;
+	}
+	int got = (int)b2l_mb_get32(v);
+	if (got < least || got > most) {
+		return false;
+	}
+	*value = got;
+	return true;
 }
 
 static inline void

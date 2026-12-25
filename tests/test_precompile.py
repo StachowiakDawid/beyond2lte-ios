@@ -7,6 +7,8 @@ ASan/UBSan. Instruction words are assembled by the host toolchain, never typed b
 hand. An independent Python model of the kernel converter supplies expectations.
 Optional argument: a real dyld_shared_cache_arm64e main file for a report-only run.
 """
+import hashlib
+import hmac
 import json
 import os
 import pathlib
@@ -220,10 +222,11 @@ class CacheGroup:
 
     MAIN_TEXT, MAIN_DATA, SUB_TEXT = 0x180000000, 0x190000000, 0x1A0000000
 
-    def __init__(self, code, stubs, broken_section=False, flagged=False):
-        """flagged: give the stub island its own mapping marked DYLD_CACHE_MAPPING_TEXT_STUBS
+    def __init__(self, code, stubs, broken_section=False, flagged=False, measured=None):
+        """measured: the 32 bytes corecrypto keeps in __TEXT,__fips_hmacs (no such section when None).
+        flagged: give the stub island its own mapping marked DYLD_CACHE_MAPPING_TEXT_STUBS
         in the mapping-and-slide table, followed by one all-zero page usable for routines."""
-        self.code, self.stubs, self.flagged = code, stubs, flagged
+        self.code, self.stubs, self.flagged, self.measured = code, stubs, flagged, measured
         self.sub_uuid = uuid.uuid4().bytes
         images = [  # (address, path, convert __text)
             (self.MAIN_TEXT, b'/usr/lib/libA.dylib'),
@@ -272,17 +275,22 @@ class CacheGroup:
         self.image_offsets[self.SUB_TEXT] = ('sub', 0x3000)
         self.main, self.sub = bytes(main), bytes(sub)
 
+    HMAC_AT = 0xF00
+
     def image(self, base, broken=False):
+        measured = self.measured is not None and base == self.MAIN_TEXT + 0x1000
         text_addr = CacheGroup.MAIN_DATA + 0x100 if broken else base + 0x400
         commands = [
             segment(b'__TEXT', base, 0x1000, 0, 0x1000, 5, [
                 section(b'__text', b'__TEXT', text_addr, len(self.code), 0x400, PURE | SOME),
                 section(b'__auth_stubs', b'__TEXT', base + 0x800, len(self.stubs), 0x800, PURE | SOME | STUBS),
                 section(b'__const', b'__TEXT', base + 0xC00, len(self.code), 0xC00, 0),
-            ]),
+            ] + ([section(b'__fips_hmacs', b'__TEXT', base + self.HMAC_AT, 32, self.HMAC_AT, 0)] if measured else [])),
             uuid_command(),
         ]
         image = bytearray(0x1000)
+        if measured:
+            image[self.HMAC_AT:self.HMAC_AT + 32] = self.measured
         h = header(CPU_ARM64, 2, commands)
         image[:len(h)] = h
         image[0x400:0x400 + len(self.code)] = self.code
@@ -507,6 +515,44 @@ def main():
         (alt / 'bin/thin').write_bytes(thin.image)
         run(exe, '--write', '--exclude-text', '/bin/thin', alt)
         assert (alt / 'bin/thin').read_bytes() == thin.expected(convert_text=False)
+
+        # 4b. self-measured text: converted and measured again, or left alone as a whole
+        zero_key = lambda text: hmac.new(bytes(32), text, hashlib.sha256).digest()
+        native_code = words_bytes([w if model_native(w) is None else model_native(w) for w in asm_words])
+        measured = CacheGroup(code, stubs, measured=zero_key(code))
+        mac_at = measured.image_offsets[CacheGroup.MAIN_TEXT + 0x1000][1] + CacheGroup.HMAC_AT
+        corecrypto = '/usr/lib/system/libcorecrypto.dylib'
+        own = tmp / 'measured'
+        own.mkdir()
+
+        def fresh(g):
+            (own / 'dyld_shared_cache_arm64e').write_bytes(g.main)
+            (own / 'dyld_shared_cache_arm64e.01').write_bytes(g.sub)
+
+        def now():
+            return (own / 'dyld_shared_cache_arm64e').read_bytes(), (own / 'dyld_shared_cache_arm64e.01').read_bytes()
+
+        fresh(measured)
+        run(exe, '--write', own)  # not asked for: text and measurement both stay
+        assert now() == measured.expected()
+        run(exe, '--remeasure-text', corecrypto, own)  # report only
+        assert now() == measured.expected()
+        want = bytearray(measured.expected(exclude_corecrypto=False)[0])
+        want[mac_at:mac_at + 32] = zero_key(native_code)
+        r = run(exe, '--write', '--remeasure-text', corecrypto, own)
+        assert 'measured texts remeasured=1' in r.stdout, r.stdout
+        assert now() == (bytes(want), measured.expected()[1])
+        r = run(exe, '--write', '--verify', '--remeasure-text', corecrypto, own)  # again: nothing to do
+        assert 'measured texts remeasured=0' in r.stdout and now()[0] == bytes(want)
+        # damaged text, a wrong measurement and an image without one are refused before any write
+        wrong = CacheGroup(code, stubs, measured=bytes(32))
+        damaged = CacheGroup(code, stubs, measured=zero_key(code))
+        text_at = damaged.image_offsets[CacheGroup.MAIN_TEXT + 0x1000][1] + 0x400
+        damaged.main = damaged.main[:text_at] + bytes([damaged.main[text_at] ^ 1]) + damaged.main[text_at + 1:]
+        for g, why in ((wrong, 'does not match'), (damaged, 'does not match'), (group, 'no measured text')):
+            fresh(g)
+            r = run(exe, '--write', '--remeasure-text', corecrypto, own, expect=1)
+            assert why in r.stderr and now() == (g.main, g.sub), r.stderr
 
         # 5. malformed inputs fail closed without writing
         bad = tmp / 'bad'

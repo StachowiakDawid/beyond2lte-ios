@@ -81,7 +81,18 @@ python3 "$repo_root/scripts/apply-board-patches.py" "$xnu_path" \
   "$repo_root/patches/0071-b2l-sd-log.patch" \
   "$repo_root/patches/0072-b2l-wifi-pcie.patch" \
   "$repo_root/patches/0073-b2l-flashboot.patch" \
-  "$repo_root/patches/0074-b2l-wifi-netif.patch"
+  "$repo_root/patches/0074-b2l-wifi-netif.patch" \
+  "$repo_root/patches/0075-b2l-wifi-station.patch" \
+  "$repo_root/patches/0076-b2l-sha1.patch" \
+  "$repo_root/patches/0077-b2l-no-kext-summaries.patch" \
+  "$repo_root/patches/0078-b2l-webkit-no-jit.patch" \
+  "$repo_root/patches/0079-b2l-swap-without-protection.patch" \
+  "$repo_root/patches/0080-b2l-arm64-compat.patch" \
+  "$repo_root/patches/0081-b2l-uncached-owned-ram.patch" \
+  "$repo_root/patches/0082-b2l-user-arch-arm64e.patch" \
+  "$repo_root/patches/0083-b2l-address-probe-barrier.patch" \
+  "$repo_root/patches/0084-b2l-realtime-minimum.patch" \
+  "$repo_root/patches/0085-b2l-retained-record.patch"
 # New files have separate provenance and are kept as an overlay.
 while IFS= read -r -d '' source_file; do
   relative="${source_file#"$repo_root/xnu-overlay/"}"

@@ -8,7 +8,7 @@ The minimal IOHIDSystem/EventService/Resource scaffolding and consumer buttons /
 digitizer bridge come from this workspace's A5 implementation, patches 0046 and
 0058, at A5 commit 506775feb4e06cfb0c2b1278324560fc2236dd94. B2L uses a dedicated
 owned workloop, removes automatic synthetic button injection and normalizes
-single-contact sec_ts coordinates to 0..4095. Hardware access lives separately
+sec_ts coordinates of up to ten contacts to 0..4095. Hardware access lives separately
 in B2LInput.cpp. This does not supply Apple's complete HID stack.
 
 Physical pin and HSI2C/parser references are the user's UEFI_beyond2lte keypad,

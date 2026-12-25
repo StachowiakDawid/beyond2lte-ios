@@ -231,12 +231,20 @@ struct b2l_sd_dma {
     struct b2l_sd_dma_dump dump;
 };
 
+/* Reads from 32 KiB on (0.3 ms on the bus) sleep before they poll. */
+#define B2L_SD_SLEEP_BLOCKS 64U
 struct b2l_sd_io {
     void *context;
     uint32_t (*read)(void *context, uint32_t offset);
     void (*write)(void *context, uint32_t offset, uint32_t value);
     uint64_t (*clock)(void *context);
     void (*pause)(void *context);
+    /* Optional, for reads by DMA: give the CPU away for this many clock ticks
+     * (never much longer), instead of asking for the end all the time. A read
+     * first sleeps through the time the bus needs at least (block_ticks a
+     * block, rounded down; 0: unknown), then asks every poll_ticks. */
+    void (*sleep)(void *context, uint64_t ticks);
+    uint64_t block_ticks, poll_ticks;
     /* Command completion; data progress (restarts on every FIFO item moved);
      * card busy after a write or a stop. */
     uint64_t command_ticks, data_ticks, busy_ticks;
@@ -725,6 +733,11 @@ static inline int b2l_sd_dma_run(struct b2l_sd_io *io, int write, uint32_t lba, 
         return error;
     }
     start = io->clock(io->context);
+    /* An eighth less than the least it can take: a timer may be that late. */
+    if (!write && io->sleep && blocks >= B2L_SD_SLEEP_BLOCKS && io->block_ticks) {
+        uint64_t least = blocks * io->block_ticks;
+        io->sleep(io->context, least - least / 8);
+    }
     for (;;) {
         uint32_t raw = b2l_sd_rd(io, B2L_SD_RINTSTS), idsts = b2l_sd_rd(io, B2L_SD_IDSTS);
         dma->last_idsts = idsts;
@@ -755,7 +768,8 @@ static inline int b2l_sd_dma_run(struct b2l_sd_io *io, int write, uint32_t lba, 
             error = B2L_SD_DMA_ERROR;
             break;
         }
-        io->pause(io->context);
+        if (!write && io->sleep) io->sleep(io->context, io->poll_ticks);
+        else io->pause(io->context);
     }
     if (error) b2l_sd_dma_snapshot(io, count);
     b2l_sd_dma_stop(io);

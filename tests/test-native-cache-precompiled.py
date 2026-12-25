@@ -39,6 +39,7 @@ bool b2l_arm64e_precompiled(void){return precompiled_on;}
 static bool PE_parse_boot_argn(const char *n,void *p,size_t z){
  assert(z==sizeof(int)&&!strcmp(n,"b2l_native_cache"));if(cache_flag<0)return false;memcpy(p,&cache_flag,z);return true;}
 #define printf(...) (++printed)
+#define b2l_diag_record(...) ((void)0) /* the time stamp */
 ''' + gates + prologue + ''' assert(!"the normal path must not run in precompiled mode or with a disabled cache"); }
 #undef printf
 int main(void){

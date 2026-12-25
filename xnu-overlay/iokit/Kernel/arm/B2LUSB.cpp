@@ -23,6 +23,7 @@
  * b2l_usb_slow=1 sleeps 6 s after each bring-up step (0162's hang tracing).
  */
 #include <IOKit/IOLib.h>
+#include <arm64/b2l_retained.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/thread.h>
 #include <sys/reboot.h>
@@ -168,8 +169,24 @@ mark(const char *step)
 	IOSleep(slow_marks ? 6000 : 50);
 }
 
-static inline uint32_t rd(volatile uint8_t *b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
-static inline void wr(volatile uint8_t *b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; __builtin_arm_dsb(15); }
+/* b: which block, for the record of the last access */
+static inline uint64_t usb_what(volatile uint8_t *b, uint32_t o) { return (uint64_t)(b == dwc ? 0 : b == con ? 1 : b == cmu ? 2 : 3) << 32 | o; }
+static inline uint32_t
+rd(volatile uint8_t *b, uint32_t o)
+{
+	b2l_ret_enter(B2L_RET_USB, usb_what(b, o));
+	uint32_t v = *(volatile uint32_t *)(b + o);
+	b2l_ret_leave(B2L_RET_USB);
+	return v;
+}
+static inline void
+wr(volatile uint8_t *b, uint32_t o, uint32_t v)
+{
+	b2l_ret_enter(B2L_RET_USB, usb_what(b, o) | 1ull << 40);
+	*(volatile uint32_t *)(b + o) = v;
+	__builtin_arm_dsb(15);
+	b2l_ret_leave(B2L_RET_USB);
+}
 static inline void setb(volatile uint8_t *b, uint32_t o, uint32_t m) { wr(b, o, rd(b, o) | m); }
 static inline void clrb(volatile uint8_t *b, uint32_t o, uint32_t m) { wr(b, o, rd(b, o) & ~m); }
 
@@ -684,6 +701,46 @@ usb_bringup(void)
 	return running;
 }
 
+/*
+ * Boot 46: two adb commands at once, and the link stood still with both sides
+ * waiting; no error logged, opening the interface again brought it back. The
+ * controller clears HWO in the TRB of a transfer it has finished, so a
+ * completion whose event was missed shows there. Called for each millisecond
+ * without events, with their number.
+ */
+static void
+bulk_check(uint32_t quiet)
+{
+	static uint32_t missed, told;
+
+	if (!configured || quiet < 50) {
+		return;
+	}
+	for (unsigned ep = 2; ep < 4; ep++) {
+		volatile struct trb *t = (volatile struct trb *)(dma + DMA_TRB(ep));
+		bool wanted = ep == 2 || in_busy;
+		if (!wanted || (xfer_resource[ep] != 0 && (t->ctrl & TRB_HWO))) {
+			continue;
+		}
+		if (++missed <= 40) {
+			b2l_diag_record("B2L USB: ep%u stood still: %s (%u so far)\n", ep,
+			    xfer_resource[ep] ? "finished without an event" : "transfer never started", missed);
+		}
+		if (xfer_resource[ep] != 0) {
+			handle_event((ep << 1) | (1u << 6));       /* XferComplete */
+		} else if (ep == 2) {
+			bulk_arm();
+		} else {
+			start_trb(3, DMA_BULK_IN, in_len, TRB_NORMAL);
+		}
+		return;
+	}
+	if (quiet == 5000 && in_busy && told++ < 20) {
+		b2l_diag_record("B2L USB: the host has not read %u bytes for 5 s; %u more queued, dsts=0x%x\n", in_len,
+		    queue_tail - queue_head, rd(dwc, DWC3_DSTS));
+	}
+}
+
 static void
 usb_loop(void)
 {
@@ -702,6 +759,7 @@ usb_loop(void)
 		}
 		uint32_t count = rd(dwc, DWC3_GEVNTCOUNT) & 0xfffc;
 		if (count) {
+			__builtin_arm_dsb(15);                     /* the count before the events it counts */
 			for (uint32_t i = 0; i < count; i += 4) {
 				uint32_t e = *(volatile uint32_t *)(dma + DMA_EVENTS + event_pos);
 				event_pos = (event_pos + 4) % EVENT_BYTES;
@@ -710,7 +768,7 @@ usb_loop(void)
 			wr(dwc, DWC3_GEVNTCOUNT, count);
 			idle = quiet = 0;
 		} else {
-			quiet++;
+			bulk_check(++quiet);
 			if (++idle == 60000 || (idle == 2000 && events_seen < 8)) {
 				b2l_diag_record("B2L USB: idle 60 s; events %u connected %d configured %d dsts=0x%x linestate %u hsp=0x%x\n",
 				    events_seen, connected, configured, rd(dwc, DWC3_DSTS), (rd(con, CON_HSP_TEST) >> 20) & 3, rd(con, CON_HSP));

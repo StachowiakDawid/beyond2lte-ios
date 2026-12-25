@@ -19,6 +19,34 @@ IsPointerTouchType (
          (TouchType == SEC_TS_TOUCHTYPE_STYLUS);
 }
 
+int
+B2LSecTsContact (
+  const B2L_U8  Event[B2L_SEC_TS_EVENT_SIZE]
+  )
+{
+  int  TouchId;
+
+  if ((Event == 0) || ((Event[0] & 0x03) != SEC_TS_COORDINATE_EVENT)) {
+    return -1;
+  }
+
+  TouchId = (Event[0] >> 2) & 0x0F;
+  if ((TouchId == 0) || (TouchId > B2L_SEC_TS_CONTACTS) || ((Event[0] >> 6) == 0)) {
+    return -1;
+  }
+
+  return TouchId - 1;
+}
+
+int
+B2LSecTsIsPress (
+  const B2L_U8  Event[B2L_SEC_TS_EVENT_SIZE]
+  )
+{
+  return (B2LSecTsContact (Event) >= 0) &&
+         ((Event[0] >> 6) == SEC_TS_COORDINATE_ACTION_PRESS);
+}
+
 B2L_SEC_TS_PARSE_RESULT
 B2LSecTsParseEvent (
   const B2L_U8         Event[B2L_SEC_TS_EVENT_SIZE],
@@ -54,7 +82,10 @@ B2LSecTsParseEvent (
   Y        = (B2L_U16)(((B2L_U16)Event[2] << 4) | (Event[3] & 0x0F));
   Pressure = Event[6] & 0x3F;
 
-  if (Action == SEC_TS_COORDINATE_ACTION_PRESS) {
+  /* A move without a press: the press was lost with a failed transfer, or the
+     contact turned from a palm into a finger. Either way a finger is down. */
+  if ((Action == SEC_TS_COORDINATE_ACTION_PRESS) ||
+      ((Action == SEC_TS_COORDINATE_ACTION_MOVE) && !Pointer->Active)) {
     if (Pointer->Active || !IsPointerTouchType (TouchType)) {
       return B2LSecTsIgnored;
     }

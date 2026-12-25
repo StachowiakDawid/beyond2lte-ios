@@ -5,9 +5,13 @@
  * This file maps the register blocks, owns the DMA memory, supplies delays,
  * random numbers and the log, finds the firmware the loader staged, runs
  * the 1 ms poll in place of the chip's interrupt, and turns ADB commands
- * into calls. bsd/dev/b2l_wifi_netif.c is the network interface.
+ * into calls. Once stage 6 is through, the station is handed to the system:
+ * hakios_sta_ops (bsd/dev/b2l_hakios_sta.c, which wifid reaches through
+ * b2l_hakios_apple80211.c and B2LHakiosWLAN.cpp) and hakios_net_link, the
+ * en0 of bsd/dev/b2l_hakios_net.c. bsd/dev/b2l_wifi_netif.c only sets a
+ * static address for `wifi ip`.
  *
- * b2l_wifi boot argument, read 90 s after boot (after USB and ADB are up, so
+ * b2l_wifi boot argument, 90 s after boot, or once the root is mounted for b2l_wifi=6 (after USB and ADB are up, so
  * the log of a run that hangs the bus is already on its way out):
  *   0  nothing
  *   1  survey, no register writes
@@ -24,7 +28,8 @@
  * After stage 6: wifi scan | join SSID [PASSPHRASE] | leave | status |
  * netif | ip A.B.C.D/LEN GATEWAY [DNS] | ping A.B.C.D [COUNT] | answer 0|1 |
  * console [BYTES] | get IOVAR. b2l_wifi_cc=XX sets the country (default PL),
- * b2l_wifi_netif=1 attaches the interface as soon as stage 6 is through.
+ * en0 and the station are attached the first time stage 6 is through; the
+ * boot argument b2l_wifi=6 does that at boot.
  *
  * The passphrase of `wifi join` is never logged, is wiped from the command
  * line it came in and from every buffer here once the firmware has the key.
@@ -45,6 +50,7 @@
  * is additionally exclusive through `busy`.
  */
 #include <IOKit/IOLib.h>
+#include <arm64/b2l_retained.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/thread.h>
@@ -60,20 +66,30 @@
 #define B2L_WIFI_DEFAULT_STAGE 2
 #endif
 #define B2L_WIFI_START_MS 90000
+/* b2l_wifi=6 on purpose: en0 has to be there before configd and wifid look, but
+ * an interface can only be attached after bsd_init has run dlil_init and
+ * domaininit, and that is late here (IOKitInitializeTime waits 30 s for an
+ * RTC). A mounted root comes after both, and before launchd. */
+extern "C" struct vnode *rootvnode;
+static bool
+wifi_network_ready(void)
+{
+	return __atomic_load_n(&rootvnode, __ATOMIC_ACQUIRE) != NULL;
+}
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern "C" void b2l_wifi_start(void);
 extern "C" vm_offset_t ml_static_ptovirt(vm_offset_t);
 extern "C" void read_random(void *buffer, u_int bytes);
 extern "C" size_t b2l_wifi_command(const char *line, char *out, size_t cap);
-extern "C" int b2l_wifi_xmit(const uint8_t *frame, uint32_t len);
 /* bsd/dev/b2l_wifi_netif.c */
-extern "C" int b2l_wifi_netif_attach(const uint8_t mac[6]);
-extern "C" int b2l_wifi_netif_attached(void);
-extern "C" void b2l_wifi_netif_input(const uint8_t *frame, uint32_t len);
-extern "C" void b2l_wifi_netif_link(int up);
 extern "C" int b2l_wifi_netif_ip(uint32_t address, uint32_t mask, uint32_t gateway, int *route_error);
-extern "C" void b2l_wifi_netif_counts(uint32_t *in, uint32_t *out, uint32_t *dropped);
+extern "C" {
+#include <sys/errno.h>
+#include <sys/kpi_mbuf.h>
+#include "../../../bsd/sys/hakios.sta.h"
+#include "../../../bsd/sys/hakios.net.h"
+}
 
 static volatile uint8_t *blocks[B2L_PCIE_BLOCKS];
 static int busy;
@@ -83,6 +99,7 @@ static struct b2l_wifi_fw firmware;      /* code == NULL: none */
 static int firmware_status = B2L_WIFI_FW_ABSENT;
 /* After stage 6. */
 static IOLock *wifi_lock;
+static IOSimpleLock *sta_seen_lock;       /* the station's state() copy: see sta_note() */
 static struct b2l_wl *wl;
 static IOBufferMemoryDescriptor *dma_md;
 static uint8_t *dma_va;
@@ -99,14 +116,19 @@ struct wifi_run {
 static uint32_t
 wifi_rd(void *ctx __unused, enum b2l_pcie_block block, uint32_t off)
 {
-	return *(volatile uint32_t *)(blocks[block] + off);
+	b2l_ret_enter(B2L_RET_PCIE, (uint64_t)block << 32 | off);
+	uint32_t v = *(volatile uint32_t *)(blocks[block] + off);
+	b2l_ret_leave(B2L_RET_PCIE);
+	return v;
 }
 
 static void
 wifi_wr(void *ctx __unused, enum b2l_pcie_block block, uint32_t off, uint32_t value)
 {
+	b2l_ret_enter(B2L_RET_PCIE, (uint64_t)block << 32 | off | 1ull << 40);
 	*(volatile uint32_t *)(blocks[block] + off) = value;
 	__builtin_arm_dsb(15);
+	b2l_ret_leave(B2L_RET_PCIE);
 }
 
 static void
@@ -141,14 +163,19 @@ wifi_log(void *ctx, const char *fmt, ...)
 static uint16_t
 wifi_rd16(void *ctx __unused, enum b2l_pcie_block block, uint32_t off)
 {
-	return *(volatile uint16_t *)(blocks[block] + off);
+	b2l_ret_enter(B2L_RET_PCIE, (uint64_t)block << 32 | off);
+	uint16_t v = *(volatile uint16_t *)(blocks[block] + off);
+	b2l_ret_leave(B2L_RET_PCIE);
+	return v;
 }
 
 static void
 wifi_wr16(void *ctx __unused, enum b2l_pcie_block block, uint32_t off, uint16_t value)
 {
+	b2l_ret_enter(B2L_RET_PCIE, (uint64_t)block << 32 | off | 1ull << 40);
 	*(volatile uint16_t *)(blocks[block] + off) = value;
 	__builtin_arm_dsb(15);
+	b2l_ret_leave(B2L_RET_PCIE);
 }
 
 static uint32_t
@@ -272,8 +299,9 @@ static void
 wifi_alloc(void)
 {
 	wifi_lock = IOLockAlloc();
+	sta_seen_lock = IOSimpleLockAlloc();
 	wl = (struct b2l_wl *)IOMallocZeroData(sizeof(*wl));
-	if (wifi_lock == NULL || wl == NULL) {
+	if (wifi_lock == NULL || sta_seen_lock == NULL || wl == NULL) {
 		b2l_diag_record("B2L WIFI: no memory for the driver's state; stage 6 will not run\n");
 	}
 }
@@ -342,19 +370,319 @@ static const struct b2l_pcie_io wl_io = { &active, wifi_rd, wifi_wr, wifi_delay,
 static void
 wifi_os_rx(void *ctx __unused, const uint8_t *frame, uint32_t len)
 {
-	b2l_wifi_netif_input(frame, len);
+	hakios_net_input(frame, len);
 }
 
 static void
 wifi_os_link(void *ctx __unused, bool up)
 {
-	b2l_wifi_netif_link(up ? 1 : 0);
+	hakios_net_link_state(up);
 }
 
 static bool
 wifi_running(void)
 {
 	return wl != NULL && wifi_lock != NULL && wl->mb.up;
+}
+
+/* ---- the station, as the system sees it (hakios.sta.h, hakios.net.h) ------------ */
+/*
+ * The station layer calls power, scan, join and leave on its own thread, one
+ * at a time; those take wifi_lock, as an ADB command does. state() may be
+ * called on any thread and must not sleep: it copies sta_seen, which is
+ * kept up to date under wifi_lock and copied under the simple lock.
+ */
+static struct hakios_sta_state sta_seen;
+static struct hakios_sta_bss sta_one;          /* heard(): one at a time, under wifi_lock */
+static bool sta_powered = true;
+static bool sta_attached;
+static uint8_t sta_frame[HAKIOS_NET_FRAME_MAX];
+
+static int
+sta_errno(enum b2l_wl_join_error e)
+{
+	switch (e) {
+	case B2L_WL_JOIN_OK:          return 0;
+	case B2L_WL_JOIN_AUTH:        return EAUTH;
+	case B2L_WL_JOIN_TIMEOUT:     return ETIMEDOUT;
+	case B2L_WL_JOIN_NOT_FOUND:   return ENXIO;
+	case B2L_WL_JOIN_ARGUMENT:    return EINVAL;
+	case B2L_WL_JOIN_UNSUPPORTED: return ENOTSUP;
+	default:                      return EIO;
+	}
+}
+
+static void
+sta_bss_from(struct hakios_sta_bss *out, const struct b2l_wl_bss *b)
+{
+	memset(out, 0, sizeof(*out));
+	memcpy(out->bssid, b->bssid, 6);
+	out->ssid_length = b->ssid_len <= 32 ? b->ssid_len : 32;
+	memcpy(out->ssid, b->ssid, out->ssid_length);
+	out->frequency = b2l_wl_frequency(b->channel);
+	out->rssi = b->rssi;
+	out->beacon_interval = b->beacon;
+	out->capability = b->capability;
+	out->elements_length = b->ie_len <= HAKIOS_STA_ELEMENTS_MOST ? b->ie_len : HAKIOS_STA_ELEMENTS_MOST;
+	memcpy(out->elements, b->ie, out->elements_length);
+}
+
+/* The joined network as last measured (sta_measure), and whose values they are. (wifi_lock) */
+static struct { uint8_t bssid[6]; int rssi, noise, rate; } sta_now;
+
+/* Under wifi_lock: what state() will say from now on. `phase` < 0: as wl says.
+ * A scan does not end the connection, so a joined station stays JOINED through
+ * it: Settings starts a scan when it opens and asks for the current network
+ * while that runs; an error then reads "Not Connected". */
+static void
+sta_note(int phase, int error)
+{
+	static struct hakios_sta_state now;    /* (wifi_lock) */
+
+	memset(&now, 0, sizeof(now));
+	if (phase >= 0 && phase != HAKIOS_STA_SCANNING) {
+		now.phase = (enum hakios_sta_phase)phase;
+	} else if (!sta_powered || !wl->up) {
+		now.phase = HAKIOS_STA_OFF;
+	} else if (!wl->joining && wl->link && wl->ssid_len != 0 && (wl->keyed || !wl->secured)) {
+		now.phase = HAKIOS_STA_JOINED;
+	} else if (phase == HAKIOS_STA_SCANNING || wl->scanning) {
+		now.phase = HAKIOS_STA_SCANNING;
+	} else if (wl->joining) {
+		now.phase = HAKIOS_STA_JOINING;
+	} else {
+		now.phase = HAKIOS_STA_IDLE;
+	}
+	if (now.phase == HAKIOS_STA_JOINED || now.phase == HAKIOS_STA_JOINING) {
+		const struct b2l_wl_bss *found = NULL;
+		for (unsigned i = 0; i < wl->nbss && found == NULL; i++) {
+			if (memcmp(wl->bss[i].bssid, wl->bssid, 6) == 0) {
+				found = &wl->bss[i];
+			}
+		}
+		if (found != NULL) {
+			sta_bss_from(&now.bss, found);
+		} else if (sta_seen.bss.frequency != 0 && memcmp(sta_seen.bss.bssid, wl->bssid, 6) == 0 &&
+		    sta_seen.bss.ssid_length == wl->ssid_len && memcmp(sta_seen.bss.ssid, wl->ssid, wl->ssid_len) == 0) {
+			now.bss = sta_seen.bss;  /* a scan empties the table first, and may miss it: what was last heard */
+		} else {
+			memcpy(now.bss.bssid, wl->bssid, 6);
+			now.bss.ssid_length = wl->ssid_len <= 32 ? wl->ssid_len : 32;
+			memcpy(now.bss.ssid, wl->ssid, now.bss.ssid_length);
+		}
+	}
+	if (now.phase == HAKIOS_STA_JOINED && memcmp(sta_now.bssid, wl->bssid, 6) == 0) {
+		now.bss.rssi = sta_now.rssi != 0 ? (int16_t)sta_now.rssi : now.bss.rssi;
+		now.noise = (int16_t)sta_now.noise;
+		now.rate = (uint16_t)sta_now.rate;
+	}
+	now.last_error = error >= 0 ? error : sta_seen.last_error;
+	IOSimpleLockLock(sta_seen_lock);
+	sta_seen = now;
+	IOSimpleLockUnlock(sta_seen_lock);
+}
+
+/* Under wifi_lock, every B2L_WIFI_MEASURE_MS while joined and nothing else
+ * runs: signal, noise and speed for state(). A value the firmware does not
+ * give stays unknown, and after three refusals it is not asked again. */
+#define B2L_WIFI_MEASURE_MS 10000u
+
+static void
+sta_measure(void)
+{
+	static uint8_t refused[3];
+	static unsigned said;
+	int value[3] = { 0, 0, 0 };
+	static const struct { uint32_t cmd; int least, most; } what[3] = {
+		{ WLC_GET_RSSI, -120, -1 }, { WLC_GET_PHY_NOISE, -120, -1 }, { WLC_GET_RATE, 2, 2 * 2402 },
+	};
+
+	for (unsigned i = 0; i < 3; i++) {
+		if (refused[i] < 3) {
+			refused[i] = b2l_wl_ask(wl, what[i].cmd, what[i].least, what[i].most, &value[i]) ? 0 : refused[i] + 1;
+		}
+	}
+	memcpy(sta_now.bssid, wl->bssid, 6);
+	sta_now.rssi = value[0];
+	sta_now.noise = value[1];
+	sta_now.rate = value[2] / 2;
+	if (said++ < 8 || said % 30 == 0) {
+		b2l_diag_record("B2L WIFI: signal %d dBm, noise %d dBm, sending at %d Mbit/s (0: not known)\n", sta_now.rssi, sta_now.noise,
+		    sta_now.rate);
+	}
+	sta_note(-1, -1);
+}
+
+static void
+sta_state(struct hakios_sta_state *state)
+{
+	IOSimpleLockLock(sta_seen_lock);
+	*state = sta_seen;
+	IOSimpleLockUnlock(sta_seen_lock);
+}
+
+static int
+sta_power(bool on)
+{
+	if (!wifi_running()) {
+		return on ? ENXIO : 0;
+	}
+	IOLockLock(wifi_lock);
+	if (!on && wl->ssid_len != 0) {
+		b2l_wl_leave(wl);
+	}
+	sta_powered = on;
+	sta_note(-1, -1);
+	IOLockUnlock(wifi_lock);
+	return 0;
+}
+
+static int
+sta_scan(const struct hakios_sta_scan *what)
+{
+	const char *why;
+
+	if (!wifi_running() || !sta_powered) {
+		return ENETDOWN;
+	}
+	IOLockLock(wifi_lock);
+	sta_note(HAKIOS_STA_SCANNING, -1);
+	/* The firmware picks channels and dwell itself; a name asked for makes it a directed scan. */
+	why = b2l_wl_scan_for(wl, what->ssid_length ? what->ssid : NULL, what->ssid_length <= 32 ? what->ssid_length : 32);
+	sta_note(-1, -1);
+	IOLockUnlock(wifi_lock);
+	return why == NULL ? 0 : (wl->mb.dead != NULL ? ENXIO : EIO);
+}
+
+static void
+sta_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void *context)
+{
+	if (!wifi_running()) {
+		return;
+	}
+	IOLockLock(wifi_lock);
+	for (unsigned i = 0; i < wl->nbss; i++) {
+		sta_bss_from(&sta_one, &wl->bss[i]);
+		each(&sta_one, context);
+	}
+	IOLockUnlock(wifi_lock);
+}
+
+static int
+sta_join(const struct hakios_sta_join *what)
+{
+	static const uint8_t any[6] = { 0 };
+	char pass[65];
+	const char *why;
+	int error;
+
+	if (!wifi_running() || !sta_powered) {
+		return ENETDOWN;
+	}
+	if (what->ssid_length == 0 || what->ssid_length > 32 || what->passphrase_length > 64) {
+		return EINVAL;
+	}
+	bool secured = what->security == HAKIOS_STA_WPA2_PSK;
+	memset(pass, 0, sizeof(pass));
+	if (secured && what->passphrase_length != 0) {
+		memcpy(pass, what->passphrase, what->passphrase_length);
+	}
+	IOLockLock(wifi_lock);
+	if (wl->ssid_len != 0) {
+		b2l_wl_leave(wl);
+	}
+	sta_note(HAKIOS_STA_JOINING, 0);
+	why = b2l_wl_join_with(wl, what->ssid, what->ssid_length, memcmp(what->bssid, any, 6) ? what->bssid : NULL,
+	    secured && pass[0] ? pass : NULL, secured && !pass[0] ? what->pmk : NULL);
+	error = why == NULL ? 0 : sta_errno(wl->join_error);
+	if (why != NULL && error == 0) {
+		error = EIO;
+	}
+	wifi_log(&active, "station: join of a network asked by the system: %s\n", why ? why : "joined");
+	wl->lost = false;
+	sta_note(-1, error);
+	IOLockUnlock(wifi_lock);
+	b2l_wl_wipe(pass, sizeof(pass));
+	return error;
+}
+
+static int
+sta_leave(void)
+{
+	if (!wifi_running()) {
+		return 0;
+	}
+	IOLockLock(wifi_lock);
+	b2l_wl_leave(wl);
+	sta_note(-1, 0);
+	IOLockUnlock(wifi_lock);
+	return 0;
+}
+
+static unsigned
+sta_channels(struct hakios_sta_channel *out, unsigned most)
+{
+	/* Poland (b2l_wifi_cc's default): 1 to 13; 36 to 64 and 100 to 140, from 52 on with radar watch */
+	static const uint8_t five[] = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140 };
+	unsigned n = 0;
+
+	for (unsigned ch = 1; ch <= 13 && n < most; ch++, n++) {
+		out[n].frequency = b2l_wl_frequency(ch);
+		out[n].flags = 0;
+	}
+	for (unsigned i = 0; i < sizeof(five) && n < most; i++, n++) {
+		out[n].frequency = b2l_wl_frequency(five[i]);
+		out[n].flags = five[i] >= 52 ? HAKIOS_STA_CHANNEL_PASSIVE | HAKIOS_STA_CHANNEL_RADAR : 0;
+	}
+	return n;
+}
+
+/* A frame from en0. Data waits for the keys on a protected network: until then nothing leaves in the clear. */
+static bool
+sta_transmit(mbuf_t packet, size_t length)
+{
+	int error = -1;
+
+	if (length > sizeof(sta_frame) || length < 14 || !wifi_running()) {
+		return false;
+	}
+	IOLockLock(wifi_lock);
+	if (wl->link && (wl->keyed || !wl->secured) && mbuf_copydata(packet, 0, length, sta_frame) == 0) {
+		error = b2l_wl_tx(wl, sta_frame, (uint32_t)length);
+	}
+	IOLockUnlock(wifi_lock);
+	return error == 0;
+}
+
+static struct hakios_sta_ops sta_ops = {
+	sta_power, sta_scan, sta_heard, sta_join, sta_leave, sta_state, sta_channels, { 0 },
+};
+static struct hakios_net_link sta_link = {
+	"bcm4375", 0, { 0 }, true, false, sta_transmit, NULL,
+};
+
+/* After the first stage 6 that came through: the station and en0, once (they stay for good). */
+static void
+sta_attach(const uint8_t mac[6])
+{
+	if (sta_attached || sta_seen_lock == NULL || !wifi_network_ready()) {   /* too early: a later stage 6 attaches */
+		return;
+	}
+	sta_attached = true;
+	memcpy(sta_ops.address, mac, 6);
+	memcpy(sta_link.address, mac, 6);
+	IOLockLock(wifi_lock);
+	sta_note(-1, 0);
+	IOLockUnlock(wifi_lock);
+	hakios_sta_attach(&sta_ops);
+	bool ok = hakios_net_attach(&sta_link);
+	b2l_diag_record("B2L WIFI: station attached, en0 %s\n", ok ? "attached" : "NOT attached");
+	IOLockLock(wifi_lock);
+	if (ok) {
+		wl->answer = false;              /* ARP and echo are the stack's now */
+		hakios_net_link_state(wl->link && (wl->keyed || !wl->secured));
+	}
+	IOLockUnlock(wifi_lock);
 }
 
 /* Before any stage run of 2 and above: the rings are ours no longer. */
@@ -370,7 +698,21 @@ wifi_stop_rings(void)
 		wl->up = false;
 		b2l_wl_link_change(wl, false);
 	}
+	if (sta_attached) {
+		sta_note(-1, -1);
+	}
 	IOLockUnlock(wifi_lock);
+}
+
+/* The country whose rules the firmware follows, for the Apple80211 side. */
+static char country_used[2];
+
+extern "C" bool
+b2l_wifi_country(char *code)
+{
+	code[0] = country_used[0];
+	code[1] = country_used[1];
+	return code[0] >= 'A' && code[0] <= 'Z' && code[1] >= 'A' && code[1] <= 'Z';
 }
 
 /* Stage 6 after a successful stage 5: rings, then the station's preinit. */
@@ -378,7 +720,6 @@ static void
 wifi_start_rings(struct wifi_run *run, const struct b2l_pcie_result *r)
 {
 	char country[4] = "PL";
-	uint32_t attach = 0;
 	const char *why;
 
 	if (wl == NULL || wifi_lock == NULL || !wifi_alloc_dma(run)) {
@@ -386,18 +727,21 @@ wifi_start_rings(struct wifi_run *run, const struct b2l_pcie_result *r)
 		return;
 	}
 	(void)PE_parse_boot_argn("b2l_wifi_cc", country, sizeof(country));
-	(void)PE_parse_boot_argn("b2l_wifi_netif", &attach, sizeof(attach));
 	IOLockLock(wifi_lock);
 	active = run != NULL ? *run : no_run;
 	memset(wl, 0, sizeof(*wl));
 	b2l_wl_init(wl);
 	wl->os_rx = wifi_os_rx;
 	wl->os_link = wifi_os_link;
-	wl->answer = true;
+	uint32_t check = 1;
+	(void)PE_parse_boot_argn("b2l_wifi_rsn_check", &check, sizeof(check));
+	wl->rsn_unchecked = check == 0;
+	wl->answer = !sta_attached;          /* the driver answers ARP and echo until the stack has en0 */
 	why = b2l_mb_start(&wl->mb, &wl_io, &dma, r);
 	if (why == NULL) {
 		why = b2l_wl_up(wl, have_boot_mac ? boot_mac : NULL, firmware.clm, firmware.clm_bytes, country);
 	}
+	memcpy(country_used, wl->country, sizeof(country_used));
 	wifi_log(&active, "result: %s; MAC %02x:%02x:%02x:%02x:%02x:%02x; %u commands, %u events\n", why ? why : "ok: ready for wifi scan",
 	    wl->mac[0], wl->mac[1], wl->mac[2], wl->mac[3], wl->mac[4], wl->mac[5], wl->mb.stats.ioctls, wl->mb.stats.events);
 	if (why != NULL) {
@@ -410,9 +754,13 @@ wifi_start_rings(struct wifi_run *run, const struct b2l_pcie_result *r)
 	bool ready = why == NULL;
 	uint8_t mac[6];
 	memcpy(mac, wl->mac, 6);
+	if (sta_attached) {
+		sta_note(-1, 0);
+		hakios_net_link_state(false);
+	}
 	IOLockUnlock(wifi_lock);
-	if (ready && attach) {
-		(void)b2l_wifi_netif_attach(mac);
+	if (ready) {
+		sta_attach(mac);
 	}
 }
 
@@ -429,23 +777,31 @@ wifi_poll_thread(void *unused __unused, wait_result_t result __unused)
 		IOSleep(1);
 		IOLockLock(wifi_lock);
 		b2l_mb_poll(&wl->mb);
+		b2l_wl_service(wl);              /* the WPA2 handshake: EAPOL frames the poll put aside */
+		bool lost = wl->lost;
+		wl->lost = false;
+		/* state() follows the link as it changes by itself (events, the handshake's end) */
+		static uint32_t seen;
+		uint32_t now = (uint32_t)wl->up | (uint32_t)wl->link << 1 | (uint32_t)wl->keyed << 2 | (uint32_t)wl->secured << 3 |
+		    (uint32_t)wl->joining << 4 | (uint32_t)wl->scanning << 5 | (uint32_t)wl->ssid_len << 8;
+		if (sta_attached && (lost || now != seen)) {
+			sta_note(-1, lost ? ECONNRESET : -1);
+		}
+		seen = now;
+		static uint64_t measured;
+		uint64_t ms;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
+		ms /= 1000000;
+		if (sta_attached && wl->link && (wl->keyed || !wl->secured) && !wl->joining && !wl->scanning && wl->mb.dead == NULL &&
+		    (ms - measured >= B2L_WIFI_MEASURE_MS || memcmp(sta_now.bssid, wl->bssid, 6) != 0)) {
+			measured = ms;
+			sta_measure();
+		}
 		IOLockUnlock(wifi_lock);
+		if (lost && sta_attached) {
+			hakios_sta_lost(ECONNRESET);
+		}
 	}
-}
-
-/* A frame from the network stack (the interface's starter thread). */
-extern "C" int
-b2l_wifi_xmit(const uint8_t *frame, uint32_t len)
-{
-	int error;
-
-	if (!wifi_running()) {
-		return -1;
-	}
-	IOLockLock(wifi_lock);
-	error = b2l_wl_tx(wl, frame, len);
-	IOLockUnlock(wifi_lock);
-	return error;
 }
 
 static void
@@ -516,8 +872,14 @@ wifi_thread(void *unused __unused, wait_result_t result __unused)
 	if (kernel_thread_start(&wifi_poll_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
-	IOSleep(B2L_WIFI_START_MS);
-	PE_parse_boot_argn("b2l_wifi", &stage, sizeof(stage));
+	bool asked = PE_parse_boot_argn("b2l_wifi", &stage, sizeof(stage));
+	if (asked && stage >= 6) {
+		while (!wifi_network_ready()) {
+			IOSleep(100);
+		}
+	} else {
+		IOSleep(B2L_WIFI_START_MS);
+	}
 	if (stage != 0) {
 		wifi_run_stage(stage, NULL);
 	} else {
@@ -638,7 +1000,6 @@ wifi_ip(const char *args, struct wifi_run *run)
 {
 	uint32_t ip = 0, gw = 0, dns = 0, len = 0, digits = 0;
 	const char *p = args;
-	uint8_t mac[6];
 
 	bool ok = parse_ip(&p, &ip) && *p++ == '/';
 	while (ok && *p >= '0' && *p <= '9' && digits < 2) {
@@ -660,16 +1021,11 @@ wifi_ip(const char *args, struct wifi_run *run)
 	wl->mask = mask;
 	wl->gw = gw;
 	wl->answer = true;
-	memcpy(mac, wl->mac, 6);
 	IOLockUnlock(wifi_lock);
-	int route_error = 0, error = b2l_wifi_netif_attach(mac);
-	if (error == 0) {
-		error = b2l_wifi_netif_ip(ip, mask, gw, &route_error);
-	}
+	int route_error = 0, error = sta_attached ? b2l_wifi_netif_ip(ip, mask, gw, &route_error) : ENXIO;
 	IOLockLock(wifi_lock);
 	if (error == 0) {
 		wl->answer = false;
-		b2l_wifi_netif_link(wl->link && (wl->keyed || !wl->secured));
 	}
 	IOLockUnlock(wifi_lock);
 	wifi_log(run, "ip: %u.%u.%u.%u/%u gateway %u.%u.%u.%u: %s (error %d, default route error %d)\n", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255,
@@ -771,19 +1127,18 @@ b2l_wifi_command(const char *line, char *out, size_t cap)
 		return run.len;
 	}
 	if (word(args, "netif", &rest)) {
-		uint8_t mac[6];
-		uint32_t in = 0, sent = 0, dropped = 0;
+		struct hakios_sta_state st;
 		IOLockLock(wifi_lock);
-		memcpy(mac, wl->mac, 6);
 		bool carrier = wl->link && (wl->keyed || !wl->secured);
+		uint32_t tx = wl->mb.stats.tx, rx = wl->mb.stats.rx;
 		IOLockUnlock(wifi_lock);
-		int error = b2l_wifi_netif_attach(mac);
-		if (error == 0) {
-			b2l_wifi_netif_link(carrier);
+		static const char *const phases[] = { "off", "idle", "scanning", "joining", "joined" };
+		if (sta_attached) {
+			sta_state(&st);
 		}
-		b2l_wifi_netif_counts(&in, &sent, &dropped);
-		wifi_log(&run, "netif: en0 %s (error %d), carrier %s; frames to the stack %u, from it %u, dropped %u\n",
-		    error ? "NOT attached" : "attached", error, carrier ? "on" : "off", in, sent, dropped);
+		wifi_log(&run, "netif: en0 and the station %s; carrier %s; station %s, last error %d; frames out %u, in %u\n",
+		    sta_attached ? "attached" : "NOT attached (stage 6 has not come through)", carrier ? "on" : "off",
+		    sta_attached && (unsigned)st.phase < 5 ? phases[st.phase] : "-", sta_attached ? st.last_error : 0, tx, rx);
 		return run.len;
 	}
 	IOLockLock(wifi_lock);

@@ -3,6 +3,7 @@
 #include <arm64/b2l_arm64e_compat.h>
 #include <arm64/b2l_early.h>
 #include <arm64/b2l_diag.h>
+#include <arm64/b2l_retained.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
@@ -35,8 +36,8 @@ static int last_error;
 static uint64_t persisted;
 #define B2L_LOG_CATCH_UP_BATCHES 16u
 #define B2L_LOG_PANIC_WAIT_MS 2000u
-void b2l_log_append(char c){b2l_log_ring_append(&console_ring,(uint8_t)c);}
-void b2l_log_append_bytes(const void*p,size_t n){b2l_log_ring_append_bytes(&console_ring,p,n);}
+void b2l_log_append(char c){b2l_log_ring_append(&console_ring,(uint8_t)c);b2l_retained_char((uint8_t)c);}
+void b2l_log_append_bytes(const void*p,size_t n){b2l_log_ring_append_bytes(&console_ring,p,n);for(size_t i=0;i<n;i++)b2l_retained_char(((const uint8_t*)p)[i]);}
 size_t b2l_log_tail(char*out,size_t cap,size_t want)
 {
     uint64_t next=__atomic_load_n(&console_ring.next,__ATOMIC_ACQUIRE);

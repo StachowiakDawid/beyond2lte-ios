@@ -16,6 +16,10 @@
  *     every permission query keeps the unconfined "allowed" answer.
  *   - Sandbox op 4 for the caller itself returns its spawn container, or
  *     else its HOME directory if HOME is set and is a directory.
+ * A third kind has neither: launchd runs PhotosPicker with _SandboxProfile
+ * "plugin" and _OmitSandboxParameters, so only its environment names the
+ * container. Op 4 therefore also answers a HOME below a data container root
+ * and records it, after which op 2 reports that process sandboxed too.
  * The includer defines B2L_PROC_UNIQUEID, B2L_PROC_ARGSLEN, B2L_PROC_USER_STACK
  * and B2L_SANDBOX_TRACE (bounded, numeric-only logging).
  * This states a sandbox that does not exist. It is development-only identity,
@@ -64,6 +68,19 @@ b2l_sandbox_home(const char *area, size_t n, const char **value)
     return 0;
 }
 
+/* A directory containermanagerd made for one app or extension. */
+static bool
+b2l_sandbox_is_data_container(const char *path)
+{
+    static const char *const roots[] = { "/private/var/mobile/Containers/Data/", "/var/mobile/Containers/Data/" };
+    for (unsigned i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        size_t n = strlen(roots[i]);
+        const char *kind_end = strncmp(path, roots[i], n) ? NULL : strchr(path + n, '/');
+        if (kind_end != NULL && kind_end != path + n && kind_end[1] != '\0' && strnstr(path, "/../", B2L_SANDBOX_PATH_MAX) == NULL) return true;
+    }
+    return false;
+}
+
 static bool
 b2l_sandbox_entitled(proc_t process)
 {
@@ -109,7 +126,7 @@ b2l_sandbox_container_path(proc_t self, user_addr_t argument)
         B2L_SANDBOX_TRACE("B2L Sandbox: container query answered from spawn (%zu bytes)\n", len + 1);
         return len + 1 > args.size ? ERANGE : copyout(path, args.buffer, len + 1);
     }
-    if (!b2l_sandbox_entitled(self)) return ENOENT;
+    bool entitled = b2l_sandbox_entitled(self);
     size_t n = B2L_PROC_ARGSLEN(self);
     user_addr_t top = B2L_PROC_USER_STACK(self);
     if (!n || n > B2L_SANDBOX_ARGS_MAX || top < n) return ENOENT;
@@ -125,11 +142,13 @@ b2l_sandbox_container_path(proc_t self, user_addr_t argument)
     }
     kfree_data(area, n);
     if (error) return error;
+    if (!entitled && !b2l_sandbox_is_data_container(path)) return ENOENT;
     vnode_t vp = NULLVP;
     if (vnode_lookup(path, 0, &vp, vfs_context_current()) || vp == NULLVP) return ENOENT;
     bool directory = vnode_isdir(vp);
     vnode_put(vp);
     if (!directory) return ENOENT;
+    if (!entitled) b2l_sandbox_container_store(B2L_PROC_UNIQUEID(self), path, len);
     B2L_SANDBOX_TRACE("B2L Sandbox: container query answered from HOME (%zu bytes)\n", len + 1);
     return copyout(path, args.buffer, len + 1);
 }

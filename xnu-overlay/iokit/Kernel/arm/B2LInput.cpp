@@ -4,6 +4,7 @@
  * Implements touch-branch reset-before-transfer / clear / functions / sense-on.
  */
 #include <IOKit/IOService.h>
+#include <arm64/b2l_retained.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -17,7 +18,7 @@ extern "C" {
 }
 extern "C" void b2l_hid_key(int,int);
 extern "C" void b2l_power_request_recovery(const char *why);
-extern "C" void b2l_hid_touch(int,int,int,int);
+#include "hid/b2l_touch.h"
 class B2LInput : public IOService {
     OSDeclareDefaultStructors(B2LInput);
     IOMemoryDescriptor *gpioDesc,*i2cDesc;
@@ -36,11 +37,21 @@ class B2LInput : public IOService {
     uint64_t transferTimeUS,maxTransferUS;
     static uint64_t uptimeUS(){uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
     uint8_t lastCommand;
-    B2L_SEC_TS_POINTER pointer;
+    /* One for each touch ID of the controller; the index is iOS's finger. */
+    B2L_SEC_TS_POINTER contacts[B2L_SEC_TS_CONTACTS];
+    b2l_touch_sample frame[B2L_SEC_TS_CONTACTS];
+    unsigned frameCount,maxContacts;
+    uint32_t suspect;           /* contacts whose lift may have been lost */
+    uint64_t suspectSinceUS;
+    void flushFrame();
+    void deliver(unsigned finger);
+    void record(const uint8_t *event);
+    void lift(uint32_t fingers);
+    uint32_t activeContacts();
     static void poll(OSObject*,IOTimerEventSource*);
     void initializeTouch();
-    uint32_t r(unsigned off){uint32_t v=*(volatile uint32_t*)(i2c+off);__asm__ volatile("dmb oshld":::"memory");return v;}
-    void w(unsigned off,uint32_t v){*(volatile uint32_t*)(i2c+off)=v;__asm__ volatile("dsb oshst":::"memory");}
+    uint32_t r(unsigned off){b2l_ret_enter(B2L_RET_TOUCH,off);uint32_t v=*(volatile uint32_t*)(i2c+off);__asm__ volatile("dmb oshld":::"memory");b2l_ret_leave(B2L_RET_TOUCH);return v;}
+    void w(unsigned off,uint32_t v){b2l_ret_enter(B2L_RET_TOUCH,off|1ull<<40);*(volatile uint32_t*)(i2c+off)=v;__asm__ volatile("dsb oshst":::"memory");b2l_ret_leave(B2L_RET_TOUCH);}
     void quiesce(){w(0x20,0);w(0x24,r(0x24));w(0x44,r(0x44)&~(1u<<31));w(0,r(0)&~0xc0u);}
     void resetController(){w(0,r(0)|(1u<<31));w(0,r(0)&~(1u<<31));w(0,8);w(8,0x00ffffff);w(0x40,r(0x40)|(1u<<31));}
     void transferFailure(bool read,unsigned n,unsigned at,unsigned budgetUS,uint64_t elapsedUS){
@@ -166,6 +177,42 @@ bool B2LInput::start(IOService *provider){
     IOLog("B2L INPUT: GPIO GPA0.3/4/6 GPA2.4; active-low; Bixby=Home; sec_ts=%s\n",touch?"ready":"unavailable");
     return true;
 }
+/* The controller sends one record for each finger and scan. A frame collects
+ * them until a finger comes a second time, so iOS gets both fingers of a pinch
+ * in one event, and still every sample of each finger in its order. */
+void B2LInput::flushFrame(){
+    if(frameCount)b2l_hid_touch_frame(frame,frameCount);
+    frameCount=0;
+}
+void B2LInput::deliver(unsigned finger){
+    for(unsigned i=0;i<frameCount;++i)if(frame[i].finger==finger){flushFrame();break;}
+    const B2L_SEC_TS_POINTER *p=&contacts[finger];
+    b2l_touch_sample sample={(uint8_t)finger,p->Active!=0,p->X,p->Y};
+    frame[frameCount++]=sample;
+}
+uint32_t B2LInput::activeContacts(){
+    uint32_t active=0;
+    for(unsigned i=0;i<B2L_SEC_TS_CONTACTS;++i)if(contacts[i].Active)active|=1u<<i;
+    return active;
+}
+void B2LInput::lift(uint32_t fingers){
+    for(unsigned i=0;i<B2L_SEC_TS_CONTACTS;++i)if((fingers&(1u<<i))&&contacts[i].Active){
+        contacts[i].Active=0;deliver(i);
+    }
+    suspect&=~fingers;
+}
+void B2LInput::record(const uint8_t *event){
+    ++eventCount;
+    int finger=B2LSecTsContact(event);
+    if(finger<0)return;
+    suspect&=~(1u<<finger);
+    /* A press of a finger that is down: its lift was lost. */
+    if(B2LSecTsIsPress(event))lift(1u<<finger);
+    if(B2LSecTsParseEvent(event,&contacts[finger])!=B2LSecTsUpdated)return;
+    ++updateCount;deliver((unsigned)finger);
+    unsigned down=(unsigned)__builtin_popcount(activeContacts());
+    if(down>maxContacts)maxContacts=down;
+}
 void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
     B2LInput *s=(B2LInput*)owner;
     uint64_t begin=uptimeUS();
@@ -197,43 +244,42 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
         uint8_t events[32][B2L_SEC_TS_EVENT_SIZE]={{0}};
         bool ok=s->command(0x60,events[0],B2L_SEC_TS_EVENT_SIZE);
         if(ok && events[0][0]){
-            ++s->eventCount;
-            if(B2LSecTsParseEvent(events[0],&s->pointer)==B2LSecTsUpdated){
-                ++s->updateCount;
-                b2l_hid_touch(0,s->pointer.Active,s->pointer.X,s->pointer.Y);
-            }
+            s->record(events[0]);
             unsigned remaining=B2LSecTsRemainingEvents(events[0]);
             if(remaining>s->maxPending)s->maxPending=remaining;
             unsigned count=remaining<31?remaining:31;
             if(count){
                 ++s->bulkCount;
                 ok=s->command(0x61,&events[1][0],count*B2L_SEC_TS_EVENT_SIZE);
-                if(ok)for(unsigned i=1;i<=count;++i){
-                    ++s->eventCount;
-                    if(B2LSecTsParseEvent(events[i],&s->pointer)==B2LSecTsUpdated){
-                        ++s->updateCount;
-                        b2l_hid_touch(0,s->pointer.Active,s->pointer.X,s->pointer.Y);
-                    }
-                }
+                if(ok)for(unsigned i=1;i<=count;++i)s->record(events[i]);
             }
         }
-        if(!ok)++s->transferFailures;
+        /* A failed read may have taken a lift with it. A finger that stayed
+         * down for good would turn every later touch into a two-finger one, so
+         * those the controller does not mention again within 500 ms go up. If
+         * one was only held still, its next move puts it down again. */
+        if(!ok){++s->transferFailures;s->suspect=s->activeContacts();s->suspectSinceUS=begin;}
+        else if(s->suspect && begin-s->suspectSinceUS>=500000)s->lift(s->suspect);
         if(ok)s->failures=0;
         else if(++s->failures>=3){
             s->touch=false;s->quiesce();
-            b2l_hid_touch(0,0,s->pointer.X,s->pointer.Y);
-            IOLog("B2L INPUT: sec_ts disabled after 3 transfer failures; GPIO remains active\n");
+            /* The contacts are over for iOS; the parser must take the next press.
+             * Then up to four fresh starts, a second apart, as at boot. */
+            s->lift(~0u);s->failures=0;
+            s->initAttempts=0;s->initPending=true;s->nextInitUS=uptimeUS()+1000000;
+            IOLog("B2L INPUT: sec_ts stopped after 3 transfer failures, starting it again; GPIO remains active\n");
         }
+        s->flushFrame();
     }
     uint64_t end=uptimeUS(),work=end-begin;
     if(work>s->maxPollWorkUS)s->maxPollWorkUS=work;
     if(end-s->lastDiagnostic>=10000000){
         s->lastDiagnostic=end;
-        b2l_diag_record("B2L INPUT PERF: sec=%llu polls=%llu wire=%llu updates=%llu bulk=%llu max_pending=%u transfer_failures=%llu max_gap_us=%llu max_work_us=%llu max_transfer_us=%llu bus_us=%llu enabled=%d init_attempts=%u init_pending=%d\n",
+        b2l_diag_record("B2L INPUT PERF: sec=%llu polls=%llu wire=%llu updates=%llu bulk=%llu max_pending=%u max_contacts=%u transfer_failures=%llu max_gap_us=%llu max_work_us=%llu max_transfer_us=%llu bus_us=%llu enabled=%d init_attempts=%u init_pending=%d\n",
             end/1000000,s->pollCount,s->eventCount,s->updateCount,s->bulkCount,
-            s->maxPending,s->transferFailures,s->maxPollGapUS,s->maxPollWorkUS,
+            s->maxPending,s->maxContacts,s->transferFailures,s->maxPollGapUS,s->maxPollWorkUS,
             s->maxTransferUS,s->transferTimeUS,s->touch,s->initAttempts,s->initPending);
-        s->maxPending=0;s->maxPollGapUS=0;s->maxPollWorkUS=0;s->maxTransferUS=0;
+        s->maxPending=0;s->maxContacts=0;s->maxPollGapUS=0;s->maxPollWorkUS=0;s->maxTransferUS=0;
     }
     sender->setTimeoutMS(20);
 }

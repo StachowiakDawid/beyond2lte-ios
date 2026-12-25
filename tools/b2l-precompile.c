@@ -83,6 +83,9 @@ struct section_ref {
     uint64_t offset, size; /* absolute file offset within the owning file */
     unsigned file;         /* index into the cache group, 0 for a plain Mach-O */
     int excluded;
+    int stored;            /* a stored measurement, not code */
+    int measured;          /* __text whose HMAC the image itself keeps in ... */
+    int mac;               /* ... the section_ref this far away (__TEXT,__fips_hmacs) */
 };
 
 struct options {
@@ -90,12 +93,14 @@ struct options {
     const char *report;
     const char **exclude;
     unsigned excludes;
+    const char **remeasure;
+    unsigned remeasures;
 };
 
 struct totals {
     uint64_t files_seen, machos, slices_arm64e, slices_other, fat, caches, cache_files, images,
         sections, changed_sections, written_bytes, errors, subcaches_deferred, bad_magic, stub_regions, skipped_regions,
-        pacga_routed, pacga_nop, pacga_kept, caves;
+        pacga_routed, pacga_nop, pacga_kept, caves, remeasured;
     struct counts c;
 };
 
@@ -244,21 +249,43 @@ static void report_entry(const char *path, const char *kind, const char *status,
 
 /* ---- exclusion ----------------------------------------------------------- */
 
-static int path_excluded(const char *path)
+static int path_listed(const char *path, const char *const *list, unsigned n)
 {
     if (!path) return 0;
     while (*path == '/') path++;
-    for (unsigned i = 0; i < opt.excludes; i++) {
-        const char *x = opt.exclude[i];
+    for (unsigned i = 0; i < n; i++) {
+        const char *x = list[i];
         while (*x == '/') x++;
         if (!strcmp(path, x)) return 1;
     }
     return 0;
 }
 
+static int path_remeasured(const char *path) { return path_listed(path, opt.remeasure, opt.remeasures); }
+
 static int section_excluded(const char *image_path, const char *segname, const char *sectname)
 {
-    return path_excluded(image_path) && !strcmp(segname, "__TEXT") && !strcmp(sectname, "__text");
+    return path_listed(image_path, opt.exclude, opt.excludes) && !path_remeasured(image_path) &&
+        !strcmp(segname, "__TEXT") && !strcmp(sectname, "__text");
+}
+
+/* ---- self-measured text --------------------------------------------------
+ * corecrypto's integrity test computes HMAC-SHA256 of its own __TEXT,__text
+ * with an all-zero 32-byte key and compares it with __TEXT,__fips_hmacs
+ * (docs/build-0033.md). An image named with --remeasure-text has its text
+ * converted like any other and its new measurement stored there. The old
+ * measurement must hold for the bytes found, so that damaged or half
+ * converted text is refused instead of being given a valid value. */
+#define MEASUREMENT_BYTES 32u
+
+static void measure_text(const uint8_t *text, uint64_t bytes, uint8_t out[MEASUREMENT_BYTES])
+{
+    struct b2l_sha s;
+    uint8_t pad[64], inner[32];
+    memset(pad, 0x36, sizeof(pad));
+    b2l_sha_init(&s); b2l_sha_update(&s, pad, sizeof(pad)); b2l_sha_update(&s, text, (size_t)bytes); b2l_sha_final(&s, inner);
+    memset(pad, 0x5c, sizeof(pad));
+    b2l_sha_init(&s); b2l_sha_update(&s, pad, sizeof(pad)); b2l_sha_update(&s, inner, sizeof(inner)); b2l_sha_final(&s, out);
 }
 
 /* ---- Mach-O load command walk -------------------------------------------- */
@@ -282,6 +309,7 @@ static int walk_load_commands(const uint8_t *header, const uint8_t *cmds, uint32
                               struct macho_ctx *m, resolve_fn resolve, void *rctx)
 {
     uint64_t pos = 0;
+    int remeasure = path_remeasured(m->image_path), text = -1, mac = -1;
     (void)header;
     for (uint32_t i = 0; i < ncmds; i++) {
         if (pos > sizeofcmds || sizeofcmds - pos < 8) { fail(m->path, "truncated load command %u", i); return -1; }
@@ -310,7 +338,8 @@ static int walk_load_commands(const uint8_t *header, const uint8_t *cmds, uint32
                 memcpy(sectname, s, 16);
                 uint64_t addr = b2l_nc_u64(s + 32), size = b2l_nc_u64(s + 40);
                 uint32_t offset = b2l_nc_u32(s + 48), flags = b2l_nc_u32(s + 64), type = flags & SECTION_TYPE_MASK;
-                if (!(initprot & VM_PROT_EXECUTE) || !(flags & S_ATTR_PURE_INSTRUCTIONS)) continue;
+                int is_mac = remeasure && !strcmp(segname, "__TEXT") && !strcmp(sectname, "__fips_hmacs");
+                if (!(initprot & VM_PROT_EXECUTE) || (!(flags & S_ATTR_PURE_INSTRUCTIONS) && !is_mac)) continue;
                 if (type == S_ZEROFILL || type == S_GB_ZEROFILL || type == S_THREAD_LOCAL_ZEROFILL) continue;
                 if (!size) continue;
                 if ((addr & 3) || (size & 3) || (offset & 3)) { fail(m->path, "%s,%s is not word aligned", segname, sectname); return -1; }
@@ -323,6 +352,14 @@ static int walk_load_commands(const uint8_t *header, const uint8_t *cmds, uint32
                 ref->size = size;
                 ref->excluded = section_excluded(m->image_path, segname, sectname);
                 ref->addr = addr;
+                ref->stored = is_mac;
+                if (is_mac) {
+                    if (size != MEASUREMENT_BYTES || mac >= 0) { fail(m->path, "unexpected measurement section"); return -1; }
+                    mac = (int)m->count;
+                } else if (remeasure && !strcmp(segname, "__TEXT") && !strcmp(sectname, "__text")) {
+                    if (text >= 0) { fail(m->path, "two __TEXT,__text sections"); return -1; }
+                    text = (int)m->count;
+                }
                 if (resolve(rctx, addr, offset, size, &ref->file, &ref->offset)) {
                     fail(m->path, "%s,%s (va 0x%" PRIx64 ", %" PRIu64 " bytes) is outside one executable mapping",
                          segname, sectname, addr, size);
@@ -334,6 +371,11 @@ static int walk_load_commands(const uint8_t *header, const uint8_t *cmds, uint32
         pos += n;
     }
     if (pos != sizeofcmds) { fail(m->path, "load commands do not fill sizeofcmds"); return -1; }
+    if (remeasure) {
+        if (text < 0 || mac < 0) { fail(m->path, "no measured text: __TEXT,__text or __TEXT,__fips_hmacs is missing"); return -1; }
+        m->sections[text].measured = 1;
+        m->sections[text].mac = mac - text;
+    }
     return 0;
 }
 
@@ -383,7 +425,7 @@ static void pacga_trampolines(struct section_ref *refs, unsigned count, uint8_t 
     if (!used) { fail("pacga", "out of memory"); return; }
     for (unsigned i = 0; i < count; i++) {
         struct section_ref *r = &refs[i];
-        if (r->cave || !buffers[i] || !strcmp(r->sectname, "cache_stubs")) continue;
+        if (r->cave || r->stored || !buffers[i] || !strcmp(r->sectname, "cache_stubs")) continue;
         for (uint64_t at = 0; at + 4 <= r->size; at += 4) {
             uint32_t w = b2l_nc_u32(buffers[i] + at), seq[B2L_PACGA_KEYLESS_WORDS];
             unsigned d = w & 31u, n = (w >> 5) & 31u, m = (w >> 16) & 31u;
@@ -431,12 +473,31 @@ static int rewrite_sections(struct file_handle *files, unsigned nfiles, struct s
         if (read_exact(f->fd, r->offset, buffers[i], (size_t)r->size, f->bytes)) {
             fail(f->path, "read %s,%s: %s", r->segname, r->sectname, strerror(errno)); rc = -1; break;
         }
+    }
+    /* Every measurement is checked before anything is converted. */
+    for (unsigned i = 0; i < count && !rc; i++) {
+        uint8_t now[MEASUREMENT_BYTES];
+        if (!refs[i].measured) continue;
+        measure_text(buffers[i], refs[i].size, now);
+        if (memcmp(now, buffers[(int)i + refs[i].mac], sizeof(now))) {
+            fail(path, "the text to remeasure does not match its stored measurement"); rc = -1;
+        }
+    }
+    for (unsigned i = 0; i < count && !rc; i++) {
         struct counts sc = {0};
-        changed[i] = convert_buffer(buffers[i], r->size, r->excluded, &sc);
+        if (refs[i].stored) continue;
+        changed[i] = convert_buffer(buffers[i], refs[i].size, refs[i].excluded, &sc);
         counts_add(c, &sc);
-        if (!r->cave) totals.sections++;
+        if (!refs[i].cave) totals.sections++;
     }
     if (!rc && pacga) pacga_trampolines(refs, count, buffers, changed);
+    for (unsigned i = 0; i < count && !rc; i++) {
+        unsigned at = (unsigned)((int)i + refs[i].mac);
+        if (!refs[i].measured || !changed[i]) continue;
+        measure_text(buffers[i], refs[i].size, buffers[at]);
+        changed[at] = 1;
+        totals.remeasured++;
+    }
     for (unsigned i = 0; i < count && !rc; i++) if (changed[i]) (*changed_sections)++;
     for (unsigned i = 0; i < count && !rc && opt.write; i++) {
         struct section_ref *r = &refs[i];
@@ -1014,13 +1075,15 @@ static int process_tree(const char *root)
 static void usage(FILE *f)
 {
     fputs("usage: b2l-precompile [--write] [--verify] [--report FILE] [--exclude-text PATH]... [--quiet] [--no-xdev]\n"
-          "                      [--pacga-trampolines] PATH...\n"
+          "                      [--remeasure-text PATH]... [--pacga-trampolines] PATH...\n"
           "  --pacga-trampolines routes shared-cache PACGA to keyless EL0 routines; the root then\n"
           "  requires a kernel booted with b2l_pacga_keyless=1.\n"
           "  Rewrite ARM64e Mach-O and dyld shared-cache code sections with the B2L\n"
           "  allowlisted converter. Without --write, only report. --verify exits 2 when\n"
           "  convertible words remain. PATH is a prepared root, directory or file.\n"
-          "  Default exclusion: /usr/lib/system/libcorecrypto.dylib __TEXT,__text.\n", f);
+          "  Default exclusion: /usr/lib/system/libcorecrypto.dylib __TEXT,__text.\n"
+          "  --remeasure-text converts the text of an image that measures itself, and stores the\n"
+          "  measurement of the converted text in its __TEXT,__fips_hmacs.\n", f);
 }
 
 int main(int argc, char **argv)
@@ -1028,9 +1091,11 @@ int main(int argc, char **argv)
     static const char *default_exclude[] = {"/usr/lib/system/libcorecrypto.dylib"};
     const char **paths = calloc((size_t)argc + 1, sizeof(*paths));
     const char **excludes = calloc((size_t)argc + 1, sizeof(*excludes));
+    const char **remeasure = calloc((size_t)argc + 1, sizeof(*remeasure));
     unsigned npaths = 0;
     int rc = 0;
-    if (!paths || !excludes) return 1;
+    if (!paths || !excludes || !remeasure) return 1;
+    opt.remeasure = remeasure;
     opt.xdev = 1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--write")) opt.write = 1;
@@ -1040,6 +1105,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--no-xdev")) opt.xdev = 0;
         else if (!strcmp(argv[i], "--report") && i + 1 < argc) opt.report = argv[++i];
         else if (!strcmp(argv[i], "--exclude-text") && i + 1 < argc) excludes[opt.excludes++] = argv[++i];
+        else if (!strcmp(argv[i], "--remeasure-text") && i + 1 < argc) remeasure[opt.remeasures++] = argv[++i];
         else if (!strcmp(argv[i], "--no-default-exclusions")) opt.excludes = (unsigned)-1;
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 0; }
         else if (argv[i][0] == '-' && argv[i][1]) { usage(stderr); return 1; }
@@ -1089,12 +1155,15 @@ int main(int argc, char **argv)
     if (opt.pacga)
         printf("  pacga %s=%" PRIu64 " nop=%" PRIu64 " kept_trapping=%" PRIu64 " caves=%" PRIu64 "\n",
                opt.write ? "routed" : "routable", totals.pacga_routed, totals.pacga_nop, totals.pacga_kept, totals.caves);
+    if (opt.remeasures)
+        printf("  measured texts %s=%" PRIu64 "\n", opt.write ? "remeasured" : "to remeasure", totals.remeasured);
     if (totals.subcaches_deferred && !totals.caches)
         fprintf(stderr, "warning: %" PRIu64 " subcache file(s) seen without their main cache; pass the main cache or its directory\n",
                 totals.subcaches_deferred);
     free(visited);
     free(paths);
     free(excludes);
+    free(remeasure);
     if (rc || totals.errors) return 1;
     if (opt.verify && totals.c.converted && !opt.write) { fprintf(stderr, "verify: %" PRIu64 " convertible words remain\n", totals.c.converted); return 2; }
     return 0;

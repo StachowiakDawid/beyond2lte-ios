@@ -1,0 +1,29 @@
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -15715,7 +15715,7 @@
+ 		IOLockLock(sKextSummariesLock);
+ 	}
+ 
+-	for (uint32_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	for (uint32_t i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		OSKextLoadedKextSummary * summary;
+ 
+ 		summary = gLoadedKextSummaries->summaries + i;
+@@ -15771,7 +15771,7 @@
+ #if  __has_feature(ptrauth_calls)
+ 	addr = (uintptr_t)VM_KERNEL_STRIP_PTR(addr);
+ #endif /*  __has_feature(ptrauth_calls) */
+-	for (unsigned i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	for (unsigned i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		OSKextLoadedKextSummary *summary = &gLoadedKextSummaries->summaries[i];
+ 		if (!summary->address) {
+ 			continue;
+@@ -15902,7 +15902,7 @@
+ findSummary(uint32_t tagID)
+ {
+ 	OSKextLoadedKextSummary * summary;
+-	for (size_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	for (size_t i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		summary = gLoadedKextSummaries->summaries + i;
+ 		if (summary->loadTag == tagID) {
+ 			return summary;

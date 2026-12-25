@@ -20,6 +20,9 @@ def main():
                         "b2l_fb = host_framebuffer;")
     body = body.replace('__asm__ volatile("dsb sy" ::: "memory");', '(void)0;')
     body = body.replace('__builtin_arm_rsr64("MPIDR_EL1")', 'host_mpidr')
+    body = body.replace('__builtin_arm_isb(0xf);', '')
+    body = body.replace('__builtin_arm_rsr64("CNTVCT_EL0")', 'host_ticks')
+    body = body.replace('__builtin_arm_rsr64("CNTFRQ_EL0")', 'host_hz')
     pre = r'''
 #include <stdint.h>
 #include <stdarg.h>
@@ -35,9 +38,11 @@ struct video { uint64_t v_baseAddr,v_display,v_rowBytes,v_width,v_height,v_depth
 typedef struct { struct video Video; uint64_t memSize; } boot_args;
 void b2l_early_putc(char c);
 static _Thread_local unsigned long long host_mpidr;
+static uint64_t host_ticks = 26000000ULL * 21, host_hz = 26000000;
+static char host_text[1 << 20];
 void b2l_smp_dump(void) { b2l_early_putc('S'); b2l_early_putc('\n'); }
 static uint64_t host_log_count;static unsigned char host_log_last;
-void b2l_log_append(char c){++host_log_count;host_log_last=(unsigned char)c;}
+void b2l_log_append(char c){++host_log_count;host_log_last=(unsigned char)c;if(host_log_count<sizeof(host_text))host_text[host_log_count-1]=c;}
 /* The first panic asks the persistent log to catch up, once, after its lines. */
 static unsigned host_panic_drains;static uint64_t host_drain_log_count;
 void b2l_log_panic_drain(void){++host_panic_drains;host_drain_log_count=host_log_count;}
@@ -81,7 +86,12 @@ int main(void) {
  canaries(raw,size,width,height,stride);
  b2l_early_relocate((uintptr_t)(second+64));
  assert(b2l_early_virtual()==(uintptr_t)(second+64));
- b2l_early_mark(19,"relocated");
+ assert(strstr(host_text,"B2L XNU C ENTRY ms=21000\n"));
+ /* What came before holds NULs. */
+ char *marked=host_text+host_log_count;
+ host_ticks+=26*1500;b2l_early_mark(19,"relocated");
+ assert(strstr(marked,"B2L XNU 19: relocated ms=21001\n"));
+ host_hz=0;assert(!b2l_early_ms());host_hz=26000000;
  b2l_early_fault("first",0x1234,0x5678,0xabcd,4);
  b2l_early_fault("second",0,0,0,0);
  assert(b2l_first_fault.ready&&b2l_first_fault.pc==0x1234&&b2l_first_fault.lr==0x5678);

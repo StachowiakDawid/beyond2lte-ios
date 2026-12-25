@@ -67,6 +67,14 @@ b2l_early_putc(char c)
 	++b2l_col;
 }
 
+uint64_t
+b2l_early_ms(void)
+{
+	__builtin_arm_isb(0xf);
+	uint64_t ticks = __builtin_arm_rsr64("CNTVCT_EL0"), hz = __builtin_arm_rsr64("CNTFRQ_EL0");
+	return hz >= 1000 ? ticks / (hz / 1000) : 0;
+}
+
 static void b2l_string(const char *s) { while (*s) b2l_early_putc(*s++); }
 
 /* Bounded callers only: no allocation or regular printf/log locks. */
@@ -105,7 +113,7 @@ b2l_early_init(const boot_args *args)
 	/* Keep the first C line prominent in the upper half of the physical screen. */
 	b2l_row = b2l_rows > 12 ? 10 : 0; b2l_col = 0; b2l_active = 1;
 	b2l_clear_row(b2l_row);
-	b2l_string("B2L XNU C ENTRY\n");
+	b2l_early_trace("B2L XNU C ENTRY ms=%llu\n", b2l_early_ms());
 	b2l_early_trace("B2L RAM: arena=%llu MiB; bootstrap table pages=%u\n",
 	    (uint64_t)args->memSize / (1024 * 1024), B2L_BOOTSTRAP_TABLE_PAGES);
 }
@@ -117,7 +125,7 @@ b2l_early_mark(unsigned stage, const char *label)
 	b2l_string("B2L XNU ");
 	if (stage >= 10) b2l_early_putc((char)('0' + stage / 10));
 	b2l_early_putc((char)('0' + stage % 10)); b2l_string(": ");
-	b2l_string(label); b2l_early_putc('\n');
+	b2l_string(label); b2l_early_trace(" ms=%llu\n", b2l_early_ms());
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
@@ -156,6 +164,7 @@ void b2l_early_critical_exit(int pid,unsigned name_space,uint64_t code,int signa
     b2l_critical_exit.description[n]=0;
     __atomic_store_n(&b2l_critical_exit.ready,1,__ATOMIC_RELEASE);
 }
+void (*b2l_early_panic_hook)(void);
 void
 b2l_early_panic(const char *fmt, va_list *args)
 {
@@ -164,6 +173,7 @@ b2l_early_panic(const char *fmt, va_list *args)
     unsigned expected = 0, owner = b2l_console_cpu();
     if (!__atomic_compare_exchange_n(&b2l_panic_owner, &expected, owner, 0,
             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    if (b2l_early_panic_hook) b2l_early_panic_hook();
     b2l_row = b2l_col = 0;
     for (unsigned row = 0; row < b2l_rows; ++row) b2l_clear_row(row);
     b2l_early_trace("B2L FIRST PANIC: MPIDR=0x%x\n", owner - 1);

@@ -24,14 +24,18 @@
  * A second client (type 1, boot argument b2l_gles=1) gives a Mesa Panfrost
  * driver what it needs from a kernel: buffer objects at GPU addresses the
  * kernel picks, IOSurfaces imported as buffer objects, and job chains run to
- * completion. It uses the same runtime and the two clients exclude each other.
- * See docs/gpu-compositor.md.
+ * completion. It uses the same runtime and excludes the drawing client. With
+ * b2l_metal=1 the Metal plug-in opens it as well, from any number of
+ * processes: each has page tables and an address space of its own, and the
+ * GPU's address space 0 is pointed at the one whose job runs next.
+ * See docs/gpu-compositor.md and docs/gpu-metal.md.
  *
  * ACPM sets the GPU clock: the sustained level while jobs run, the boot level
  * once idle, and the boot level again if the GPU sensor reaches its limit. ACPM
  * picks the voltage. Without a working sensor the target is lower still.
  */
 #include <IOKit/IOService.h>
+#include <arm64/b2l_retained.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -40,16 +44,19 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
+#include <mach/vm_param.h>
+#include <sys/param.h>
 #include <pexpert/pexpert.h>
 #include <arm64/b2l_diag.h>
 #include "b2l_mali_core.h"
 #include "b2l_mali_draw.h"
 #include "b2l_mali_uapi.h"
 #include "b2l_mali_bo.h"
+#include "b2l_mali_fault.h"
 #include "b2l_acpm.h"
 #include "B2LSurface.h"
 
-extern "C" void b2l_task_dump(const char *name);
+extern "C" int b2l_task_dump(const char *name);
 extern "C" void b2l_cpu_clock_measure(void);
 extern "C" void b2l_cpu_load_sample(uint64_t *busy, uint64_t *idle);
 
@@ -81,7 +88,13 @@ extern "C" pmap_t get_task_pmap(task_t task);
 #define B2L_GPU_PMU_G3D        0x384           /* G3D_STATUS */
 #define B2L_GPU_REGS           0x18500000ull
 #define B2L_GPU_REGS_BYTES     0x5000
-#define B2L_GPU_START_DELAY_MS 30000
+/*
+ * Until this stage is over the CPUs stay at the boot chain's clocks and no
+ * process gets a GPU. It used to start 30 s after the driver, to keep clear of
+ * early boot while it was new; b2l_gpu_delay_ms=30000 brings that back.
+ */
+#define B2L_GPU_START_DELAY_MS 3000
+#define B2L_GPU_START_DELAY_MAX_MS 60000
 #define B2L_GPU_LOG_DRAIN_MS   1500            /* the persistent log drains each second */
 /*
  * Bring-up pauses that let each line reach the persistent log before the next
@@ -144,11 +157,21 @@ b2l_gpu_drain(void)
 #define B2L_RT_IDLE_MS         50      /* default; b2l_gpu_idle_ms overrides it */
 #define B2L_RT_IDLE_MS_MIN     10
 #define B2L_RT_IDLE_MS_MAX     5000
-/* Buffer objects of the type 1 client: below 4 GiB as Panfrost expects, clear
- * of the heap, and small enough for the runtime's tables (992 of the 1024). */
+/* Buffer objects of a type 1 client: below 4 GiB as Panfrost expects, less its
+ * last 32 MiB, as on Linux. The page tables grow a piece at a time. */
 #define B2L_BO_ARENA_VA        0x44000000ull
-#define B2L_BO_ARENA_END       0xc0000000ull
-#define B2L_BO_OWN_MB          768u    /* default; b2l_gles_bo_mb overrides it */
+#define B2L_BO_ARENA_END       0xfe000000ull
+#define B2L_BO_TABLES          64      /* in one piece: 256 KiB; up to B2L_MALI_PT_CHUNKS pieces */
+/* One client; default, b2l_gles_bo_mb overrides it. backboardd came to 751 MiB of the 768 this was, and
+ * was then out of addresses (boots 99 and 100, b2l_bo_take_pages). */
+#define B2L_BO_OWN_MB          1280u
+/* All of them: 7/16 of the memory between these two; b2l_gpu_total_mb overrides it. The wallpaper gallery runs
+ * some 17 clients at once and needs just over 2 GiB (boot 77). */
+#define B2L_BO_TOTAL_MB        2048u
+#define B2L_BO_TOTAL_MB_MOST   3072u
+#define B2L_BO_CLIENTS         64u
+#define B2L_BO_FAULT_REPORTS   6u      /* faults described in full */
+#define B2L_BO_REFUSED_REPORTS 8u      /* buffers refused, said for each client */
 #define B2L_BO_HEAP_MB         32u     /* default; b2l_gles_heap_mb overrides it */
 #define B2L_BO_STATS_EVERY     2000    /* jobs per log line */
 #define B2L_GPU_BOOST_KHZ      433000          /* the stock tree's sustainable level */
@@ -178,6 +201,23 @@ struct b2l_mali_slot {
 	ppnum_t range_first, range_last;
 	uint64_t last_use;
 	uint32_t cleaned_seed, cleaned;
+};
+
+/*
+ * One buffer-object client: its page tables, its buffers, and what its jobs
+ * cost. Two clients' buffers may have the same GPU address; the page tables
+ * keep them apart, so no job can reach another process's memory.
+ */
+struct b2l_mali_space {
+	uint32_t id;                    /* the owner of its buffers, and its name in the log */
+	int pid;
+	struct b2l_mali_pt pt;
+	IOBufferMemoryDescriptor *tables[B2L_MALI_PT_CHUNKS];
+	struct b2l_bo_space bo;
+	uint64_t *bitmap;
+	struct b2l_bo *table;
+	uint32_t faults, refused;
+	uint64_t runNS, cacheNS;
 };
 
 class B2LMali : public IOService {
@@ -267,25 +307,44 @@ class B2LMali : public IOService {
 	bool runtimeBegin(bool forBuffers);
 	void runtimeEnd();
 
-	/* The buffer-object client; under runtimeLock as well. */
-	bool boMode, tlbStale;
-	struct b2l_bo_space bo;
-	uint64_t *boBitmap;
-	struct b2l_bo *boTable;
-	uint32_t boOptions, boFaults;
-	uint64_t boRunNS, boCacheNS;
+	/* Address space 0 walks the tables at asRoot (0: none). Whoever submits
+	 * points it at its own; tlbStale then, or after any mapping changed, has
+	 * the GPU drop its translations before the next job. */
+	uint64_t asRoot, asSwitches;
+	bool tlbStale;
+
+	/* The buffer-object clients; under runtimeLock as well. */
+	bool boMode;
+	bool boUncached;                /* b2l_gpu_wc: their memory is mapped uncached */
+	uint32_t boOptions, boReports;
+	uint32_t boClients, boNextID;   /* open ones, and the last id given */
+	uint64_t boBytes, boLimit;      /* memory of all of them */
+	uint64_t ptShare;
 	bool boBegin();
 	void boEnd();
-	void boUnmap(struct b2l_bo *object);
-	void flushTablesFor(uint64_t va, uint64_t bytes, unsigned usedBefore);
-	void boInfo(struct b2l_mali_bo_info *info);
-	IOReturn boCreate(uint64_t bytes, uint64_t flags, uint64_t *out);
-	IOReturn boFree(uint32_t handle);
-	IOReturn boImport(uint32_t id, uint64_t *out);
-	IOReturn boSetFlags(uint32_t handle, uint64_t flags);
-	IOReturn boSubmit(const struct b2l_mali_bo_submit *request, const uint32_t *handles, uint64_t *out);
+	struct b2l_mali_space *boAttach();
+	void boDetach(struct b2l_mali_space *space);
+	void boDiscard(struct b2l_mali_space *space);
+	bool boSelect(struct b2l_mali_space *space);
+	bool boGrowTables(struct b2l_mali_space *space);
+	bool boMap(struct b2l_mali_space *space, IOMemoryDescriptor *memory, uint64_t va, uint64_t bytes, bool code);
+	void boUnmap(struct b2l_mali_space *space, struct b2l_bo *object);
+	IOMemoryDescriptor *boAllocate(uint64_t bytes);
+	void boRelease(struct b2l_bo *object);
+	static int boFaultRead(void *ctx, uint64_t va, void *out, uint32_t bytes);
+	static void boFaultLine(void *ctx, const char *label, uint64_t va, const uint32_t *words, unsigned count);
+	void boInfo(struct b2l_mali_space *space, struct b2l_mali_bo_info *info);
+	void boRefused(struct b2l_mali_space *space, uint64_t bytes, int error);
+	IOReturn boCreate(struct b2l_mali_space *space, uint64_t bytes, uint64_t flags, uint64_t *out);
+	IOReturn boFree(struct b2l_mali_space *space, uint32_t handle);
+	IOReturn boImport(struct b2l_mali_space *space, uint32_t id, uint64_t *out);
+	IOReturn boSetFlags(struct b2l_mali_space *space, uint32_t handle, uint64_t flags);
+	B2LSurface *boLeaving(struct b2l_mali_space *space, const uint32_t *handles, uint32_t count);
+	IOReturn boSubmit(struct b2l_mali_space *space, const struct b2l_mali_bo_submit *request,
+	    const uint32_t *handles, uint64_t *out);
+	static void flushTables(struct b2l_mali_pt *tables);
+	static void flushTablesFor(struct b2l_mali_pt *tables, uint64_t va, uint64_t bytes, unsigned usedBefore);
 	bool mapMemory(IOMemoryDescriptor *memory, uint64_t va, IOByteCount bytes, bool code);
-	void flushTables();
 	static void idleExpired(thread_call_param_t owner, thread_call_param_t unused);
 	bool coresUp();
 	void evictSlot(unsigned index);
@@ -322,7 +381,8 @@ OSDefineMetaClassAndStructors(B2LMaliUserClient, IOUserClient);
 class B2LMaliBOClient : public IOUserClient {
 	OSDeclareDefaultStructors(B2LMaliBOClient);
 	B2LMali *owner;
-	bool opened;
+	bool closed;
+	struct b2l_mali_space *space;   /* its address space and buffers, from its first call on */
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -340,6 +400,12 @@ OSDefineMetaClassAndStructors(B2LMaliBOClient, IOUserClient);
  * boot in that loop (0183). This empty service ends the wait. It has none of
  * the properties Metal needs for a device, so no client will open it.
  * b2l_accel_stub=0 leaves it out.
+ *
+ * With b2l_metal=1 it names a Metal plug-in instead: Metal loads
+ * /System/Library/Extensions/B2LMetal.bundle and makes its device from
+ * B2LMetalUIDevice, which draws through the buffer-object client below
+ * (userspace/metal, docs/gpu-metal.md). Off by default: without the bundle
+ * in place, Metal would fail where today it finds no device.
  */
 class IOAcceleratorES : public IOService {
 	OSDeclareDefaultStructors(IOAcceleratorES);
@@ -355,28 +421,40 @@ b2l_publish_accel_stub(IOService *provider)
 		b2l_diag_record("B2L GPU: IOAcceleratorES stub off\n");
 		return;
 	}
+	int metal = 0;
+	PE_parse_boot_argn("b2l_metal", &metal, sizeof(metal));
 	IOAcceleratorES *stub = OSTypeAlloc(IOAcceleratorES);
 	if (stub == NULL || !stub->init() || !stub->attach(provider)) {
 		OSSafeReleaseNULL(stub);
 		b2l_diag_record("B2L GPU: IOAcceleratorES stub failed\n");
 		return;
 	}
+	if (metal == 1) {
+		stub->setProperty("MetalPluginName", "B2LMetal");
+		stub->setProperty("MetalPluginClassName", "B2LMetalUIDevice");
+	}
 	stub->registerService();
 	stub->release();
-	b2l_diag_record("B2L GPU: IOAcceleratorES stub published\n");
+	b2l_diag_record(metal == 1 ? "B2L GPU: IOAcceleratorES published, Metal plug-in B2LMetal\n" :
+	    "B2L GPU: IOAcceleratorES stub published\n");
 }
 
 uint32_t
 B2LMali::ioRead(void *ctx, uint32_t offset)
 {
-	return ((B2LMali *)ctx)->base[offset / 4];
+	b2l_ret_enter(B2L_RET_GPU, offset);
+	uint32_t v = ((B2LMali *)ctx)->base[offset / 4];
+	b2l_ret_leave(B2L_RET_GPU);
+	return v;
 }
 
 void
 B2LMali::ioWrite(void *ctx, uint32_t offset, uint32_t value)
 {
+	b2l_ret_enter(B2L_RET_GPU, offset | 1ull << 40);
 	((B2LMali *)ctx)->base[offset / 4] = value;
 	__builtin_arm_dsb(15);
+	b2l_ret_leave(B2L_RET_GPU);
 }
 
 void
@@ -768,7 +846,9 @@ B2LMali::threadMain(void *owner, wait_result_t result __unused)
 {
 	B2LMali *self = (B2LMali *)owner;
 
-	IOSleep(B2L_GPU_START_DELAY_MS);
+	uint32_t delay = B2L_GPU_START_DELAY_MS;
+	PE_parse_boot_argn("b2l_gpu_delay_ms", &delay, sizeof(delay));
+	IOSleep(delay <= B2L_GPU_START_DELAY_MAX_MS ? delay : B2L_GPU_START_DELAY_MS);
 	self->selfTest();
 	self->teardown();
 	if (self->selfTestPassed) {
@@ -792,9 +872,11 @@ B2LMali::threadMain(void *owner, wait_result_t result __unused)
 }
 
 void
-B2LMali::flushTables()
+B2LMali::flushTables(struct b2l_mali_pt *tables)
 {
-	flush_dcache64((addr64_t)runtimeTables->getBytesNoCopy(), pt.used * 4096, FALSE);
+	for (unsigned i = 0; i < tables->chunks; i++) {
+		flush_dcache64((addr64_t)tables->chunk[i].tables, tables->chunk[i].used * 4096, FALSE);
+	}
 }
 
 bool
@@ -802,17 +884,22 @@ B2LMali::runtimeBegin(bool forBuffers)
 {
 	IOByteCount length = 0;
 
-	runtimeTables = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIOMemoryPhysicallyContiguous | kIODirectionInOut, B2L_RT_TABLES * 4096, B2L_GPU_ADDRESS_MASK);
-	runtimeHeap = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut,
-	    B2L_RT_HEAP_BYTES, 4096);
-	if (runtimeTables == NULL || runtimeHeap == NULL) {
-		return false;
-	}
-	addr64_t tables_pa = runtimeTables->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
-	if (!tables_pa || length < B2L_RT_TABLES * 4096 ||
-	    !b2l_mali_pt_init(&pt, (uint64_t *)runtimeTables->getBytesNoCopy(), tables_pa, B2L_RT_TABLES)) {
-		return false;
+	asRoot = asSwitches = 0;
+	tlbStale = true;
+	if (!forBuffers) {      /* buffer-object clients bring tables and a tiler heap each */
+		runtimeTables = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIOMemoryPhysicallyContiguous | kIODirectionInOut, B2L_RT_TABLES * 4096, B2L_GPU_ADDRESS_MASK);
+		runtimeHeap = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut,
+		    B2L_RT_HEAP_BYTES, 4096);
+		if (runtimeTables == NULL || runtimeHeap == NULL) {
+			return false;
+		}
+		addr64_t tables_pa = runtimeTables->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+		if (!tables_pa || length < B2L_RT_TABLES * 4096 ||
+		    !b2l_mali_pt_init(&pt, (uint64_t *)runtimeTables->getBytesNoCopy(), tables_pa, B2L_RT_TABLES)) {
+			return false;
+		}
+		asRoot = tables_pa;
 	}
 	/* The buffer-object client starts from what Panfrost has on Linux on
 	 * this phone: inner-shareable pages, no bus coherency, and no translation
@@ -826,15 +913,17 @@ B2LMali::runtimeBegin(bool forBuffers)
 	flushOnPowerUp = flush == 1;
 	int shareGiven = PE_parse_boot_argn("b2l_gpu_pt_sh", &share, sizeof(share));
 	share = b2l_mali_share_choice(shareGiven, share, forBuffers);
-	pt.share = B2L_MALI_PT_SHARE(share);                    /* before the first runtime mapping */
+	ptShare = pt.share = B2L_MALI_PT_SHARE(share);          /* before the first runtime mapping */
 	powerUps = flushFailures = 0;
 	powerUpNS = 0;
 	b2l_diag_record("B2L GPU: runtime options idle_ms=%u as_flush=%d pt_sh=%u (%s)\n", idleMS, flushOnPowerUp,
-	    (unsigned)(pt.share >> 8), shareGiven ? "b2l_gpu_pt_sh" : forBuffers ? "default for buffer objects" : "default");
-	if (!mapMemory(runtimeHeap, B2L_RT_HEAP_VA, B2L_RT_HEAP_BYTES, false)) {
-		return false;
+	    (unsigned)(ptShare >> 8), shareGiven ? "b2l_gpu_pt_sh" : forBuffers ? "default for buffer objects" : "default");
+	if (!forBuffers) {
+		if (!mapMemory(runtimeHeap, B2L_RT_HEAP_VA, B2L_RT_HEAP_BYTES, false)) {
+			return false;
+		}
+		flushTables(&pt);
 	}
-	flushTables();
 	if (!resetGPU(forBuffers, true)) {
 		return false;
 	}
@@ -851,21 +940,28 @@ B2LMali::runtimeBegin(bool forBuffers)
 uint32_t
 B2LMali::acpmRead(void *ctx, uint32_t offset)
 {
-	return ((B2LMali *)ctx)->acpmSramBase[offset / 4];
+	b2l_ret_enter(B2L_RET_ACPM, offset);
+	uint32_t v = ((B2LMali *)ctx)->acpmSramBase[offset / 4];
+	b2l_ret_leave(B2L_RET_ACPM);
+	return v;
 }
 
 void
 B2LMali::acpmWrite(void *ctx, uint32_t offset, uint32_t value)
 {
+	b2l_ret_enter(B2L_RET_ACPM, offset | 1ull << 40);
 	((B2LMali *)ctx)->acpmSramBase[offset / 4] = value;
 	__builtin_arm_dsb(15);
+	b2l_ret_leave(B2L_RET_ACPM);
 }
 
 void
 B2LMali::acpmMailboxWrite(void *ctx, uint32_t offset, uint32_t value)
 {
+	b2l_ret_enter(B2L_RET_ACPM, 1ull << 36 | offset | 1ull << 40);
 	((B2LMali *)ctx)->acpmMailboxBase[offset / 4] = value;
 	__builtin_arm_dsb(15);
+	b2l_ret_leave(B2L_RET_ACPM);
 }
 
 /*
@@ -1249,7 +1345,7 @@ B2LMali::coresUp()
 			    found, powerUps, now);
 		}
 	}
-	if (b2l_mali_power_on(&io) != NULL || !b2l_mali_set_as0(&io, pt.tables_pa)) {
+	if (b2l_mali_power_on(&io) != NULL || !b2l_mali_set_as0(&io, asRoot)) {
 		b2l_mali_power_off(&io);
 		return false;
 	}
@@ -1349,7 +1445,7 @@ B2LMali::evictSlot(unsigned index)
 	for (IOByteCount off = 0; off < bytes; off += 4096) {
 		b2l_mali_pt_unmap(&pt, va + off);
 	}
-	flushTables();
+	flushTables(&pt);
 	if (coresOn) {
 		b2l_mali_flush_region(&io, va, B2L_RT_SLOT_LOG2);
 	}
@@ -1413,7 +1509,7 @@ B2LMali::slotFor(B2LSurface *surface)
 	if (!mapMemory(surface->memory, va, bytes, false)) {
 		return -1;
 	}
-	flushTables();
+	flushTables(&pt);
 	surface->retain();
 	slots[free_slot].surface = surface;
 	slots[free_slot].last_use = ++useClock;
@@ -1444,7 +1540,7 @@ B2LMali::createBuffer(uint64_t bytes, uint64_t flags, uint64_t *va, uint64_t *ty
 			OSSafeReleaseNULL(buffers[i]);
 			return kIOReturnNoSpace;
 		}
-		flushTables();
+		flushTables(&pt);
 		flush_dcache64((addr64_t)buffers[i]->getBytesNoCopy(), (unsigned)bytes, FALSE);
 		*va = base_va;
 		*type = i;
@@ -1530,7 +1626,7 @@ B2LMali::mapRange(task_t task, uint64_t va, uint64_t bytes, uint64_t *gpu_va)
 		memory->release();
 		return kIOReturnNoSpace;
 	}
-	flushTables();
+	flushTables(&pt);
 	struct b2l_mali_slot *slot = &slots[free_slot];
 	slot->range = memory;
 	slot->range_va = base;
@@ -1607,7 +1703,7 @@ B2LMali::submit(const struct b2l_mali_submit *request, uint64_t *out)
 		reportFault((unsigned)submits);
 		/* A faulted address space stays stopped until the GPU is reset. */
 		if (resetGPU(boMode, false) && b2l_mali_power_on(&io) == NULL) {
-			b2l_mali_set_as0(&io, pt.tables_pa);
+			b2l_mali_set_as0(&io, asRoot);
 		}
 	} else if (request->target) {
 		B2LSurface *surface = b2l_surface_copy(request->target);
@@ -1702,7 +1798,7 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 	IOReturn ret = kIOReturnUnsupported;
 	IOLockLock(owner->runtimeLock);
 	if (!opened) {
-		if (!owner->runtimeReady || owner->clientOpen) {
+		if (!owner->runtimeReady || owner->clientOpen || owner->boClients != 0) {
 			IOLockUnlock(owner->runtimeLock);
 			return kIOReturnExclusiveAccess;
 		}
@@ -1773,80 +1869,196 @@ B2LMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 }
 
 /*
- * The buffer-object client. Everything below runs under runtimeLock.
+ * The buffer-object clients. Everything below runs under runtimeLock.
  */
 bool
 B2LMali::boBegin()
 {
-	uint32_t own_mb = B2L_BO_OWN_MB, heap_mb = B2L_BO_HEAP_MB;
-	const uint64_t arena = B2L_BO_ARENA_END - B2L_BO_ARENA_VA;
+	const uint32_t standard_mb = (uint32_t)MIN(MAX((max_mem >> 20) * 7 / 16, B2L_BO_TOTAL_MB), B2L_BO_TOTAL_MB_MOST);
+	uint32_t total_mb = standard_mb, uncached = 1;
 
-	PE_parse_boot_argn("b2l_gles_bo_mb", &own_mb, sizeof(own_mb));
-	PE_parse_boot_argn("b2l_gles_heap_mb", &heap_mb, sizeof(heap_mb));
-	if (own_mb < 64 || own_mb > 2048) own_mb = B2L_BO_OWN_MB;
-	if (heap_mb < 8 || heap_mb > 256) heap_mb = B2L_BO_HEAP_MB;
 	boOptions = 0;
 	PE_parse_boot_argn("b2l_gles_flags", &boOptions, sizeof(boOptions));
-	boBitmap = (uint64_t *)IOMallocZeroData(B2L_BO_BITMAP_WORDS(arena) * sizeof(uint64_t));
-	boTable = IONewZero(struct b2l_bo, B2L_MALI_BO_MAX_HANDLES);
-	if (boBitmap == NULL || boTable == NULL ||
-	    !b2l_bo_space_init(&bo, B2L_BO_ARENA_VA, arena, boBitmap, boTable, B2L_MALI_BO_MAX_HANDLES,
-	    (uint64_t)own_mb << 20, (uint64_t)heap_mb << 20)) {
-		return false;
-	}
+	PE_parse_boot_argn("b2l_gpu_total_mb", &total_mb, sizeof(total_mb));
+	if (total_mb < 256 || total_mb > 4096) total_mb = standard_mb;
+	/*
+	 * The GPU does not see the CPU's caches, so memory both use is either
+	 * cleaned before every job or not cached at all. Linux maps it uncached
+	 * (panfrost_gem.c: map_wc), and so does this unless b2l_gpu_wc=0: there
+	 * is nothing to clean, and nothing that can be cleaned too late.
+	 */
+	PE_parse_boot_argn("b2l_gpu_wc", &uncached, sizeof(uncached));
+	boUncached = uncached != 0;
+	boLimit = (uint64_t)total_mb << 20;
+	boBytes = 0;
+	boReports = 0;
 	boMode = true;
-	tlbStale = true;
-	boFaults = 0;
-	boRunNS = boCacheNS = 0;
 	if (!runtimeBegin(true)) {
 		return false;
 	}
-	b2l_diag_record("B2L GLES: buffer objects at 0x%llx..0x%llx, %u MiB of memory, heap backed to %u MiB, options 0x%x\n",
-	    B2L_BO_ARENA_VA, B2L_BO_ARENA_END, own_mb, heap_mb, boOptions);
+	b2l_diag_record("B2L GLES: buffer objects at 0x%llx..0x%llx in each client's own space, %s, %u MiB for all, options 0x%x\n",
+	    B2L_BO_ARENA_VA, B2L_BO_ARENA_END, boUncached ? "uncached" : "cached", total_mb, boOptions);
 	return true;
 }
 
 void
 B2LMali::boEnd()
 {
-	if (boTable != NULL) {
-		uint32_t imports = 0, own = 0;
-
-		for (uint32_t handle = 1; boMode && handle <= bo.capacity; handle++) {
-			struct b2l_bo *object = b2l_bo_lookup(&bo, handle);
-
-			if (object == NULL) {
-				continue;
-			}
-			(object->flags & B2L_BO_IMPORT) ? imports++ : own++;
-			OSSafeReleaseNULL(*(OSObject **)&object->object);
-		}
-		b2l_diag_record("B2L GLES: closed with %u buffers and %u imports live, %llu jobs, %u faults, run %llu ms, caches %llu ms\n",
-		    own, imports, boMode ? bo.next_job - 1 : 0, boFaults, boRunNS / 1000000, boCacheNS / 1000000);
-		IODelete(boTable, struct b2l_bo, B2L_MALI_BO_MAX_HANDLES);
-		boTable = NULL;
-	}
-	if (boBitmap != NULL) {
-		IOFreeData(boBitmap, B2L_BO_BITMAP_WORDS(B2L_BO_ARENA_END - B2L_BO_ARENA_VA) * sizeof(uint64_t));
-		boBitmap = NULL;
-	}
+	b2l_diag_record("B2L GLES: last client gone, %llu changes of address space\n", asSwitches);
 	boMode = false;
-	/* The tables go with the runtime, so nothing needs unmapping first. */
 	runtimeEnd();
+}
+
+/* More memory for page tables, once what there is has been used up. */
+bool
+B2LMali::boGrowTables(struct b2l_mali_space *space)
+{
+	const unsigned index = space->pt.chunks;
+	IOByteCount length = 0;
+
+	if (index == B2L_MALI_PT_CHUNKS || space->pt.used != space->pt.capacity) {
+		return false;
+	}
+	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+	    kIOMemoryPhysicallyContiguous | kIODirectionInOut, B2L_BO_TABLES * 4096, B2L_GPU_ADDRESS_MASK);
+	if (memory == NULL) {
+		return false;
+	}
+	addr64_t pa = memory->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+	uint64_t *tables = (uint64_t *)memory->getBytesNoCopy();
+	if (!pa || length < B2L_BO_TABLES * 4096 ||
+	    !(index == 0 ? b2l_mali_pt_init(&space->pt, tables, pa, B2L_BO_TABLES) :
+	    b2l_mali_pt_add(&space->pt, tables, pa, B2L_BO_TABLES))) {
+		memory->release();
+		return false;
+	}
+	space->tables[index] = memory;
+	if (index == 0) {
+		space->pt.share = ptShare;
+	}
+	return true;
+}
+
+/* A client gets its own space with its first call; the first client starts the
+ * runtime and the last one ends it. */
+struct b2l_mali_space *
+B2LMali::boAttach()
+{
+	uint32_t own_mb = B2L_BO_OWN_MB, heap_mb = B2L_BO_HEAP_MB;
+	const uint64_t arena = B2L_BO_ARENA_END - B2L_BO_ARENA_VA;
+
+	if (boClients == B2L_BO_CLIENTS) {
+		return NULL;
+	}
+	if (boClients == 0 && !boBegin()) {
+		boEnd();
+		return NULL;
+	}
+	boClients++;
+	PE_parse_boot_argn("b2l_gles_bo_mb", &own_mb, sizeof(own_mb));
+	PE_parse_boot_argn("b2l_gles_heap_mb", &heap_mb, sizeof(heap_mb));
+	if (own_mb < 64 || own_mb > 2048) own_mb = B2L_BO_OWN_MB;
+	if (heap_mb < 8 || heap_mb > 256) heap_mb = B2L_BO_HEAP_MB;
+
+	struct b2l_mali_space *space = IONewZero(struct b2l_mali_space, 1);
+	if (space != NULL) {
+		space->bitmap = (uint64_t *)IOMallocZeroData(B2L_BO_BITMAP_WORDS(arena) * sizeof(uint64_t));
+		space->table = IONewZero(struct b2l_bo, B2L_MALI_BO_MAX_HANDLES);
+		if (space->bitmap != NULL && space->table != NULL &&
+		    b2l_bo_space_init(&space->bo, B2L_BO_ARENA_VA, arena, space->bitmap, space->table,
+		    B2L_MALI_BO_MAX_HANDLES, (uint64_t)own_mb << 20, (uint64_t)heap_mb << 20) &&
+		    boGrowTables(space)) {
+			flushTables(&space->pt);
+			if (++boNextID == 0) {
+				boNextID = 1;
+			}
+			space->id = boNextID;
+			space->pid = proc_selfpid();
+			return space;
+		}
+	}
+	boDiscard(space);
+	return NULL;
+}
+
+void
+B2LMali::boDetach(struct b2l_mali_space *space)
+{
+	uint32_t handle = 0, imports = 0, own = 0;
+
+	/* The GPU lets go of the tables before they and the buffers are freed. */
+	if (asRoot == space->pt.tables_pa) {
+		if (coresOn && (!b2l_mali_flush_all(&io) || !b2l_mali_clear_as0(&io))) {
+			gpuClock(false);
+			b2l_mali_power_off(&io);
+			coresOn = false;
+		}
+		asRoot = 0;
+		tlbStale = true;
+	}
+	while ((handle = b2l_bo_next_owned(&space->bo, space->id, handle)) != 0) {
+		struct b2l_bo *object = b2l_bo_lookup_owned(&space->bo, handle, space->id);
+
+		(object->flags & B2L_BO_IMPORT) ? imports++ : own++;
+		boRelease(object);
+	}
+	b2l_diag_record("B2L GLES: client %u (pid %d) closed with %u buffers and %u imports live, %llu jobs, %u faults, run %llu ms, caches %llu ms, %u tables\n",
+	    space->id, space->pid, own, imports, space->bo.next_job - 1, space->faults, space->runNS / 1000000,
+	    space->cacheNS / 1000000, space->pt.used);
+	boDiscard(space);
+}
+
+/* The memory of a space that holds no buffers any more, or never did. */
+void
+B2LMali::boDiscard(struct b2l_mali_space *space)
+{
+	if (space != NULL) {
+		for (unsigned i = 0; i < B2L_MALI_PT_CHUNKS; i++) {
+			OSSafeReleaseNULL(space->tables[i]);
+		}
+		if (space->table != NULL) {
+			IODelete(space->table, struct b2l_bo, B2L_MALI_BO_MAX_HANDLES);
+		}
+		if (space->bitmap != NULL) {
+			IOFreeData(space->bitmap, B2L_BO_BITMAP_WORDS(B2L_BO_ARENA_END - B2L_BO_ARENA_VA) * sizeof(uint64_t));
+		}
+		IODelete(space, struct b2l_mali_space, 1);
+	}
+	if (--boClients == 0) {
+		boEnd();
+	}
+}
+
+/* Point address space 0 at this client's tables. The GPU is idle: jobs run to
+ * completion under the lock. */
+bool
+B2LMali::boSelect(struct b2l_mali_space *space)
+{
+	if (asRoot == space->pt.tables_pa) {
+		return true;
+	}
+	asRoot = space->pt.tables_pa;
+	asSwitches++;
+	tlbStale = true;
+	if (coresOn && !b2l_mali_set_as0(&io, asRoot)) {
+		asRoot = 0;
+		return false;
+	}
+	return true;
 }
 
 /* Clean the table memory the GPU will read for [va, va + bytes): the page
  * entries only, unless mapping it took new tables. */
 void
-B2LMali::flushTablesFor(uint64_t va, uint64_t bytes, unsigned usedBefore)
+B2LMali::flushTablesFor(struct b2l_mali_pt *tables, uint64_t va, uint64_t bytes, unsigned usedBefore)
 {
-	if (pt.used != usedBefore) {
-		flushTables();
+	if (tables->used != usedBefore) {
+		flushTables(tables);
 		return;
 	}
 	for (uint64_t off = 0; off < bytes;) {
 		uint64_t span = (2ull << 20) - ((va + off) & ((2ull << 20) - 1));
-		uint64_t *entry = b2l_mali_pt_entry(&pt, va + off);
+		uint64_t *entry = b2l_mali_pt_entry(tables, va + off);
 
 		if (span > bytes - off) {
 			span = bytes - off;
@@ -1858,20 +2070,106 @@ B2LMali::flushTablesFor(uint64_t va, uint64_t bytes, unsigned usedBefore)
 	}
 }
 
+/* Map wired memory at va, all of it or nothing the caller need know about:
+ * after a failure boUnmap() takes back what went in. */
+bool
+B2LMali::boMap(struct b2l_mali_space *space, IOMemoryDescriptor *memory, uint64_t va, uint64_t bytes, bool code)
+{
+	const unsigned used = space->pt.used;
+
+	for (uint64_t off = 0; off < bytes;) {
+		IOByteCount length = 0;
+		addr64_t pa = memory->getPhysicalSegment(off, &length, kIOMemoryMapperNone);
+
+		if (!pa || length < 4096) {
+			return false;
+		}
+		for (uint64_t end = off + length; off < bytes && off + 4096 <= end; off += 4096, pa += 4096) {
+			while (!(code ? b2l_mali_pt_map_code(&space->pt, va + off, pa) :
+			    b2l_mali_pt_map(&space->pt, va + off, pa))) {
+				if (!boGrowTables(space)) {
+					return false;
+				}
+			}
+		}
+	}
+	flushTablesFor(&space->pt, va, bytes, used);
+	tlbStale = true;
+	return true;
+}
+
 void
-B2LMali::boUnmap(struct b2l_bo *object)
+B2LMali::boUnmap(struct b2l_mali_space *space, struct b2l_bo *object)
 {
 	uint64_t bytes = (uint64_t)object->backed << B2L_BO_PAGE_SHIFT;
 
 	for (uint64_t off = 0; off < bytes; off += 4096) {
-		b2l_mali_pt_unmap(&pt, object->va + off);
+		b2l_mali_pt_unmap(&space->pt, object->va + off);
 	}
-	flushTablesFor(object->va, bytes, pt.used);
+	flushTablesFor(&space->pt, object->va, bytes, space->pt.used);
 	tlbStale = true;
 }
 
+/* Wired, zeroed memory with nothing of it left in the CPU's caches. */
+IOMemoryDescriptor *
+B2LMali::boAllocate(uint64_t bytes)
+{
+	IOBufferMemoryDescriptor *memory;
+
+	if (!boUncached) {
+		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared, bytes, 4096);
+		if (memory != NULL) {
+			bzero(memory->getBytesNoCopy(), bytes);
+			flush_dcache64((addr64_t)memory->getBytesNoCopy(), (unsigned)bytes, FALSE);
+		}
+		return memory;
+	}
+	/* A memory object of its own, which the kernel does not map: its pages
+	 * arrive zeroed, are uncached in every mapping while they belong to it,
+	 * and turn back into ordinary ones when it is freed. */
+	memory = IOBufferMemoryDescriptor::inTaskWithOptions(TASK_NULL,
+	    kIODirectionInOut | kIOMemoryPageable | kIOMemoryKernelUserShared | kIOMapWriteCombineCache, bytes, 4096);
+	if (memory == NULL) {
+		return NULL;
+	}
+	if (memory->prepare() != kIOReturnSuccess) {
+		memory->release();
+		return NULL;
+	}
+	for (uint64_t off = 0; off < bytes;) {
+		IOByteCount length = 0;
+		addr64_t pa = memory->getPhysicalSegment(off, &length, kIOMemoryMapperNone);
+
+		if (!pa || length == 0) {
+			memory->complete();
+			memory->release();
+			return NULL;
+		}
+		if (length > bytes - off) {
+			length = bytes - off;
+		}
+		flush_dcache64(pa, (unsigned)length, TRUE);
+		off += length;
+	}
+	return memory;
+}
+
+/* Let go of what is behind a buffer; its handle is the caller's to free. */
 void
-B2LMali::boInfo(struct b2l_mali_bo_info *info)
+B2LMali::boRelease(struct b2l_bo *object)
+{
+	if (!(object->flags & B2L_BO_IMPORT) && object->object != NULL) {
+		boBytes -= (uint64_t)object->backed << B2L_BO_PAGE_SHIFT;
+		if (boUncached) {
+			((IOMemoryDescriptor *)object->object)->complete();
+		}
+	}
+	OSSafeReleaseNULL(*(OSObject **)&object->object);
+}
+
+void
+B2LMali::boInfo(struct b2l_mali_space *space, struct b2l_mali_bo_info *info)
 {
 	bzero(info, sizeof(*info));
 	info->abi = B2L_MALI_BO_ABI;
@@ -1899,11 +2197,12 @@ B2LMali::boInfo(struct b2l_mali_bo_info *info)
 	info->shader_present = b2l_mali_r(&io, B2L_MALI_SHADER_PRESENT);
 	info->tiler_present = b2l_mali_r(&io, B2L_MALI_TILER_PRESENT);
 	info->l2_present = b2l_mali_r(&io, B2L_MALI_L2_PRESENT);
-	info->arena_base = bo.base;
-	info->arena_bytes = (uint64_t)bo.pages << B2L_BO_PAGE_SHIFT;
-	info->memory_limit = bo.own_limit;
-	info->heap_backed = (uint64_t)bo.heap_pages << B2L_BO_PAGE_SHIFT;
+	info->arena_base = space->bo.base;
+	info->arena_bytes = (uint64_t)space->bo.pages << B2L_BO_PAGE_SHIFT;
+	info->memory_limit = space->bo.own_limit;
+	info->heap_backed = (uint64_t)space->bo.heap_pages << B2L_BO_PAGE_SHIFT;
 	info->options = boOptions;
+	info->kernel = boUncached ? B2L_MALI_BO_KERNEL_UNCACHED : 0;
 }
 
 static IOReturn
@@ -1918,8 +2217,19 @@ b2l_bo_ioreturn(int error)
 	}
 }
 
+/* Which limit a client met; `error` 0 is the limit on all of them, or the memory itself. */
+void
+B2LMali::boRefused(struct b2l_mali_space *space, uint64_t bytes, int error)
+{
+	if (space->refused++ < B2L_BO_REFUSED_REPORTS) {
+		IOLog("B2L GLES: client %u (pid %d) refused %llu KiB, error %d: %u buffers %llu of %llu MiB, all %llu of %llu MiB\n",
+		    space->id, space->pid, bytes >> 10, error, space->bo.live, space->bo.own_bytes >> 20,
+		    space->bo.own_limit >> 20, boBytes >> 20, boLimit >> 20);
+	}
+}
+
 IOReturn
-B2LMali::boCreate(uint64_t bytes, uint64_t flags, uint64_t *out)
+B2LMali::boCreate(struct b2l_mali_space *space, uint64_t bytes, uint64_t flags, uint64_t *out)
 {
 	struct b2l_bo *object = NULL;
 	uint32_t handle = 0;
@@ -1927,31 +2237,28 @@ B2LMali::boCreate(uint64_t bytes, uint64_t flags, uint64_t *out)
 	if (flags >> 32) {
 		return kIOReturnBadArgument;
 	}
-	int error = b2l_bo_reserve(&bo, bytes, (uint32_t)flags, 0, &handle, &object);
+	int error = b2l_bo_reserve_owned(&space->bo, bytes, (uint32_t)flags, 0, space->id, &handle, &object);
 	if (error) {
+		boRefused(space, bytes, error);
 		return b2l_bo_ioreturn(error);
 	}
 	uint64_t backed = (uint64_t)object->backed << B2L_BO_PAGE_SHIFT;
-	unsigned used = pt.used;
-	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-	    kIODirectionInOut | kIOMemoryKernelUserShared, backed, 4096);
+	IOMemoryDescriptor *memory = boBytes + backed <= boLimit ? boAllocate(backed) : NULL;
 	if (memory == NULL) {
-		b2l_bo_release(&bo, handle);
+		b2l_bo_release(&space->bo, handle);
+		boRefused(space, bytes, 0);
 		return kIOReturnNoMemory;
 	}
-	bzero(memory->getBytesNoCopy(), backed);
-	if (!mapMemory(memory, object->va, backed, (flags & B2L_BO_EXEC) != 0)) {
+	object->object = memory;
+	boBytes += backed;
+	if (!boMap(space, memory, object->va, backed, (flags & B2L_BO_EXEC) != 0)) {
 		/* Out of tables part way: take back what went in. */
-		boUnmap(object);
-		flushTables();
-		memory->release();
-		b2l_bo_release(&bo, handle);
+		boUnmap(space, object);
+		flushTables(&space->pt);
+		boRelease(object);
+		b2l_bo_release(&space->bo, handle);
 		return kIOReturnNoSpace;
 	}
-	flushTablesFor(object->va, backed, used);
-	flush_dcache64((addr64_t)memory->getBytesNoCopy(), (unsigned)backed, FALSE);
-	tlbStale = true;
-	object->object = memory;
 	out[0] = handle;
 	out[1] = object->va;
 	out[2] = backed;
@@ -1959,21 +2266,21 @@ B2LMali::boCreate(uint64_t bytes, uint64_t flags, uint64_t *out)
 }
 
 IOReturn
-B2LMali::boFree(uint32_t handle)
+B2LMali::boFree(struct b2l_mali_space *space, uint32_t handle)
 {
-	struct b2l_bo *object = b2l_bo_lookup(&bo, handle);
+	struct b2l_bo *object = b2l_bo_lookup_owned(&space->bo, handle, space->id);
 
 	if (object == NULL) {
 		return kIOReturnBadArgument;
 	}
-	boUnmap(object);
-	OSSafeReleaseNULL(*(OSObject **)&object->object);
-	b2l_bo_release(&bo, handle);
+	boUnmap(space, object);
+	boRelease(object);
+	b2l_bo_release(&space->bo, handle);
 	return kIOReturnSuccess;
 }
 
 IOReturn
-B2LMali::boImport(uint32_t id, uint64_t *out)
+B2LMali::boImport(struct b2l_mali_space *space, uint32_t id, uint64_t *out)
 {
 	B2LSurface *surface = b2l_surface_copy(id);
 	struct b2l_bo *object = NULL;
@@ -1983,9 +2290,9 @@ B2LMali::boImport(uint32_t id, uint64_t *out)
 		return kIOReturnNotFound;
 	}
 	uint64_t bytes = round_page((uint64_t)surface->allocSize);
-	handle = b2l_bo_find_import(&bo, surface);
+	handle = b2l_bo_find_import_owned(&space->bo, surface, space->id);
 	if (handle != 0) {
-		object = b2l_bo_lookup(&bo, handle);
+		object = b2l_bo_lookup_owned(&space->bo, handle, space->id);
 		out[0] = handle;
 		out[1] = object->va;
 		out[2] = (uint64_t)object->pages << B2L_BO_PAGE_SHIFT;
@@ -1997,23 +2304,20 @@ B2LMali::boImport(uint32_t id, uint64_t *out)
 		surface->release();
 		return kIOReturnUnsupported;
 	}
-	int error = b2l_bo_reserve(&bo, bytes, 0, 1, &handle, &object);
+	int error = b2l_bo_reserve_owned(&space->bo, bytes, 0, 1, space->id, &handle, &object);
 	if (error) {
 		surface->release();
 		return b2l_bo_ioreturn(error);
 	}
-	unsigned used = pt.used;
-	if (!mapMemory(surface->memory, object->va, bytes, false)) {
-		boUnmap(object);
-		flushTables();
-		b2l_bo_release(&bo, handle);
-		surface->release();
-		return kIOReturnNoSpace;
-	}
-	flushTablesFor(object->va, bytes, used);
-	tlbStale = true;
 	object->object = surface;       /* keeps the reference */
 	object->surface = id;
+	if (!boMap(space, surface->memory, object->va, bytes, false)) {
+		boUnmap(space, object);
+		flushTables(&space->pt);
+		boRelease(object);
+		b2l_bo_release(&space->bo, handle);
+		return kIOReturnNoSpace;
+	}
 	out[0] = handle;
 	out[1] = object->va;
 	out[2] = bytes;
@@ -2022,9 +2326,9 @@ B2LMali::boImport(uint32_t id, uint64_t *out)
 }
 
 IOReturn
-B2LMali::boSetFlags(uint32_t handle, uint64_t flags)
+B2LMali::boSetFlags(struct b2l_mali_space *space, uint32_t handle, uint64_t flags)
 {
-	struct b2l_bo *object = b2l_bo_lookup(&bo, handle);
+	struct b2l_bo *object = b2l_bo_lookup_owned(&space->bo, handle, space->id);
 
 	if (object == NULL || (flags & ~(uint64_t)B2L_BO_SETTABLE_FLAGS)) {
 		return kIOReturnBadArgument;
@@ -2043,8 +2347,66 @@ b2l_bo_clean_surface(B2LSurface *surface)
 	}
 }
 
+/* The fault report's view of the client's memory: its own buffers only. */
+struct b2l_mali_fault_view {
+	struct b2l_mali_space *space;
+	const uint32_t *handles;
+	uint32_t count;
+};
+
+int
+B2LMali::boFaultRead(void *ctx, uint64_t va, void *out, uint32_t bytes)
+{
+	const struct b2l_mali_fault_view *view = (const struct b2l_mali_fault_view *)ctx;
+
+	for (uint32_t i = 0; i < view->count; i++) {
+		struct b2l_bo *object = b2l_bo_lookup_owned(&view->space->bo, view->handles[i], view->space->id);
+
+		if (object == NULL || (object->flags & B2L_BO_IMPORT) || va < object->va ||
+		    va - object->va + bytes > (uint64_t)object->backed << B2L_BO_PAGE_SHIFT) {
+			continue;
+		}
+		if (((IOMemoryDescriptor *)object->object)->readBytes(va - object->va, out, bytes) != bytes) {
+			return 0;
+		}
+		return (object->flags & B2L_BO_EXEC) ? B2L_MALI_FAULT_MAPPED | B2L_MALI_FAULT_CODE : B2L_MALI_FAULT_MAPPED;
+	}
+	return 0;
+}
+
+void
+B2LMali::boFaultLine(void *ctx __unused, const char *label, uint64_t va, const uint32_t *words, unsigned count)
+{
+	uint32_t w[8] = { 0 };
+
+	for (unsigned i = 0; i < count && i < 8; i++) {
+		w[i] = words[i];
+	}
+	b2l_diag_record("B2L FAULT: %s 0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x\n", label, va,
+	    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+}
+
+/* The surface being taken off the screen, retained, if one of the handles is it. */
+B2LSurface *
+B2LMali::boLeaving(struct b2l_mali_space *space, const uint32_t *handles, uint32_t count)
+{
+	if (b2l_fb_leaving == NULL) {
+		return NULL;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		struct b2l_bo *object = b2l_bo_lookup_owned(&space->bo, handles[i], space->id);
+		if (object != NULL && (object->flags & B2L_BO_IMPORT) && ((B2LSurface *)object->object)->leaving) {
+			B2LSurface *s = (B2LSurface *)object->object;
+			s->retain();
+			return s;
+		}
+	}
+	return NULL;
+}
+
 IOReturn
-B2LMali::boSubmit(const struct b2l_mali_bo_submit *request, const uint32_t *handles, uint64_t *out)
+B2LMali::boSubmit(struct b2l_mali_space *space, const struct b2l_mali_bo_submit *request,
+    const uint32_t *handles, uint64_t *out)
 {
 	const uint32_t count = request->handle_count;
 	const bool fragment = (request->flags & B2L_MALI_BO_FRAGMENT) != 0;
@@ -2052,7 +2414,7 @@ B2LMali::boSubmit(const struct b2l_mali_bo_submit *request, const uint32_t *hand
 	if (request->flags & ~B2L_MALI_BO_FRAGMENT) {
 		return kIOReturnBadArgument;
 	}
-	int error = b2l_bo_check_submit(&bo, request->job, handles, count);
+	int error = b2l_bo_check_submit_owned(&space->bo, request->job, handles, count, space->id);
 	if (error) {
 		return b2l_bo_ioreturn(error);
 	}
@@ -2060,7 +2422,7 @@ B2LMali::boSubmit(const struct b2l_mali_bo_submit *request, const uint32_t *hand
 	 * our own is the library's to clean: it knows what it has mapped. */
 	uint64_t begin = nowNS();
 	for (uint32_t i = 0; i < count; i++) {
-		struct b2l_bo *object = b2l_bo_lookup(&bo, handles[i]);
+		struct b2l_bo *object = b2l_bo_lookup(&space->bo, handles[i]);
 
 		if (!(object->flags & B2L_BO_IMPORT)) {
 			continue;
@@ -2075,59 +2437,82 @@ B2LMali::boSubmit(const struct b2l_mali_bo_submit *request, const uint32_t *hand
 	}
 	uint64_t cleaned = nowNS();
 
-	if (!coresUp()) {
+	if (!boSelect(space) || !coresUp()) {
 		return kIOReturnNotReady;
 	}
 	/* coresUp() flushed if it powered the cores up; otherwise do it here
-	 * when a mapping changed since the last job. The GPU is idle. */
+	 * when a mapping changed since the last job, or that job was another
+	 * client's. The GPU is idle. */
 	if (tlbStale && !b2l_mali_flush_all(&io)) {
 		b2l_diag_record("B2L GLES: TLB flush did not complete (AS status 0x%x)\n",
 		    b2l_mali_r(&io, B2L_MALI_AS0 + B2L_MALI_AS_STATUS));
 	}
 	tlbStale = false;
 	checkTemperature();
-	uint64_t job = b2l_bo_job_begin(&bo, handles, count);
+	uint64_t job = b2l_bo_job_begin(&space->bo, handles, count);
+	for (uint32_t i = 0; i < count; i++) {
+		struct b2l_bo *object = b2l_bo_lookup(&space->bo, handles[i]);
+		if (object->flags & B2L_BO_IMPORT) {
+			b2l_surface_gpu_begin((B2LSurface *)object->object);
+		}
+	}
+	__builtin_arm_dsb(15);  /* uncached writes still on their way reach memory first */
 	uint64_t started = nowNS();
 	uint32_t status = b2l_mali_run_chain(&io, fragment ? B2L_MALI_SLOT_FRAGMENT : B2L_MALI_SLOT_TILER,
 	    request->job, B2L_RT_JOB_TIMEOUT_US);
 	uint64_t finished = nowNS();
-	b2l_bo_job_end(&bo, job, status);
+	b2l_bo_job_end(&space->bo, job, status);
 	if (status != B2L_MALI_STATUS_DONE) {
-		if (boFaults++ < 32) {
-			b2l_diag_record("B2L GLES: job %llu at 0x%llx (%s, %u buffers) status 0x%x\n", job, request->job,
-			    fragment ? "fragment" : "vertex/tiler", count, status);
+		if (space->faults++ < 32) {
+			b2l_diag_record("B2L GLES: client %u (pid %d) job %llu at 0x%llx (%s, %u buffers) status 0x%x\n", space->id,
+			    space->pid, job, request->job, fragment ? "fragment" : "vertex/tiler", count, status);
 			b2l_diag_record("B2L GLES: mmu_irq=0x%x as_fault=0x%x addr=0x%x%08x gpu_fault=0x%x heap backed %u MiB\n",
 			    b2l_mali_r(&io, B2L_MALI_MMU_IRQ_RAWSTAT), b2l_mali_r(&io, B2L_MALI_AS0 + B2L_MALI_AS_FAULTSTATUS),
 			    b2l_mali_r(&io, B2L_MALI_AS0 + B2L_MALI_AS_FAULTADDRESS_HI),
 			    b2l_mali_r(&io, B2L_MALI_AS0 + B2L_MALI_AS_FAULTADDRESS_LO),
-			    b2l_mali_r(&io, B2L_MALI_GPU_FAULTSTATUS), bo.heap_pages >> 8);
+			    b2l_mali_r(&io, B2L_MALI_GPU_FAULTSTATUS), space->bo.heap_pages >> 8);
+			if (boReports < B2L_BO_FAULT_REPORTS) {
+				struct b2l_mali_fault_view view = { space, handles, count };
+				const struct b2l_mali_fault_ops ops = { &view, boFaultRead, boFaultLine };
+
+				boReports++;
+				unsigned jobs = b2l_mali_fault_report(&ops, request->job);
+				b2l_diag_record("B2L FAULT: report %u of at most %u, %u jobs read\n", boReports,
+				    B2L_BO_FAULT_REPORTS, jobs);
+			}
 		}
 		/* A faulted address space stays stopped until the GPU is reset. */
 		if (resetGPU(boMode, false) && b2l_mali_power_on(&io) == NULL) {
-			b2l_mali_set_as0(&io, pt.tables_pa);
+			b2l_mali_set_as0(&io, asRoot);
 		}
 		tlbStale = true;
 	} else if (fragment) {
 		/* The CPU may hold lines of a target from before the GPU wrote it. */
 		for (uint32_t i = 0; i < count; i++) {
-			struct b2l_bo *object = b2l_bo_lookup(&bo, handles[i]);
+			struct b2l_bo *object = b2l_bo_lookup(&space->bo, handles[i]);
 
 			if ((object->flags & (B2L_BO_IMPORT | B2L_BO_TARGET)) == (B2L_BO_IMPORT | B2L_BO_TARGET)) {
 				b2l_bo_clean_surface((B2LSurface *)object->object);
 			}
 		}
 	}
+	for (uint32_t i = 0; i < count; i++) {
+		struct b2l_bo *object = b2l_bo_lookup(&space->bo, handles[i]);
+		if (object->flags & B2L_BO_IMPORT) {
+			b2l_surface_gpu_end((B2LSurface *)object->object);
+		}
+	}
 	uint64_t end = nowNS();
-	boRunNS += finished - started;
-	boCacheNS += (cleaned - begin) + (end - finished);
+	space->runNS += finished - started;
+	space->cacheNS += (cleaned - begin) + (end - finished);
 	out[0] = status;
 	out[1] = job;
 	out[2] = finished - started;
 	out[3] = (cleaned - begin) + (end - finished);
 	if (job % B2L_BO_STATS_EVERY == 0) {
-		b2l_diag_record("B2L GLES: %llu jobs, run %llu ms, caches %llu ms, %u buffers %llu MiB, imports %llu MiB, %u faults, %u power-ups\n",
-		    job, boRunNS / 1000000, boCacheNS / 1000000, bo.live, bo.own_bytes >> 20, bo.import_bytes >> 20,
-		    boFaults, powerUps);
+		b2l_diag_record("B2L GLES: client %u: %llu jobs, run %llu ms, caches %llu ms, %u buffers %llu MiB, imports %llu MiB, %u faults; all: %u clients %llu MiB, %llu switches, %u power-ups\n",
+		    space->id, job, space->runNS / 1000000, space->cacheNS / 1000000, space->bo.live, space->bo.own_bytes >> 20,
+		    space->bo.import_bytes >> 20, space->faults, boClients, boBytes >> 20, asSwitches, powerUps);
 	}
 	submits++;
 	lastJobNS = end;
@@ -2147,13 +2532,13 @@ B2LMaliBOClient::start(IOService *provider)
 IOReturn
 B2LMaliBOClient::clientClose(void)
 {
-	if (opened) {
-		IOLockLock(owner->runtimeLock);
-		owner->boEnd();
-		owner->clientOpen = false;
-		IOLockUnlock(owner->runtimeLock);
-		opened = false;
+	IOLockLock(owner->runtimeLock);
+	closed = true;          /* a call still on its way must not start over */
+	if (space != NULL) {
+		owner->boDetach(space);
+		space = NULL;
 	}
+	IOLockUnlock(owner->runtimeLock);
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -2164,11 +2549,8 @@ B2LMaliBOClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemor
 {
 	IOMemoryDescriptor *found = NULL;
 
-	if (!opened) {
-		return kIOReturnNotOpen;
-	}
 	IOLockLock(owner->runtimeLock);
-	struct b2l_bo *object = b2l_bo_lookup(&owner->bo, type);
+	struct b2l_bo *object = space != NULL ? b2l_bo_lookup_owned(&space->bo, type, space->id) : NULL;
 	if (object != NULL && !(object->flags & B2L_BO_IMPORT)) {
 		found = (IOMemoryDescriptor *)object->object;
 		found->retain();
@@ -2200,26 +2582,25 @@ B2LMaliBOClient::externalMethod(uint32_t selector, IOExternalMethodArguments *ar
 
 	IOReturn ret = kIOReturnBadArgument;
 	IOLockLock(owner->runtimeLock);
-	if (!opened) {
-		if (!owner->runtimeReady || owner->clientOpen) {
+	if (space == NULL) {
+		if (closed || !owner->runtimeReady || owner->clientOpen) {
 			IOLockUnlock(owner->runtimeLock);
-			return kIOReturnExclusiveAccess;
+			return closed ? kIOReturnNotOpen : kIOReturnExclusiveAccess;
 		}
-		if (!owner->boBegin()) {
-			owner->boEnd();
+		space = owner->boAttach();
+		if (space == NULL) {
 			IOLockUnlock(owner->runtimeLock);
-			b2l_diag_record("B2L GLES: runtime start failed\n");
+			b2l_diag_record("B2L GLES: no address space for pid %d\n", proc_selfpid());
 			return kIOReturnNotReady;
 		}
-		owner->clientOpen = true;
-		opened = true;
-		b2l_diag_record("B2L GLES: buffer-object client opened by pid %d\n", proc_selfpid());
+		b2l_diag_record("B2L GLES: buffer-object client %u opened by pid %d, %u open\n", space->id,
+		    space->pid, owner->boClients);
 	}
 	switch (selector) {
 	case kB2LMaliBoInfo:
 		if (args->structureOutput != NULL && args->structureOutputSize >= sizeof(struct b2l_mali_bo_info)) {
 			struct b2l_mali_bo_info info;
-			owner->boInfo(&info);
+			owner->boInfo(space, &info);
 			bcopy(&info, args->structureOutput, sizeof(info));
 			args->structureOutputSize = sizeof(info);
 			ret = kIOReturnSuccess;
@@ -2227,22 +2608,22 @@ B2LMaliBOClient::externalMethod(uint32_t selector, IOExternalMethodArguments *ar
 		break;
 	case kB2LMaliBoCreate:
 		if (args->scalarInputCount == 2 && args->scalarOutputCount == 3) {
-			ret = owner->boCreate(args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
+			ret = owner->boCreate(space, args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
 		}
 		break;
 	case kB2LMaliBoFree:
 		if (args->scalarInputCount == 1 && !(args->scalarInput[0] >> 32)) {
-			ret = owner->boFree((uint32_t)args->scalarInput[0]);
+			ret = owner->boFree(space, (uint32_t)args->scalarInput[0]);
 		}
 		break;
 	case kB2LMaliBoImport:
 		if (args->scalarInputCount == 1 && args->scalarOutputCount == 4 && !(args->scalarInput[0] >> 32)) {
-			ret = owner->boImport((uint32_t)args->scalarInput[0], args->scalarOutput);
+			ret = owner->boImport(space, (uint32_t)args->scalarInput[0], args->scalarOutput);
 		}
 		break;
 	case kB2LMaliBoSetFlags:
 		if (args->scalarInputCount == 2 && !(args->scalarInput[0] >> 32)) {
-			ret = owner->boSetFlags((uint32_t)args->scalarInput[0], args->scalarInput[1]);
+			ret = owner->boSetFlags(space, (uint32_t)args->scalarInput[0], args->scalarInput[1]);
 		}
 		break;
 	case kB2LMaliBoSubmit: {
@@ -2271,15 +2652,29 @@ B2LMaliBOClient::externalMethod(uint32_t selector, IOExternalMethodArguments *ar
 		bcopy(copy, &request, sizeof(request));
 		if (request.handle_count == (size - sizeof(request)) / sizeof(uint32_t) &&
 		    (size - sizeof(request)) % sizeof(uint32_t) == 0) {
-			ret = owner->boSubmit(&request, (const uint32_t *)(void *)(copy + sizeof(request)),
-			    args->scalarOutput);
+			const uint32_t *handles = (const uint32_t *)(void *)(copy + sizeof(request));
+			/* A picture the display still reads is not drawn over. Other
+			 * processes' jobs may run while this one waits for it. */
+			B2LSurface *leaving = owner->boLeaving(space, handles, request.handle_count);
+			if (leaving != NULL) {
+				IOLockUnlock(owner->runtimeLock);
+				b2l_fb_let_go(leaving);
+				leaving->release();
+				IOLockLock(owner->runtimeLock);
+				if (space == NULL) {
+					IOFreeData(copy, size);
+					ret = kIOReturnNotOpen;
+					break;
+				}
+			}
+			ret = owner->boSubmit(space, &request, handles, args->scalarOutput);
 		}
 		IOFreeData(copy, size);
 		break;
 	}
 	case kB2LMaliBoWait:
 		if (args->scalarInputCount == 1 && args->scalarOutputCount == 1) {
-			args->scalarOutput[0] = b2l_bo_job_status(&owner->bo, args->scalarInput[0]);
+			args->scalarOutput[0] = b2l_bo_job_status(&space->bo, args->scalarInput[0]);
 			ret = kIOReturnSuccess;
 		}
 		break;
@@ -2292,7 +2687,8 @@ B2LMaliBOClient::externalMethod(uint32_t selector, IOExternalMethodArguments *ar
 }
 
 /* Type 0 is the drawing client, made the usual way from the class property.
- * Type 1 is the buffer-object client, and only with b2l_gles=1. */
+ * Type 1 is the buffer-object client, only with b2l_gles=1 (the compositor)
+ * or b2l_metal=1 (the Metal plug-in), and as many of them as open it. */
 IOReturn
 B2LMali::newUserClient(task_t owningTask, void *securityID, UInt32 type,
     OSDictionary *properties, IOUserClient **handler)
@@ -2300,9 +2696,10 @@ B2LMali::newUserClient(task_t owningTask, void *securityID, UInt32 type,
 	if (type != B2L_MALI_CLIENT_BO) {
 		return IOService::newUserClient(owningTask, securityID, type, properties, handler);
 	}
-	uint32_t enabled = 0;
-	PE_parse_boot_argn("b2l_gles", &enabled, sizeof(enabled));
-	if (enabled != 1) {
+	uint32_t gles = 0, metal = 0;
+	PE_parse_boot_argn("b2l_gles", &gles, sizeof(gles));
+	PE_parse_boot_argn("b2l_metal", &metal, sizeof(metal));
+	if (gles != 1 && metal != 1) {
 		return kIOReturnUnsupported;
 	}
 	B2LMaliBOClient *client = OSTypeAlloc(B2LMaliBOClient);

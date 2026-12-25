@@ -29,6 +29,8 @@ code = r'''#include <cassert>
 #include <cstring>
 #include <cstdlib>
 #include <climits>
+static uint8_t *panelLow, *panelHigh; static uint64_t panelWrites;
+#define B2L_BLIT_SPAN_CHECK(at, n) (assert(!((uintptr_t)(at) & 63) && !((n) & 63) && (uint8_t *)(at) >= panelLow && (uint8_t *)(at) + (n) <= panelHigh), panelWrites += (n))
 #include "B2LBlit.h"
 #define B2L_SURFACE_RESULT_SIZE 0xc68
 #define B2L_SURFACE_TIMESTAMPS 0x800
@@ -44,6 +46,7 @@ struct B2LSurface {
  uint16_t bytesPerElement; uint8_t elementWidth,elementHeight;
  uint32_t cacheMode,planeCount,parentID;
  b2l_surface_plane planes[B2L_SURFACE_MAX_PLANES];
+ uint32_t extended[B2L_SURFACE_MAX_PLANES][4];
 };
 ''' + reply + r'''
 struct Descriptor { int prepare(int){return 0;} int complete(int){return 0;}
@@ -102,8 +105,40 @@ int main() {
   rng=rng*1664525+1013904223;int32_t x=(int32_t)rng;
   b2l_blit(dst,64,4,4,16,src,64,4,4,16,0,x,x,x,x,x,x);
  }
+ // The panel takes only whole, aligned 64-byte blocks (boot 106), wherever the rectangle lies.
+ {
+  enum { PW=48,PH=9,DS=256,PB=DS*PH,SW=40,SH=8,SS=168 };
+  alignas(64) static uint8_t panel[PB+64],shadow[PB],want[PB];static uint8_t from[SS*SH+4];
+  uint8_t *guard=panel+PB;memset(guard,0x5a,64);panelLow=panel;panelHigh=guard;
+  uint32_t r=7;auto next=[&](unsigned n){r=r*1664525+1013904223;return (r>>8)%n;};
+  for(unsigned i=0;i<PB;++i)panel[i]=shadow[i]=want[i]=(uint8_t)next(256);
+  for(unsigned round=0;round<40000;++round) {
+   for(unsigned i=0;i<4+next(40);++i)from[next(sizeof from)]=(uint8_t)next(256);
+   int x=next(PW),y=next(PH),w=1+next(SW),h=1+next(SH),sx=next(4),sy=next(3);
+   b2l_blit_rect c;uint64_t n=0;panelWrites=0;
+   int ok=b2l_blit_clip(PB,PW,PH,DS,sizeof from,SW,SH,SS,4,sx,sy,x,y,w,h,&c);
+   if(ok)for(unsigned k=0;k<c.h;++k)memcpy(want+c.dst+k*DS,from+c.src+k*SS,c.w*4);
+   if(round&1) {
+    assert(b2l_blit_dirty(panel,shadow,PB,PW,PH,DS,from,sizeof from,SW,SH,SS,4,sx,sy,x,y,w,h,&n)==ok);
+    assert(n==panelWrites);
+   } else {
+    assert(b2l_blit_panel(panel,PB,PW,PH,DS,from,sizeof from,SW,SH,SS,4,sx,sy,x,y,w,h)==ok);
+    b2l_blit(shadow,PB,PW,PH,DS,from,sizeof from,SW,SH,SS,4,sx,sy,x,y,w,h);
+   }
+   assert(!memcmp(panel,want,PB)&&!memcmp(shadow,want,PB));
+   for(unsigned i=0;i<64;++i)assert(guard[i]==0x5a);
+  }
+  uint64_t n=0;
+  assert(!b2l_blit_panel(panel+4,PB-4,PW,PH,DS,from,sizeof from,SW,SH,SS,4,0,0,0,0,1,1));
+  assert(!b2l_blit_dirty(panel+4,shadow,PB-4,PW,PH,DS,from,sizeof from,SW,SH,SS,4,0,0,0,0,1,1,&n));
+  // Nothing changed, nothing written; one changed pixel at an odd place, one block.
+  assert(b2l_blit_dirty(panel,shadow,PB,PW,PH,DS,from,sizeof from,SW,SH,SS,4,0,0,3,1,5,1,&n));
+  assert(b2l_blit_dirty(panel,shadow,PB,PW,PH,DS,from,sizeof from,SW,SH,SS,4,0,0,3,1,5,1,&n)&&n==0);
+  from[4+8]^=1;
+  assert(b2l_blit_dirty(panel,shadow,PB,PW,PH,DS,from,sizeof from,SW,SH,SS,4,0,0,3,1,5,1,&n)&&n==64);
+ }
  Map data{0x12345678000},state{0x98765432000};B2LSurfaceRef ref{&data,&state};
- B2LSurface surf{19,1080,2400,4352,64,0x42475241,10444864,4,1,1,0,0,0,{}};
+ B2LSurface surf{19,1080,2400,4352,64,0x42475241,10444864,4,1,1,0,0,0,{},{}};
  uint8_t *out=(uint8_t*)malloc(B2L_SURFACE_RESULT_SIZE);memset(out,0xa5,B2L_SURFACE_RESULT_SIZE);
  b2l_surface_fill_result(&surf,&ref,out);
  assert(u64(out,0)==data.a&&u64(out,8)==state.a&&u64(out,16)==state.a+0x800);
@@ -111,7 +146,7 @@ int main() {
  assert(u64(out,0x38)==4352&&u64(out,0x40)==64&&out[0x58]==0);
  for(unsigned i=0x74;i<B2L_SURFACE_RESULT_SIZE;++i)assert(out[i]==0);
  /* Two-plane 4:2:0 surface: plane entries of 0x98 bytes from 0x88. */
- B2LSurface yuv{20,1440,2904,0,0,0x34323066,6291456,1,1,1,0,2,0,{}};
+ B2LSurface yuv{20,1440,2904,0,0,0x34323066,6291456,1,1,1,0,2,0,{},{}};
  yuv.planes[0]={1440,2904,1472,0,4274688,1,1,1};
  yuv.planes[1]={720,1452,1472,4276224,2137344,2,1,1};
  memset(out,0xa5,B2L_SURFACE_RESULT_SIZE);b2l_surface_fill_result(&yuv,&ref,out);
@@ -122,6 +157,20 @@ int main() {
  assert(u64(out,p1)==720&&u64(out,p1+8)==1452&&u64(out,p1+0x18)==4276224&&u64(out,p1+0x20)==1472&&u64(out,p1+0x28)==2137344);
  assert(*(uint16_t*)(out+p1+0x30)==2&&out[p1+0x32]==1&&out[p1+0x33]==1);
  for(unsigned i=0x88+2*0x98;i<B2L_SURFACE_RESULT_SIZE;++i)assert(out[i]==0);
+ /* Extended pixels: right, bottom, left, top at +0x88 of each entry, and of
+  * the first one for a surface without planes. */
+ auto edges=[&](unsigned plane,uint32_t r,uint32_t b,uint32_t l,uint32_t t){
+  uint32_t v[4];memcpy(v,out+0x88+plane*0x98+0x88,16);return v[0]==r&&v[1]==b&&v[2]==l&&v[3]==t;
+ };
+ uint32_t luma[4]={1,8,2,3},chroma[4]={4,5,6,7},stale[4]={9,9,9,9};
+ memcpy(yuv.extended[0],luma,16);memcpy(yuv.extended[1],chroma,16);memcpy(yuv.extended[2],stale,16);
+ memset(out,0xa5,B2L_SURFACE_RESULT_SIZE);b2l_surface_fill_result(&yuv,&ref,out);
+ assert(edges(0,1,8,2,3)&&edges(1,4,5,6,7)&&edges(2,0,0,0,0)&&u64(out,p1)==720);
+ memcpy(surf.extended[0],luma,16);memcpy(surf.extended[1],stale,16);
+ b2l_surface_fill_result(&surf,&ref,out);
+ assert(edges(0,1,8,2,3)&&edges(1,0,0,0,0)&&u64(out,0x88)==0);
+ for(unsigned i=0;i<20;++i)memcpy(yuv.extended[i],luma,16);
+ yuv.planeCount=20;b2l_surface_fill_result(&yuv,&ref,out);assert(edges(19,1,8,2,3));
  free(out);
  uint8_t guarded[42];memset(guarded,0xa5,sizeof(guarded));
  IOExternalMethodArguments q;q.structureOutput=guarded+1;q.structureOutputSize=40;

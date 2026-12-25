@@ -27,13 +27,15 @@ static void IOFreeData(void*p,size_t){if(p){--buffers;free(p);}}
 using IOReturn=int;
 enum{kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnNoMemory=2,kIOReturnNoSpace=3,kIOReturnVMError=4,kIOReturnNotFound=5,kIOReturnUnsupported=6};
 constexpr unsigned B2L_SURFACE_MAX_PROPS=64u<<10;
-enum{kB2LSurfaceSetYCbCrMatrix=5,kB2LSurfaceSetValue=9,kB2LSurfaceCopyValues=10,kB2LSurfaceSetBulkAttachments=27};
+enum{kB2LSurfaceSetYCbCrMatrix=5,kB2LSurfaceSetValue=9,kB2LSurfaceCopyValues=10,kB2LSurfaceRemoveValue=11,kB2LSurfaceSetBulkAttachments=27};
+static bool fail_copyout=false;
+static int copyout(const void*from,user_addr_t to,size_t n){if(fail_copyout)return 14;memcpy((void*)to,from,n);return 0;}
 class OSSerialize;
 class OSObject{public:unsigned refs=1;OSObject(){++live;}virtual~OSObject(){--live;}void retain(){++refs;}void release(){assert(refs);if(!--refs)delete this;}virtual bool serialize(OSSerialize*){return false;}};
 class OSString:public OSObject{public:std::string text;explicit OSString(const char*s):text(s){}};
 class OSNumber:public OSObject{public:uint32_t value;explicit OSNumber(uint32_t n):value(n){}};
 class OSArray:public OSObject{public:std::vector<OSObject*>items;~OSArray()override{for(auto*p:items)p->release();}unsigned getCount(){return items.size();}OSObject*getObject(unsigned i){return i<items.size()?items[i]:nullptr;}void add(OSObject*p){p->retain();items.push_back(p);}};
-class OSDictionary:public OSObject{public:std::map<std::string,OSObject*>items;~OSDictionary()override{for(auto&p:items)p.second->release();}static OSDictionary*withCapacity(unsigned){return allocation_fails()?nullptr:new OSDictionary;}static OSDictionary*withDictionary(OSDictionary*p){auto*d=withCapacity(0);if(d&&!d->merge(p)){d->release();return nullptr;}return d;}unsigned getCount(){return items.size();}bool setObject(OSString*k,OSObject*v){if(allocation_fails())return false;v->retain();auto it=items.find(k->text);if(it!=items.end())it->second->release();items[k->text]=v;return true;}bool merge(OSDictionary*d){for(auto&p:d->items){OSString k(p.first.c_str());if(!setObject(&k,p.second))return false;}return true;}bool serialize(OSSerialize*)override;};
+class OSDictionary:public OSObject{public:std::map<std::string,OSObject*>items;~OSDictionary()override{for(auto&p:items)p.second->release();}static OSDictionary*withCapacity(unsigned){return allocation_fails()?nullptr:new OSDictionary;}static OSDictionary*withDictionary(OSDictionary*p){auto*d=withCapacity(0);if(d&&!d->merge(p)){d->release();return nullptr;}return d;}unsigned getCount(){return items.size();}bool setObject(OSString*k,OSObject*v){if(allocation_fails())return false;v->retain();auto it=items.find(k->text);if(it!=items.end())it->second->release();items[k->text]=v;return true;}bool setObject(const char*k,OSObject*v){OSString key(k);return setObject(&key,v);}OSObject*getObject(const char*k){auto it=items.find(k);return it==items.end()?nullptr:it->second;}void removeObject(const char*k){auto it=items.find(k);if(it!=items.end()){it->second->release();items.erase(it);}}void removeObject(OSString*k){removeObject(k->text.c_str());}bool merge(OSDictionary*d){for(auto&p:d->items){OSString k(p.first.c_str());if(!setObject(&k,p.second))return false;}return true;}bool serialize(OSSerialize*)override;};
 class OSSerialize:public OSObject{public:std::string bytes;static OSSerialize*binaryWithCapacity(unsigned){return allocation_fails()?nullptr:new OSSerialize;}unsigned getLength(){return bytes.size();}const char*text(){return bytes.data();}};
 static bool fail_serialize=false, oversize_serialize=false;
 bool OSDictionary::serialize(OSSerialize*s){if(fail_serialize)return false;s->bytes="dictionary:";for(auto&p:items){s->bytes+=p.first;s->bytes+='=';if(auto*n=dynamic_cast<OSNumber*>(p.second))s->bytes+=std::to_string(n->value);s->bytes+=';';}if(oversize_serialize)s->bytes.resize(B2L_SURFACE_MAX_PROPS+1,'x');return true;}
@@ -42,7 +44,7 @@ struct IOExternalMethodArguments{uint64_t*scalarInput=nullptr;unsigned scalarInp
 using IOLock=std::mutex;static IOLock global_lock;static IOLock*b2l_surface_lock=&global_lock;static void IOLockLock(IOLock*p){p->lock();}static void IOLockUnlock(IOLock*p){p->unlock();}
 class B2LSurface:public OSObject{public:uint32_t id=77;Descriptor*state=new Descriptor(4096);OSDictionary*properties=nullptr;OSSerialize*serializedProperties=nullptr;~B2LSurface()override{OSSafeReleaseNULL(properties);OSSafeReleaseNULL(serializedProperties);state->release();}};
 class B2LSurfaceRef:public OSObject{public:B2LSurface*surface;explicit B2LSurfaceRef(B2LSurface*s):surface(s){s->retain();}~B2LSurfaceRef()override{surface->release();}};
-class IOSurfaceRootUserClient{public:IOLock own_lock;IOLock*fLock=&own_lock;OSArray*fRefs=new OSArray;~IOSurfaceRootUserClient(){fRefs->release();}IOReturn metadata(uint32_t,IOExternalMethodArguments*);};
+class IOSurfaceRootUserClient{public:IOLock own_lock;IOLock*fLock=&own_lock;OSArray*fRefs=new OSArray;OSArray*fBridged=nullptr;~IOSurfaceRootUserClient(){fRefs->release();OSSafeReleaseNULL(fBridged);}IOReturn metadata(uint32_t,IOExternalMethodArguments*);IOReturn setBridgedKeys(IOExternalMethodArguments*);IOReturn trapRemoveBridged(void*,void*,void*,void*,void*,void*);IOReturn trapRemoveBulk(void*,void*,void*,void*,void*,void*);};
 static OSObject*parse_fixture=nullptr;
 /* The host harness models native OS collection/parser/serializer allocation;
  * it executes adapter byte validation, mutation, seed and I/O code verbatim.
@@ -124,11 +126,51 @@ int main(){
   bool want=!strcmp(x,"<array><string>x</string></array>");assert(b2l_surface_serialization_valid((const uint8_t*)x,strlen(x)+1)==want);
  }
  uint32_t rng=1;for(unsigned j=0;j<10000;j++){std::vector<uint8_t>bytes(4+j%257);for(auto&v:bytes){rng=rng*1664525+1013904223;v=rng>>24;}if(j%2==0){uint32_t sig=0xd3;memcpy(bytes.data(),&sig,4);} (void)b2l_surface_serialization_valid(bytes.data(),bytes.size());}
+ /* Removal. A reused surface: a small clean area must not outlive trap 9. */
+ {
+  auto state=[&]{return s->state->bytes.data()+0x34;};void*ID=(void*)(uintptr_t)77;
+  auto bulkOff=[&](IOSurfaceRootUserClient&c,void*i,uint64_t m){return c.trapRemoveBulk(i,(void*)(uintptr_t)m,0,0,0,0);};
+  for(unsigned bit=0;bit<22;bit++){
+   memset(state(),0x5a,132);assert(bulkOff(client,ID,1ULL<<bit)==0);auto span=b2l_surface_attachment_spans[bit];
+   for(unsigned j=0;j<132;j++)assert(state()[j]==((j>=span.offset&&j<span.offset+span.length)?0:0x5a));
+  }
+  memset(state(),0x5a,132);before=s->state->bytes;
+  assert(bulkOff(client,ID,1ULL<<22)==kIOReturnBadArgument&&bulkOff(client,(void*)78,1)==kIOReturnNotFound&&bulkOff(other,ID,1)==kIOReturnNotFound);
+  assert(bulkOff(client,ID,0)==0&&before==s->state->bytes);
+  auto put=[&](const char*k,uint32_t n){auto*v=new OSNumber(n);assert(s->properties->setObject(k,v));v->release();};
+  put("IOSurfaceName",1);put("CreationProperties",2);
+  auto remove=[&](const char*k){std::vector<uint8_t>q(13+strlen(k));memcpy(q.data(),&id,4);memcpy(q.data()+12,k,strlen(k));input(a,q);output(a,&seed,4);return client.metadata(11,&a);};
+  uint32_t was=word(s,0x20);
+  assert(remove("fixture")==0&&seed==(was|1)+2&&word(s,0x20)==seed&&s->properties->items.size()==3&&!s->properties->getObject("fixture"));
+  assert(word(s,0x28)==s->serializedProperties->getLength()&&s->serializedProperties->bytes.find("fixture")==std::string::npos);
+  assert(remove("never there")==0&&s->properties->items.size()==3);
+  assert(remove("CreationProperties")==kIOReturnBadArgument&&s->properties->items.size()==3);
+  was=word(s,0x20);for(int f=0;f<6;f++){old=s->properties;fail_alloc=f;int ret=remove("second");fail_alloc=-1;assert(ret!=0&&old==s->properties&&was==word(s,0x20));}
+  /* no NUL at the end, and a packet without a name */
+  std::vector<uint8_t>bad(16,'x');memcpy(bad.data(),&id,4);input(a,bad);assert(client.metadata(11,&a)==kIOReturnBadArgument);
+  bad.resize(12);input(a,bad);assert(client.metadata(11,&a)==kIOReturnBadArgument);
+  assert(remove("")==0&&s->properties->items.size()==2&&s->properties->getObject("IOSurfaceName")&&s->properties->getObject("CreationProperties"));
+  /* Trap 8: only the names of selector 54, and every bulk attachment. */
+  put("ColorSpace",3);put("own",4);seed=0;was=word(s,0x20);memset(state(),0x5a,132);
+  assert(client.trapRemoveBridged(ID,&seed,0,0,0,0)==0&&seed==was&&s->properties->items.size()==4);
+  for(auto&span:b2l_surface_attachment_spans)for(unsigned j=0;j<span.length;j++)assert(state()[span.offset+j]==0);
+  auto*names=new OSArray;for(const char*n:{"ColorSpace","CleanAperture"}){auto*k=new OSString(n);names->add(k);k->release();}
+  auto list=packet(0,{0xd3,0x81000000});parse_fixture=names;input(a,list);assert(client.setBridgedKeys(&a)==0&&client.fBridged==names&&client.setBridgedKeys(&a)==0);
+  parse_fixture=nullptr;assert(client.setBridgedKeys(&a)==kIOReturnBadArgument&&client.fBridged==names);
+  list.resize(12);input(a,list);assert(client.setBridgedKeys(&a)==kIOReturnBadArgument&&client.fBridged==names);
+  for(int f=0;f<6;f++){old=s->properties;fail_alloc=f;int ret=client.trapRemoveBridged(ID,&seed,0,0,0,0);fail_alloc=-1;assert(ret==kIOReturnNoMemory&&old==s->properties&&was==word(s,0x20));}
+  assert(client.trapRemoveBridged(ID,&seed,0,0,0,0)==0&&seed==(was|1)+2&&word(s,0x20)==seed);
+  assert(s->properties->items.size()==3&&!s->properties->getObject("ColorSpace")&&s->properties->getObject("own"));
+  was=seed;assert(client.trapRemoveBridged(ID,&seed,0,0,0,0)==0&&seed==was);
+  fail_copyout=true;assert(client.trapRemoveBridged(ID,&seed,0,0,0,0)==kIOReturnBadArgument);fail_copyout=false;
+  assert(other.trapRemoveBridged(ID,&seed,0,0,0,0)==kIOReturnNotFound&&s->refs==retained);
+  names->release();OSSafeReleaseNULL(client.fBridged);
+ }
  /* The client mapping retain protects updates, then releases all metadata. */
  array->release();parse_fixture=nullptr;s->release();
  client.fRefs->items[0]->release();client.fRefs->items.clear();
  assert(live==baseline+4&&buffers==0);
- puts("IOSurface actual metadata helpers: ownership, 22 masked fields, matrix, seeds/readback, bounds, allocation/copy failure unwind PASS");
+ puts("IOSurface actual metadata helpers: ownership, 22 masked fields, removal of bulk, named, bridged and all values, matrix, seeds/readback, bounds, allocation/copy failure unwind PASS");
 }
 '''
 
@@ -175,7 +217,7 @@ class Descriptor:public OSObject{public:int prepare(int){return 0;} int complete
 struct IOExternalMethodArguments{Descriptor*structureOutputDescriptor=nullptr;uint64_t structureOutputDescriptorSize=0;void*structureOutput=nullptr;uint64_t structureOutputSize=0;};
 #define B2L_SURFACE_MAX_PLANES 20
 struct b2l_surface_plane{uint32_t width,height,bytesPerRow,offset,size;uint16_t bytesPerElement;uint8_t elementWidth,elementHeight;};
-class B2LSurface:public OSObject{public:uint32_t id=77,allocSize=4096,width=16,height=16,bytesPerRow=64,offset=0,pixelFormat=0,cacheMode=0,planeCount=0,parentID=0;uint16_t bytesPerElement=4;uint8_t elementWidth=1,elementHeight=1;b2l_surface_plane planes[B2L_SURFACE_MAX_PLANES];unsigned mapCache=0,users=0;Descriptor*memory=new Descriptor(4096),*state=new Descriptor(4096);~B2LSurface()override{assert(users==0);memory->release();state->release();}};
+class B2LSurface:public OSObject{public:uint32_t id=77,allocSize=4096,width=16,height=16,bytesPerRow=64,offset=0,pixelFormat=0,cacheMode=0,planeCount=0,parentID=0;uint16_t bytesPerElement=4;uint8_t elementWidth=1,elementHeight=1;b2l_surface_plane planes[B2L_SURFACE_MAX_PLANES];uint32_t extended[B2L_SURFACE_MAX_PLANES][4]={};unsigned mapCache=0,users=0;Descriptor*memory=new Descriptor(4096),*state=new Descriptor(4096);~B2LSurface()override{assert(users==0);memory->release();state->release();}};
 static void b2l_surface_put(B2LSurface*s){assert(s->users);--s->users;}
 class B2LSurfaceRef:public OSObject{public:B2LSurface*surface=nullptr;Mapping*data=nullptr,*state=nullptr;uint32_t count=0;~B2LSurfaceRef()override{OSSafeReleaseNULL(data);OSSafeReleaseNULL(state);if(surface){b2l_surface_put(surface);surface->release();}}};
 class OSArray:public OSObject{public:std::vector<OSObject*>v;~OSArray()override{for(auto*p:v)p->release();}unsigned getCount(){return v.size();}OSObject*getObject(unsigned i){return v.at(i);}bool setObject(OSObject*p){if(fail_array)return false;p->retain();v.push_back(p);return true;}void removeObject(unsigned i){auto*p=v.at(i);v.erase(v.begin()+i);p->release();}};

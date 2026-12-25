@@ -33,9 +33,9 @@ struct vnode_attr{unsigned va_uid,va_nlink;long va_data_size;};
 #define VATTR_WANTED(p,f) ((void)0)
 #define VATTR_IS_SUPPORTED(p,f) 1
 static bool root_type(vnode_t vp,enum vtype t){return vp&&vp->type==(int)t;}
-static int vnode_lookup(const char*p,int flags,vnode_t*vp,int ctx){(void)ctx;assert(flags==NAMEI_NOFOLLOW_ANY&&strstr(p,"before-profile-v2"));if(fail_lookup)return fail_lookup;if(!saved)return ENOENT;*vp=saved;return 0;}
+static int vnode_lookup(const char*p,int flags,vnode_t*vp,int ctx){(void)ctx;assert(flags==NAMEI_NOFOLLOW_ANY&&strstr(p,"before-profile-v3"));if(fail_lookup)return fail_lookup;if(!saved)return ENOENT;*vp=saved;return 0;}
 static void vnode_put(vnode_t p){assert(p);}
-static int namei(struct nameidata*n){assert(n->ni_flag&NAMEI_NOFOLLOW_ANY);if(fail_namei)return fail_namei;n->ni_dvp=&parent;n->ni_vp=strstr(n->path,"before-profile-v2")?saved:old;return n->ni_vp||strstr(n->path,"before-profile-v2")?0:ENOENT;}
+static int namei(struct nameidata*n){assert(n->ni_flag&NAMEI_NOFOLLOW_ANY);if(fail_namei)return fail_namei;n->ni_dvp=&parent;n->ni_vp=strstr(n->path,"before-profile-v3")?saved:old;return n->ni_vp||strstr(n->path,"before-profile-v3")?0:ENOENT;}
 static void lookup_done(struct nameidata*n){assert(n->ni_dvp);}
 static int vnode_getattr(vnode_t p,struct vnode_attr*v,int ctx){(void)ctx;*v=(struct vnode_attr){p->owner,p->links,p->bytes};return 0;}
 static int VNOP_FSYNC(vnode_t p,int how,int ctx){(void)ctx;assert(p&&how==MNT_WAIT);syncs++;return fail_sync?EIO:0;}

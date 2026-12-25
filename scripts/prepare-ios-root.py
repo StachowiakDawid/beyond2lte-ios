@@ -280,6 +280,39 @@ def gles_library(root, library, uid=0, gid=0):
     return len(data)
 
 
+METAL_SET = 'usr/local/lib/b2l-metal'               # SET_DIR in scripts/build-metal.py
+METAL_BUNDLE = 'System/Library/Extensions/B2LMetal.bundle'  # MetalPluginName in B2LMali.cpp
+METAL_FILES = (('libhakiosair.dylib', METAL_SET, 6, 0o755), ('libhakiosmetal.dylib', METAL_SET, 6, 0o755),
+               ('B2LMetal.bundle/B2LMetal', METAL_BUNDLE, 8, 0o755),
+               ('B2LMetal.bundle/Info.plist', METAL_BUNDLE, None, 0o644),
+               ('B2LMetal.bundle/_CodeSignature/CodeResources', METAL_BUNDLE + '/_CodeSignature', None, 0o644))
+
+
+def arm64e_macho(data, filetype):
+    """Thin 64-bit arm64e Mach-O of this file type (6 dylib, 8 bundle)."""
+    return len(data) >= 32 and data[:4] == bytes.fromhex('cffaedfe') and \
+        int.from_bytes(data[4:8], 'little') == 0x0100000c and \
+        int.from_bytes(data[8:12], 'little') & 0xffffff == 2 and int.from_bytes(data[12:16], 'little') == filetype
+
+
+def metal_set(root, directory, uid=0, gid=0):
+    """Put the Metal plug-in and its libraries (scripts/build-metal.py,
+    docs/gpu-metal.md) where Metal and the plug-in look for them. Metal opens
+    the bundle only when the kernel names it, with boot argument b2l_metal=1."""
+    directory = Path(directory)
+    files = []
+    for name, where, filetype, mode in METAL_FILES:
+        data = (directory / name).read_bytes()
+        if filetype is not None and not arm64e_macho(data, filetype):
+            raise ValueError(f'Not an arm64e Mach-O of type {filetype}: {directory / name}')
+        files.append((f'{where}/{Path(name).name}', data, mode))
+    for parent in ('usr/local', 'usr/local/lib', METAL_SET, METAL_BUNDLE, METAL_BUNDLE + '/_CodeSignature'):
+        root.directory(parent)
+    for relative, data, mode in files:
+        root.file(relative, data, uid, gid, mode)
+    return sum(len(data) for _, data, _ in files)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mounted_root', type=Path)
@@ -291,6 +324,9 @@ def main():
     parser.add_argument('--report', type=Path, help='Write local preparation receipt JSON')
     parser.add_argument('--gles-library', type=Path,
                         help='Also install this libb2l-gles.dylib as /' + GLES_LIBRARY)
+    parser.add_argument('--metal', type=Path, metavar='SET',
+                        help='Also install the Metal set built by scripts/build-metal.py '
+                             '(out/metal/ios/b2l-metal) as /' + METAL_BUNDLE + ' and /' + METAL_SET)
     args = parser.parse_args()
     if not (args.dry_run or args.verify) and os.geteuid() != 0:
         parser.error('Run as root on a writable image with volume ownership enabled')
@@ -334,11 +370,13 @@ def main():
     ark = activation_ark(root, build, product)
     links = 0 if args.no_cryptex_links else cryptex_links(root)
     gles = gles_library(root, args.gles_library) if args.gles_library else None
+    metal = metal_set(root, args.metal) if args.metal else None
     report = {
         'product_version': product, 'build_version': build, 'dry_run': args.dry_run,
         'verification_only': args.verify,
         'setup_preferences': 'A5-derived keys; iOS runtime acceptance unverified',
         'activation_ark': ark, 'cryptex_fallback_links': links, 'gles_library_bytes': gles,
+        'metal_set_bytes': metal,
         'actions': root.actions,
         'activation_runtime_verified': False,
         'apple_executables_modified': False,

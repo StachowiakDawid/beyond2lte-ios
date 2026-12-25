@@ -49,19 +49,67 @@ static inline int b2l_blit(void *dst,uint64_t dbytes,uint32_t dw,uint32_t dh,uin
 
 static inline uint64_t b2l_blit_load64(const uint8_t *p){uint64_t v;memcpy(&v,p,8);return v;}
 
+/* Tests see every write to the panel here. */
 #ifndef B2L_BLIT_SPAN_CHECK
-#define B2L_BLIT_SPAN_CHECK(row,a,b,n) ((void)0)
+#define B2L_BLIT_SPAN_CHECK(at,n) ((void)0)
 #endif
+
+/* The panel's memory takes only aligned writes: memmove() to a span that starts
+ * at any 4-byte offset is an alignment fault, which stopped boot 106 when a prompt
+ * was drawn at x = 287. So the panel is written in whole 64-byte blocks. The
+ * pixels of a block that are not part of the copy are read back from the panel
+ * first; base and the row length are multiples of 64, so a block never leaves
+ * its row. */
+static inline void b2l_blit_panel_block(uint8_t *block,const uint8_t *s,size_t from,size_t n)
+{
+    uint64_t v[8];
+    for(int i=0;i<8;++i)v[i]=((volatile const uint64_t*)(void*)block)[i];
+    memcpy((uint8_t*)v+from,s,n);
+    B2L_BLIT_SPAN_CHECK(block,64);
+    for(int i=0;i<8;++i)((volatile uint64_t*)(void*)block)[i]=v[i];
+}
+
+static inline void b2l_blit_panel_write(uint8_t *d,const uint8_t *s,size_t n)
+{
+    size_t lo=(size_t)((uintptr_t)d&63);
+    if(lo&&n){
+        size_t k=64-lo<n?64-lo:n;
+        b2l_blit_panel_block(d-lo,s,lo,k);
+        d+=k;s+=k;n-=k;
+    }
+    size_t mid=n&~(size_t)63;
+    if(mid){
+        B2L_BLIT_SPAN_CHECK(d,mid);
+        memmove(d,s,mid);
+        d+=mid;s+=mid;n-=mid;
+    }
+    if(n)b2l_blit_panel_block(d,s,0,n);
+}
+
+/* b2l_blit() for a destination that is the panel; dst and ds are multiples of 64. */
+static inline int b2l_blit_panel(void *dst,uint64_t dbytes,uint32_t dw,uint32_t dh,uint32_t ds,
+    const void *src,uint64_t sbytes,uint32_t sw,uint32_t sh,uint32_t ss,uint32_t soff,
+    int32_t sx,int32_t sy,int32_t dx,int32_t dy,int32_t width,int32_t height)
+{
+    struct b2l_blit_rect r;
+    if(!dst||!src||(((uintptr_t)dst|ds)&63)||
+       !b2l_blit_clip(dbytes,dw,dh,ds,sbytes,sw,sh,ss,soff,sx,sy,dx,dy,width,height,&r))return 0;
+    for(uint32_t y=0;y<r.h;++y)
+        b2l_blit_panel_write((uint8_t*)dst+r.dst+(uint64_t)y*ds,(const uint8_t*)src+r.src+(uint64_t)y*ss,(size_t)r.w*4);
+    return 1;
+}
 
 /* Copy only what changed. shadow has the destination's layout and holds what
  * the destination currently shows; it lives in cached memory, while dst may be
  * uncached panel memory. Each row writes one span, from the first to the last
  * differing pixel, to both. *written receives the bytes written to dst.
  *
- * Spans are widened to 64-byte boundaries of the destination address (or the
- * row edges). On the S10+, short writes at arbitrary 4-byte offsets into the
- * write-combined panel memory silently stopped the whole machine at the first
- * changed frame (builds 0109-0118); 64-byte aligned spans (0119) do not.
+ * Spans are widened to 64-byte boundaries of the destination address. On the
+ * S10+, short writes at arbitrary 4-byte offsets into the write-combined panel
+ * memory silently stopped the whole machine at the first changed frame (builds
+ * 0109-0118); 64-byte aligned spans (0119) do not. Up to boot 106 a span ended
+ * at the edge of the rectangle, wherever that was. Now it goes on to the next
+ * boundary, with what the shadow holds there. dst and ds are multiples of 64.
  * Returns 1 when the rectangle was valid (even if nothing changed). */
 static inline int b2l_blit_dirty(void *dst,void *shadow,uint64_t dbytes,uint32_t dw,uint32_t dh,uint32_t ds,
     const void *src,uint64_t sbytes,uint32_t sw,uint32_t sh,uint32_t ss,uint32_t soff,
@@ -69,7 +117,8 @@ static inline int b2l_blit_dirty(void *dst,void *shadow,uint64_t dbytes,uint32_t
 {
     struct b2l_blit_rect r;
     *written=0;
-    if(!dst||!shadow||!src||!b2l_blit_clip(dbytes,dw,dh,ds,sbytes,sw,sh,ss,soff,sx,sy,dx,dy,width,height,&r))return 0;
+    if(!dst||!shadow||!src||(((uintptr_t)dst|ds)&63)||
+       !b2l_blit_clip(dbytes,dw,dh,ds,sbytes,sw,sh,ss,soff,sx,sy,dx,dy,width,height,&r))return 0;
     size_t n=(size_t)r.w*4;
     for(uint32_t y=0;y<r.h;++y){
         const uint8_t *s=(const uint8_t*)src+r.src+(uint64_t)y*ss;
@@ -81,16 +130,13 @@ static inline int b2l_blit_dirty(void *dst,void *shadow,uint64_t dbytes,uint32_t
         while(b>=a+8&&b2l_blit_load64(s+b-8)==b2l_blit_load64(m+b-8))b-=8;
         while(b>a&&s[b-1]==m[b-1])b--;
         a&=~(size_t)3;b=(b+3)&~(size_t)3;          /* whole pixels */
-        {
-            uintptr_t row=(uintptr_t)dst+r.dst+(uint64_t)y*ds;
-            size_t lo=(size_t)((row+a)&63),hi=(size_t)((64-((row+b)&63))&63);
-            a=lo>a?0:a-lo;                         /* row is 4-byte aligned */
-            b=b+hi>n?n:b+hi;
-            B2L_BLIT_SPAN_CHECK(row,a,b,n);
-        }
         memcpy(m+a,s+a,b-a);
-        memmove((uint8_t*)dst+r.dst+(uint64_t)y*ds+a,s+a,b-a);
-        *written+=b-a;
+        uint64_t at=r.dst+(uint64_t)y*ds,from=(at+a)&~(uint64_t)63,to=(at+b+63)&~(uint64_t)63;
+        if(to>dbytes)to=dbytes&~(uint64_t)63;          /* a panel ends on a boundary */
+        if(from>=to)continue;
+        B2L_BLIT_SPAN_CHECK((uint8_t*)dst+from,(size_t)(to-from));
+        memmove((uint8_t*)dst+from,(const uint8_t*)shadow+from,(size_t)(to-from));
+        *written+=to-from;
     }
     return 1;
 }

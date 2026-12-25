@@ -39,7 +39,7 @@ static int b2l_amfi_slot=0;
 static bool b2l_amfi_registered,enabled=true,enforced=false;
 static unsigned ent_live,register_calls,earlylogs,tcc_logs;
 static int diag_requested;static const char*fixture_id="example.fixture";
-static int PE_parse_boot_argn(const char*n,void*p,int len){assert(!strcmp(n,"b2l_diag")&&len==sizeof(int));memcpy(p,&diag_requested,len);return 1;}
+int b2l_diag_enabled(void){return diag_requested;}
 struct ent {unsigned refs;bool platform;};
 static void*b2l_ent_create(bool platform){struct ent*e=calloc(1,sizeof(*e));assert(e);e->refs=1;e->platform=platform;++ent_live;return e;}
 static void b2l_ent_retain(void*p){if(p)++((struct ent*)p)->refs;}

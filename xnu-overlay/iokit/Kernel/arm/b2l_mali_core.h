@@ -116,6 +116,7 @@
 #define B2L_MALI_AS_ACTIVE         1u
 /* AArch64 4 KiB walks, cached page-table reads with read-allocate. */
 #define B2L_MALI_AS_TRANSCFG       (6ull | (2ull << 24) | (1ull << 30))
+#define B2L_MALI_AS_UNMAPPED       1u          /* TRANSCFG address mode: every access faults */
 #define B2L_MALI_AS_MEMATTR \
 	(0x88ull | (0x8full << 8) | (0x8dull << 16) | (0x88ull << 24) | \
 	(0x8dull << 32) | (0x4cull << 40))
@@ -175,7 +176,13 @@ b2l_mali_clear_job(void *page, uint64_t page_va, uint64_t rt_va, uint32_t width,
 	}
 }
 
-/* GPU page table: `capacity` contiguous 4 KiB tables, the first is the root. */
+/*
+ * GPU page table: 4 KiB tables in up to B2L_MALI_PT_CHUNKS pieces of memory,
+ * each physically contiguous; the first table of the first piece is the root.
+ * The self-test and the drawing client have one piece. A buffer-object client
+ * starts with a small one and gets another when it runs out, so a process that
+ * draws little does not cost the megabytes a full address space needs.
+ */
 #define B2L_MALI_PT_ENTRIES        512u
 #define B2L_MALI_PT_TABLE          3ull
 #define B2L_MALI_PT_PAGE \
@@ -192,37 +199,84 @@ b2l_mali_clear_job(void *page, uint64_t page_va, uint64_t rt_va, uint32_t width,
 /* The translation tables cover 48 bits of GPU address. */
 #define B2L_MALI_VA_BITS           48u
 
+#define B2L_MALI_PT_CHUNKS         32u
+
 struct b2l_mali_pt {
-	uint64_t *tables;
-	uint64_t tables_pa;
-	unsigned used, capacity;
+	uint64_t tables_pa;     /* the root's, for AS_TRANSTAB */
+	unsigned used, capacity;        /* tables, in all pieces */
 	uint64_t share;         /* B2L_MALI_PT_SHARE(n), 0 after init */
+	unsigned chunks;
+	struct {
+		uint64_t *tables;
+		uint64_t pa;
+		unsigned count, used;
+	} chunk[B2L_MALI_PT_CHUNKS];
 };
+
+/* Give the page table another piece of memory. Only when it is full, so that
+ * every piece but the last is. */
+static inline int
+b2l_mali_pt_add(struct b2l_mali_pt *pt, uint64_t *tables, uint64_t tables_pa, unsigned count)
+{
+	unsigned i;
+
+	if (!count || (tables_pa & 0xfff) || pt->chunks == B2L_MALI_PT_CHUNKS || pt->used != pt->capacity) {
+		return 0;
+	}
+	for (i = 0; i < count * B2L_MALI_PT_ENTRIES; i++) {
+		tables[i] = 0;
+	}
+	pt->chunk[pt->chunks].tables = tables;
+	pt->chunk[pt->chunks].pa = tables_pa;
+	pt->chunk[pt->chunks].count = count;
+	pt->chunk[pt->chunks].used = 0;
+	pt->chunks++;
+	pt->capacity += count;
+	return 1;
+}
+
+/* A new, empty table as a table entry, or 0 when the memory is used up. */
+static inline uint64_t
+b2l_mali_pt_take(struct b2l_mali_pt *pt)
+{
+	unsigned last = pt->chunks - 1;
+
+	if (pt->used == pt->capacity) {
+		return 0;
+	}
+	pt->used++;
+	return (pt->chunk[last].pa + (uint64_t)pt->chunk[last].used++ * 4096) | B2L_MALI_PT_TABLE;
+}
+
+/* The table a table entry points to. */
+static inline uint64_t *
+b2l_mali_pt_follow(const struct b2l_mali_pt *pt, uint64_t entry)
+{
+	uint64_t pa = entry & B2L_MALI_PT_ADDRESS;
+	unsigned i;
+
+	for (i = 0; i < pt->chunks; i++) {
+		if (pa - pt->chunk[i].pa < (uint64_t)pt->chunk[i].count * 4096) {
+			return pt->chunk[i].tables + (pa - pt->chunk[i].pa) / sizeof(uint64_t);
+		}
+	}
+	return 0;
+}
 
 static inline int
 b2l_mali_pt_init(struct b2l_mali_pt *pt, uint64_t *tables, uint64_t tables_pa,
     unsigned capacity)
 {
-	unsigned i;
-
-	if (!capacity || (tables_pa & 0xfff)) {
-		return 0;
-	}
-	for (i = 0; i < capacity * B2L_MALI_PT_ENTRIES; i++) {
-		tables[i] = 0;
-	}
-	pt->tables = tables;
 	pt->tables_pa = tables_pa;
-	pt->used = 1;
-	pt->capacity = capacity;
+	pt->used = pt->capacity = pt->chunks = 0;
 	pt->share = 0;
-	return 1;
+	return b2l_mali_pt_add(pt, tables, tables_pa, capacity) && b2l_mali_pt_take(pt) != 0;
 }
 
 static inline int
 b2l_mali_pt_map_flags(struct b2l_mali_pt *pt, uint64_t va, uint64_t pa, uint64_t flags)
 {
-	uint64_t *table = pt->tables;
+	uint64_t *table = pt->chunk[0].tables;
 	int level;
 
 	if ((va | pa) & 0xfff || va >> 48 || pa & ~B2L_MALI_PT_ADDRESS) {
@@ -233,15 +287,13 @@ b2l_mali_pt_map_flags(struct b2l_mali_pt *pt, uint64_t va, uint64_t pa, uint64_t
 		uint64_t entry = table[index];
 
 		if (!entry) {
-			if (pt->used == pt->capacity) {
+			entry = b2l_mali_pt_take(pt);
+			if (!entry) {
 				return 0;
 			}
-			entry = (pt->tables_pa + (uint64_t)pt->used * 4096) | B2L_MALI_PT_TABLE;
-			pt->used++;
 			table[index] = entry;
 		}
-		table = pt->tables +
-		    ((entry & B2L_MALI_PT_ADDRESS) - pt->tables_pa) / sizeof(uint64_t);
+		table = b2l_mali_pt_follow(pt, entry);
 	}
 	table[(va >> 12) & (B2L_MALI_PT_ENTRIES - 1)] = pa | flags;
 	return 1;
@@ -251,7 +303,7 @@ b2l_mali_pt_map_flags(struct b2l_mali_pt *pt, uint64_t va, uint64_t pa, uint64_t
 static inline void
 b2l_mali_pt_unmap(struct b2l_mali_pt *pt, uint64_t va)
 {
-	uint64_t *table = pt->tables;
+	uint64_t *table = pt->chunk[0].tables;
 	int level;
 
 	for (level = 0; level < 3; level++) {
@@ -260,8 +312,7 @@ b2l_mali_pt_unmap(struct b2l_mali_pt *pt, uint64_t va)
 		if (!entry) {
 			return;
 		}
-		table = pt->tables +
-		    ((entry & B2L_MALI_PT_ADDRESS) - pt->tables_pa) / sizeof(uint64_t);
+		table = b2l_mali_pt_follow(pt, entry);
 	}
 	table[(va >> 12) & (B2L_MALI_PT_ENTRIES - 1)] = 0;
 }
@@ -271,7 +322,7 @@ b2l_mali_pt_unmap(struct b2l_mali_pt *pt, uint64_t va)
 static inline uint64_t *
 b2l_mali_pt_entry(struct b2l_mali_pt *pt, uint64_t va)
 {
-	uint64_t *table = pt->tables;
+	uint64_t *table = pt->chunk[0].tables;
 	int level;
 
 	for (level = 0; level < 3; level++) {
@@ -280,8 +331,7 @@ b2l_mali_pt_entry(struct b2l_mali_pt *pt, uint64_t va)
 		if (!entry) {
 			return NULL;
 		}
-		table = pt->tables +
-		    ((entry & B2L_MALI_PT_ADDRESS) - pt->tables_pa) / sizeof(uint64_t);
+		table = b2l_mali_pt_follow(pt, entry);
 	}
 	return &table[(va >> 12) & (B2L_MALI_PT_ENTRIES - 1)];
 }
@@ -471,6 +521,21 @@ b2l_mali_set_as0(const struct b2l_mali_io *io, uint64_t root_pa)
 	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_TRANSTAB_HI, (uint32_t)(root_pa >> 32));
 	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_MEMATTR_LO, (uint32_t)B2L_MALI_AS_MEMATTR);
 	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_MEMATTR_HI, (uint32_t)(B2L_MALI_AS_MEMATTR >> 32));
+	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_COMMAND, B2L_MALI_AS_CMD_UPDATE);
+	return b2l_mali_wait(io, B2L_MALI_AS0 + B2L_MALI_AS_STATUS, B2L_MALI_AS_ACTIVE, 0, 100000);
+}
+
+/* Leave address space 0 without page tables, before their memory is freed: a
+ * job that ran now would fault instead of walking them. The GPU must be idle. */
+static inline int
+b2l_mali_clear_as0(const struct b2l_mali_io *io)
+{
+	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_TRANSTAB_LO, 0);
+	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_TRANSTAB_HI, 0);
+	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_MEMATTR_LO, 0);
+	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_MEMATTR_HI, 0);
+	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_TRANSCFG_LO, B2L_MALI_AS_UNMAPPED);
+	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_TRANSCFG_HI, 0);
 	b2l_mali_w(io, B2L_MALI_AS0 + B2L_MALI_AS_COMMAND, B2L_MALI_AS_CMD_UPDATE);
 	return b2l_mali_wait(io, B2L_MALI_AS0 + B2L_MALI_AS_STATUS, B2L_MALI_AS_ACTIVE, 0, 100000);
 }
